@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, RLock, Thread
 from time import monotonic
+from typing import TypeVar
 from uuid import uuid4
 
 import torch
 from cliste.core import Memory
+from neo4j import ManagedTransaction
 
 from sophia.cognition.experience import (
     CODEC_VERSION,
@@ -30,6 +33,7 @@ from sophia.cognition.experience_store import (
 from sophia.cognition.tensors import byte_equal, content_digest
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 class ContinuingMemory:
@@ -281,6 +285,18 @@ class ContinuingMemory:
         self._renew_lease()
         if self._dirty:
             self._restore()
+
+    def ensure_ready(self) -> None:
+        """Fence an application operation against the current continuing owner."""
+        with self._lock:
+            self._ensure_ready()
+
+    def run_owned_transaction(
+        self, operation: Callable[[ManagedTransaction], _T]
+    ) -> _T:
+        """Authorize a related Neo4j transaction with the continuing life's fence."""
+        self.ensure_ready()
+        return self._store.run_owned(self._life_id, self._writer_id, operation)
 
     def admit(self, encoded: EncodedExperience) -> AdmissionReceipt:
         """Commit an event exactly once, resolving ambiguous failures on the next call."""

@@ -13,18 +13,26 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, cast
 from uuid import uuid4
 
 from logos_config import get_env_value
 from logos_hcg.client import HCGClient as LogosHCGClient
+from neo4j import ManagedTransaction
 
 from sophia.hcg_client.shacl_validator import SHACLValidator
 
 logger = logging.getLogger(__name__)
+
+# Bind only this client's operations in the current execution context. Other
+# callers, including concurrent maintenance threads, retain their own sessions.
+_BOUND_TRANSACTION: ContextVar[tuple[object, ManagedTransaction] | None] = ContextVar(
+    "sophia_hcg_transaction", default=None
+)
 
 try:  # pragma: no cover - optional dependency checked at runtime
     from pymilvus import connections as milvus_connections
@@ -71,6 +79,28 @@ class HCGClient(LogosHCGClient):
     # ------------------------------------------------------------------
     # Graph operations
     # ------------------------------------------------------------------
+
+    @contextmanager
+    def in_transaction(self, transaction: ManagedTransaction) -> Iterator[None]:
+        """Run existing HCG operations inside the caller's managed transaction."""
+        token = _BOUND_TRANSACTION.set((self, transaction))
+        try:
+            yield
+        finally:
+            _BOUND_TRANSACTION.reset(token)
+
+    def _execute_query(
+        self,
+        query: str,
+        parameters: dict[str, Any] | None = None,
+        retry_count: int = 0,
+    ) -> list[Any]:
+        bound = _BOUND_TRANSACTION.get()
+        if bound is not None and bound[0] is self:
+            # The enclosing managed transaction owns retries and commit. Do
+            # not open a separate auto-commit session for any read or write.
+            return list(bound[1].run(query, parameters or {}))
+        return super()._execute_query(query, parameters, retry_count)
 
     def add_node(
         self,

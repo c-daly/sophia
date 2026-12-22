@@ -44,6 +44,12 @@ class ExperienceStore(Protocol):
     def claim(self, life_id: str, writer_id: str) -> None: ...
     def renew(self, life_id: str, writer_id: str) -> None: ...
     def release(self, life_id: str, writer_id: str) -> None: ...
+    def run_owned(
+        self,
+        life_id: str,
+        writer_id: str,
+        operation: Callable[[ManagedTransaction], _T],
+    ) -> _T: ...
     def load(
         self,
         life_id: str,
@@ -368,6 +374,15 @@ class Neo4jExperienceStore:
 
     def renew(self, life_id: str, writer_id: str) -> None:
         self._owned(life_id, writer_id, lambda _tx, _state: None)
+
+    def run_owned(
+        self,
+        life_id: str,
+        writer_id: str,
+        operation: Callable[[ManagedTransaction], _T],
+    ) -> _T:
+        """Apply related Neo4j writes inside the same transaction as the life fence."""
+        return self._owned(life_id, writer_id, lambda tx, _state: operation(tx))
 
     def release(self, life_id: str, writer_id: str) -> None:
         _validate_id(life_id, "life ID")

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import torch
+from neo4j import ManagedTransaction
 
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.experience import (
@@ -19,6 +21,7 @@ from sophia.cognition.experience import (
 from sophia.cognition.experience_store import Neo4jExperienceStore, OwnershipError
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 class ExperienceCoordinator:
@@ -41,6 +44,14 @@ class ExperienceCoordinator:
     @property
     def available(self) -> bool:
         return self._memory.available
+
+    def ensure_ready(self) -> None:
+        self._memory.ensure_ready()
+
+    def run_owned_transaction(
+        self, operation: Callable[[ManagedTransaction], _T]
+    ) -> _T:
+        return self._memory.run_owned_transaction(operation)
 
     def admit(
         self, experience: Experience, cues: torch.Tensor | None = None
