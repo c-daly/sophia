@@ -111,17 +111,31 @@ def test_recover_abandoned_uses_one_atomic_operation(queue, mock_redis):
 
 
 def test_store_and_read_context(queue, mock_redis):
-    context = [{"node_uuid": "n-1", "name": "Alice", "score": 0.1}]
+    graph_item = {"node_uuid": "n-1", "name": "Alice", "score": 0.1}
+    association_item = {"kind": "association", "name": "Madrid"}
+    context = [graph_item, association_item]
     generation = "00000000000000001234:" + "0" * 64 + ":01"
     mock_redis.eval.return_value = 1
     assert queue.store_context("conv-42", context, ttl=1800, generation=generation)
-    script, count, key, generation_key, actual_generation, payload, ttl = (
-        mock_redis.eval.call_args.args
-    )
-    assert count == 2 and "MSET" in script
+    (
+        script,
+        count,
+        key,
+        generation_key,
+        stages_key,
+        actual_generation,
+        payload,
+        ttl,
+        graph,
+        associations,
+    ) = mock_redis.eval.call_args.args
+    assert count == 3 and "MSET" in script
     assert key == queue.CONTEXT_PREFIX + "conv-42"
     assert generation_key == queue.GENERATION_PREFIX + "conv-42"
+    assert stages_key == queue.STAGES_PREFIX + "conv-42"
     assert actual_generation == generation and json.loads(payload) == context
+    assert json.loads(f"[{graph}]") == [graph_item]
+    assert json.loads(f"[{associations}]") == [association_item]
     assert ttl == 1800
     mock_redis.get.return_value = payload.encode()
     assert queue.get_context("conv-42") == context
@@ -131,7 +145,7 @@ def test_store_and_read_context(queue, mock_redis):
 def test_store_legacy_context_reports_rejection(queue, mock_redis):
     mock_redis.eval.return_value = 0
     assert not queue.store_context("conversation", [])
-    assert mock_redis.eval.call_args.args[4] == ""
+    assert mock_redis.eval.call_args.args[5] == ""
 
 
 @pytest.mark.parametrize("generation", ["1:2:3", "", "one", "0" * 88])

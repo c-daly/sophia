@@ -42,6 +42,7 @@ def delivery_queue():
         queue.DEAD_LETTER_KEY,
         queue.CONTEXT_PREFIX + conversation,
         queue.GENERATION_PREFIX + conversation,
+        queue.STAGES_PREFIX + conversation,
     )
     client.delete(*keys)
     try:
@@ -214,3 +215,117 @@ def test_concurrent_context_publish_keeps_newer_request(delivery_queue):
         assert new_write.result(timeout=5)
     assert queue.get_context(conversation) == [{"name": "new"}]
     assert queue.redis.get(queue.GENERATION_PREFIX + conversation) == higher.encode()
+
+
+@pytest.mark.parametrize("assistant_first", [False, True])
+@pytest.mark.parametrize("assistant_has_graph", [False, True])
+def test_same_request_keeps_user_association_and_latest_graph(
+    delivery_queue, assistant_first, assistant_has_graph
+):
+    queue, _, conversation = delivery_queue
+    user_generation = generation(10, "one", 0)
+    assistant_generation = generation(10, "one", 1)
+    user_association = {
+        "kind": "association",
+        "name": "Madrid 🦉",
+        "association": {
+            "evidence": [{"text": "retained\ntext", "fields": [], "extra": {}}]
+        },
+    }
+    user = [{"name": "user graph"}, user_association]
+    assistant = [{"name": "assistant graph"}] if assistant_has_graph else []
+    if assistant_first:
+        assert queue.store_context(
+            conversation, assistant, ttl=120, generation=assistant_generation
+        )
+        assert queue.store_context(
+            conversation, user, ttl=3600, generation=user_generation
+        )
+    else:
+        assert queue.store_context(
+            conversation, user, ttl=3600, generation=user_generation
+        )
+        assert queue.store_context(
+            conversation, assistant, ttl=120, generation=assistant_generation
+        )
+    assert queue.get_context(conversation) == assistant + [user_association]
+    context_key = queue.CONTEXT_PREFIX + conversation
+    generation_key = queue.GENERATION_PREFIX + conversation
+    stages_key = queue.STAGES_PREFIX + conversation
+    assert queue.redis.get(generation_key) == assistant_generation.encode()
+    keys = (context_key, generation_key, stages_key)
+    # Stage retries preserve the combined result and its original expiration.
+    prior_ttl = queue.redis.pttl(generation_key)
+    assert queue.store_context(conversation, user, ttl=3600, generation=user_generation)
+    assert queue.store_context(
+        conversation, assistant, ttl=3600, generation=assistant_generation
+    )
+    assert not queue.store_context(
+        conversation, [{"name": "conflict"}], generation=user_generation
+    )
+    assert not queue.store_context(
+        conversation, [{"name": "conflict"}], generation=assistant_generation
+    )
+    assert queue.get_context(conversation) == assistant + [user_association]
+    ttls = [queue.redis.pttl(key) for key in keys]
+    assert all(0 < value <= prior_ttl <= 120_000 for value in ttls)
+    assert max(ttls) - min(ttls) < 100
+
+    newer = generation(11, "two", 0)
+    assert queue.store_context(conversation, [{"name": "new graph"}], generation=newer)
+    assert not queue.store_context(conversation, user, generation=user_generation)
+    assert not queue.store_context(
+        conversation, assistant, generation=assistant_generation
+    )
+    assert queue.get_context(conversation) == [{"name": "new graph"}]
+    assert queue.redis.get(generation_key) == newer.encode()
+
+
+@pytest.mark.parametrize("identical", [False, True])
+def test_concurrent_stages_merge_distinct_associations_only_once(
+    delivery_queue, identical
+):
+    queue, _, conversation = delivery_queue
+    user_association = {"kind": "association", "name": "one"}
+    assistant_association = (
+        user_association if identical else {"kind": "association", "name": "two"}
+    )
+    user = [{"name": "user graph"}, user_association]
+    assistant = [{"name": "assistant graph"}, assistant_association]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(
+            queue.store_context, conversation, user, generation=generation(1, "turn", 0)
+        )
+        second = executor.submit(
+            queue.store_context,
+            conversation,
+            assistant,
+            generation=generation(1, "turn", 1),
+        )
+        assert first.result(timeout=5)
+        assert second.result(timeout=5)
+    expected = [assistant[0], user_association]
+    if not identical:
+        expected.append(assistant_association)
+    assert queue.get_context(conversation) == expected
+
+
+def test_upgrade_legacy_graph_context_without_stage_fragments(delivery_queue):
+    queue, _, conversation = delivery_queue
+    user_generation = generation(1, "turn", 0)
+    assistant_generation = generation(1, "turn", 1)
+    graph = [{"name": "legacy assistant context"}]
+    # #154 published only the graph context and its generation.
+    queue.redis.setex(
+        queue.CONTEXT_PREFIX + conversation,
+        120,
+        json.dumps(graph, separators=(",", ":")),
+    )
+    queue.redis.setex(queue.GENERATION_PREFIX + conversation, 120, assistant_generation)
+    association = {"kind": "association", "name": "late user association"}
+    assert queue.store_context(conversation, [association], generation=user_generation)
+    assert queue.get_context(conversation) == graph + [association]
+    assert (
+        queue.redis.get(queue.GENERATION_PREFIX + conversation)
+        == assistant_generation.encode()
+    )

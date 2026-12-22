@@ -406,6 +406,28 @@ class HCGClient(LogosHCGClient):
             "properties": props,
         }
 
+    def lock_content_node(self, uuid: str) -> Optional[Dict[str, Any]]:
+        """Read a content node under its enclosing transaction's write lock.
+
+        A reference map may be changed by several Sophia lives using the same
+        graph. The temporary property acquires the node lock without retaining
+        an extra field in the graph; the lock lasts until transaction end.
+        """
+        bound = _BOUND_TRANSACTION.get()
+        if bound is None or bound[0] is not self:
+            raise RuntimeError("content node lock requires a bound HCG transaction")
+        records = self._execute_query(
+            "MATCH (n:Node {uuid:$uuid}) WHERE n.relation IS NULL "
+            "SET n.__sophia_binding_lock=true REMOVE n.__sophia_binding_lock "
+            "RETURN n.uuid AS uuid",
+            {"uuid": uuid},
+        )
+        if not records:
+            return None
+        if len(records) != 1:
+            raise RuntimeError("ambiguous content node identity")
+        return self.get_node(uuid)
+
     def find_node_by_name(self, name: str) -> Optional[Dict[str, Any]]:
         """Find a content node by exact name match.
 

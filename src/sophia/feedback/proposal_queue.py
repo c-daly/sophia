@@ -12,25 +12,84 @@ import redis
 
 from logos_config import RedisConfig
 
-# Context and generation are published together, with the same cache lifetime.
-# A retry may acknowledge an identical publication without extending its TTL.
+# Publish the latest graph context and the associations from either stage of
+# the same request. The stage fragments retain each original payload for exact
+# retries and are replaced when a new request arrives. Only strings pass
+# through cjson; the original serialized context items keep their exact JSON.
 _STORE_CONTEXT = """
 local current = redis.call('GET', KEYS[2])
 local generation = ARGV[1]
-if current then
-    if generation == '' or generation < current then return 0 end
-    if generation == current then
-        if redis.call('GET', KEYS[1]) == ARGV[2] then return 1 end
-        return 0
+local stage = string.sub(generation, -2)
+local turn = string.sub(generation, 1, -3)
+local current_stage = current and string.sub(current, -2)
+local staged = stage == '00' or stage == '01'
+local same_turn = staged and current and string.sub(current, 1, -3) == turn
+                  and (current_stage == '00' or current_stage == '01')
+
+if current and (generation == '' or (generation < current and not same_turn)) then
+    return 0
+end
+
+if not staged then
+    if current and generation == current then
+        return redis.call('GET', KEYS[1]) == ARGV[2] and 1 or 0
+    end
+    if generation == '' then
+        redis.call('SETEX', KEYS[1], ARGV[3], ARGV[2])
+    else
+        redis.call('MSET', KEYS[1], ARGV[2], KEYS[2], generation)
+        redis.call('EXPIRE', KEYS[1], ARGV[3])
+        redis.call('EXPIRE', KEYS[2], ARGV[3])
+    end
+    redis.call('DEL', KEYS[3])
+    return 1
+end
+
+local fragments = {turn=turn}
+if same_turn then
+    local retained = redis.call('GET', KEYS[3])
+    if retained then
+        local ok, decoded = pcall(cjson.decode, retained)
+        if not ok or type(decoded) ~= 'table' or decoded.turn ~= turn
+                or not decoded[current_stage] then
+            return 0
+        end
+        fragments = decoded
+    else
+        -- Earlier releases published graph-only context without stage metadata.
+        local context = redis.call('GET', KEYS[1])
+        if not context then return 0 end
+        fragments[current_stage] = {payload=context, graph=string.sub(context, 2, -2), associations=''}
     end
 end
-if generation == '' then
-    redis.call('SETEX', KEYS[1], ARGV[3], ARGV[2])
-else
-    redis.call('MSET', KEYS[1], ARGV[2], KEYS[2], generation)
-    redis.call('EXPIRE', KEYS[1], ARGV[3])
-    redis.call('EXPIRE', KEYS[2], ARGV[3])
+
+local existing = fragments[stage]
+if existing then
+    return existing.payload == ARGV[2] and 1 or 0
 end
+fragments[stage] = {payload=ARGV[2], graph=ARGV[4], associations=ARGV[5]}
+local latest = fragments['01'] and '01' or '00'
+local user_associations = fragments['00'] and fragments['00'].associations or ''
+local assistant_associations = fragments['01'] and fragments['01'].associations or ''
+
+local parts = {}
+if fragments[latest].graph ~= '' then
+    table.insert(parts, fragments[latest].graph)
+end
+if user_associations ~= '' then table.insert(parts, user_associations) end
+if assistant_associations ~= '' and assistant_associations ~= user_associations then
+    table.insert(parts, assistant_associations)
+end
+local payload = '[' .. table.concat(parts, ',') .. ']'
+local ttl = tonumber(ARGV[3]) * 1000
+if same_turn and stage < current_stage then
+    -- A late earlier stage can contribute fresh evidence without extending
+    -- the lifetime of the already published latest generation.
+    local remaining = redis.call('PTTL', KEYS[2])
+    if remaining >= 0 then ttl = math.max(1, remaining) end
+end
+redis.call('MSET', KEYS[1], payload, KEYS[2], turn .. latest, KEYS[3], cjson.encode(fragments))
+for _, key in ipairs(KEYS) do redis.call('PEXPIRE', key, ttl) end
 return 1
 """
 
@@ -96,6 +155,7 @@ class ProposalQueue:
     DEAD_LETTER_KEY = "sophia:proposals:dead-letter"
     CONTEXT_PREFIX = "sophia:context:"
     GENERATION_PREFIX = "sophia:context-generation:"
+    STAGES_PREFIX = "sophia:context-stages:"
 
     def __init__(self, redis_config: RedisConfig) -> None:
         self.redis = redis.from_url(redis_config.url)
@@ -156,7 +216,7 @@ class ProposalQueue:
         *,
         generation: str | None = None,
     ) -> bool:
-        """Publish a complete context only at an applicable generation."""
+        """Publish the applicable graph context and same-request associations."""
         if type(ttl) is not int or not 1 <= ttl <= 2**31 - 1:
             raise ValueError("context TTL must be a positive integer")
         if generation is not None and (
@@ -165,12 +225,34 @@ class ProposalQueue:
             raise ValueError("invalid context generation")
         key = f"{self.CONTEXT_PREFIX}{conversation_id}"
         generation_key = f"{self.GENERATION_PREFIX}{conversation_id}"
+        stages_key = f"{self.STAGES_PREFIX}{conversation_id}"
         payload = json.dumps(
             context, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
+        graph = json.dumps(
+            [item for item in context if item.get("kind") != "association"],
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )[1:-1]
+        associations = json.dumps(
+            [item for item in context if item.get("kind") == "association"],
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )[1:-1]
         return bool(
             self.redis.eval(
-                _STORE_CONTEXT, 2, key, generation_key, generation or "", payload, ttl
+                _STORE_CONTEXT,
+                3,
+                key,
+                generation_key,
+                stages_key,
+                generation or "",
+                payload,
+                ttl,
+                graph,
+                associations,
             )
             == 1
         )

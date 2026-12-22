@@ -113,17 +113,22 @@ _ONTOLOGY_TYPE_TO_REALM = {
 _CONTENT_COLLECTION = "Entity"
 
 # Keys that must not be overwritten by untrusted proposal properties.
-_RESERVED_EDGE_KEYS = frozenset(
-    {
-        "uuid",
-        "source",
-        "target",
-        "relation",
-        "type",
-        "bidirectional",
-        "created_at",
-        "updated_at",
-    }
+_BINDING_PROPERTIES = frozenset({"cliste_bindings", "__sophia_binding_lock"})
+
+_RESERVED_EDGE_KEYS = (
+    frozenset(
+        {
+            "uuid",
+            "source",
+            "target",
+            "relation",
+            "type",
+            "bidirectional",
+            "created_at",
+            "updated_at",
+        }
+    )
+    | _BINDING_PROPERTIES
 )
 
 # #217: specific typing (instance -> type IS_A) is NOT created at ingest. The
@@ -535,6 +540,8 @@ class ProposalProcessor:
             **(proposed.get("properties") or {}),
             "hermes_type_hint": proposed.get("type"),
         }
+        for property_name in _BINDING_PROPERTIES:
+            node_props.pop(property_name, None)
         derivation = "observed"
         allocated = decision["uuid"]
         extra: dict[str, Any] = {}
