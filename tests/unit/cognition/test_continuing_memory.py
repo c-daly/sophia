@@ -131,6 +131,7 @@ class BodyDouble:
         self.effect = 1.0
         self.closed = False
         self.settled = True
+        self.close_raises = False
 
     def describe(self):
         return {
@@ -155,6 +156,8 @@ class BodyDouble:
 
     def close(self):
         self.closed = True
+        if self.close_raises:
+            raise OSError("unacknowledged close")
 
 
 def test_body_policy_uses_observed_consequences_and_rejects_uncertain_feedback():
@@ -178,8 +181,10 @@ def test_body_policy_uses_observed_consequences_and_rejects_uncertain_feedback()
         # A large apparent effect without confirmed settling is uncertain.
         body.effect = 100.0
         body.settled = False
+        body.close_raises = True
         uncertain = loop.execute(command, decision={"exploration": True})
         assert uncertain["status"] == "uncertain"
+        assert uncertain["close_error"] == "unacknowledged close"
         assert body.closed
         prediction = loop.predict(command)
         assert prediction["effect"] == -1.0

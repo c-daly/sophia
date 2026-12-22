@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import logging
 import math
 from statistics import mean
 from typing import Any, Protocol
@@ -18,6 +19,8 @@ from sophia.cognition.experience import (
     canonical_json,
 )
 from sophia.cognition.experience_service import ExperienceCoordinator
+
+logger = logging.getLogger(__name__)
 
 
 class BodySession(Protocol):
@@ -178,7 +181,11 @@ class BodyEffectLoop:
         except Exception as exc:
             result.update(status="uncertain", reason=str(exc), effect=None)
             self.active = False
-            self.body.close()
+            try:
+                self.body.close()
+            except Exception as close_error:
+                result["close_error"] = str(close_error)
+                logger.exception("Body session cleanup failed after uncertain feedback")
         try:
             event_id = self._record(
                 (
@@ -194,6 +201,9 @@ class BodyEffectLoop:
             )
         except Exception:
             self.active = False
-            self.body.close()
+            try:
+                self.body.close()
+            except Exception:
+                logger.exception("Body session cleanup failed after admission failure")
             raise
         return {**result, "event_id": event_id}

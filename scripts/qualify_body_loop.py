@@ -1,4 +1,11 @@
-"""Run a bounded range-goal experiment against an operator-provided Talos body."""
+"""Run a bounded range-goal experiment against an operator-provided Talos body.
+
+With Sophia's own dependencies installed, set PYTHONPATH to the selected Talos
+checkout's src directory (and Sophia's src if running from a source checkout).
+The Talos revision must provide talos.embodiment.bounded_session. The workspace
+scripts/qualify-skala-body-loop.sh runner supplies both source paths explicitly
+and manages the disposable simulator and memory database.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +19,6 @@ from typing import Any
 from uuid import uuid4
 
 from neo4j import GraphDatabase
-from talos.embodiment.bounded_session import BoundedBodySession
 import torch
 
 from sophia.cognition.body_experience import BodyEffectLoop
@@ -66,6 +72,8 @@ def baseline(
 
 
 async def run(args: argparse.Namespace) -> None:
+    from talos.embodiment.bounded_session import BoundedBodySession
+
     torch.set_num_threads(2)
     with GraphDatabase.driver(
         args.neo4j_uri, auth=(args.neo4j_user, os.environ["NEO4J_PASSWORD"])
@@ -133,10 +141,12 @@ async def run(args: argparse.Namespace) -> None:
                     "the body-effect qualification did not meet both goals"
                 )
         finally:
-            if body is not None:
-                body.close()
-            await memory.close()
-            report("closed", args.life_id)
+            try:
+                if body is not None:
+                    body.close()
+            finally:
+                await memory.close()
+                report("closed", args.life_id)
 
 
 if __name__ == "__main__":
