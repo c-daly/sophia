@@ -21,17 +21,17 @@ permissions:
 jobs:
   pr-checks:
     if: github.event_name == 'pull_request'
-    uses: c-daly/logos/.github/workflows/reusable-pr-checks.yml@ci/v2
+    uses: c-daly/logos/.github/workflows/reusable-pr-checks.yml@5ec785a47b91923395297dd0290eba5aba2374c7
     with:
       require_issue_linkage: false
 
   # ---------------------------------------------------------------------------
   # Standard CI: Full tests with real services (Neo4j, Milvus)
-  # Skips ML tests that require PyTorch (marked with @pytest.mark.requires_torch)
-  # Uses consistent 47xxx ports per LOGOS ecosystem standard (logos_config.SOPHIA_PORTS)
+  # Core is a required CPU runtime dependency. Only optional ML-specific
+  # tests are excluded from the broad standard suite.
   # ---------------------------------------------------------------------------
   standard:
-    uses: c-daly/logos/.github/workflows/reusable-standard-ci.yml@ci/v2
+    uses: c-daly/logos/.github/workflows/reusable-standard-ci.yml@5ec785a47b91923395297dd0290eba5aba2374c7
     with:
       python_versions: '["3.12"]'
       python_package_manager: "poetry"
@@ -39,32 +39,38 @@ jobs:
       poetry_install_args: "--with dev"
       python_lint_paths: "src tests"
       mypy_targets: "src"
+      check_foundry_alignment: true
+      require_foundry_digest: true
       # Start test services (Neo4j, Milvus, Sophia) using compose overlay
       docker_compose_file: "containers/docker-compose.test.yml -f containers/docker-compose.test.sophia.yml"
       docker_compose_wait_script: |
-        # Port values from logos_config.SOPHIA_PORTS (hardcoded here since Python isn't available yet)
+        source scripts/test_stack_env.sh
+        sophia_test_ports
         echo "Waiting for Neo4j..."
-        timeout 60 bash -c 'until docker exec sophia-test-neo4j cypher-shell -u neo4j -p logosdev "RETURN 1" 2>/dev/null; do sleep 2; done'
+        timeout 60 bash -c 'until docker compose -f containers/docker-compose.test.yml -f containers/docker-compose.test.sophia.yml exec -T neo4j cypher-shell -u neo4j -p logosdev "RETURN 1" 2>/dev/null; do sleep 2; done'
         echo "Waiting for etcd..."
-        timeout 60 bash -c 'until docker exec sophia-test-milvus-etcd etcdctl endpoint health 2>/dev/null; do sleep 2; done'
+        timeout 60 bash -c 'until docker compose -f containers/docker-compose.test.yml -f containers/docker-compose.test.sophia.yml exec -T milvus-etcd etcdctl endpoint health 2>/dev/null; do sleep 2; done'
         echo "Waiting for MinIO..."
-        timeout 60 bash -c 'until [ "$(docker inspect -f {{.State.Health.Status}} sophia-test-milvus-minio 2>/dev/null)" = "healthy" ]; do sleep 2; done'
+        timeout 60 bash -c 'until [ "$(docker inspect -f "{{.State.Health.Status}}" "$(docker compose -f containers/docker-compose.test.yml -f containers/docker-compose.test.sophia.yml ps -q milvus-minio)" 2>/dev/null)" = "healthy" ]; do sleep 2; done'
         echo "Waiting for Milvus..."
-        timeout 120 bash -c 'until curl -f http://localhost:47091/healthz 2>/dev/null; do sleep 2; done'
+        timeout 120 bash -c 'until curl -fs "$MILVUS_HEALTHCHECK" >/dev/null; do sleep 2; done'
+        echo "Waiting for Redis..."
+        timeout 60 bash -c 'until docker compose -f containers/docker-compose.test.yml -f containers/docker-compose.test.sophia.yml exec -T redis redis-cli ping | grep -q PONG; do sleep 2; done'
         echo "Waiting for Sophia API..."
-        timeout 120 bash -c 'until curl -f http://localhost:47000/health 2>/dev/null; do sleep 2; done'
+        timeout 120 bash -c 'until curl -fs "$SOPHIA_URL/health" | python3 -c "import json, sys; sys.exit(json.load(sys.stdin).get(\"status\") != \"healthy\")"; do sleep 2; done'
         echo "All services ready!"
       pytest_env_script: |
-        # Port values from logos_config.SOPHIA_PORTS
-        export NEO4J_URI=bolt://localhost:7687
+        source scripts/test_stack_env.sh
+        sophia_test_ports
         export NEO4J_USER=neo4j
         export NEO4J_PASSWORD=logosdev
-        export MILVUS_HOST=localhost
-        export MILVUS_PORT=47530
-        export SOPHIA_URL=http://localhost:47000
         export SOPHIA_API_TOKEN=test-token-for-sophia
         export RUN_SOPHIA_INTEGRATION=1
-      # Run tests excluding ML-specific tests (requires_torch marker)
+        export CUDA_VISIBLE_DEVICES=""
+        poetry check --lock --strict
+        poetry run python -m pip check
+        poetry run pytest tests/unit/cognition tests/unit/test_distribution.py -v -r sS
+      # Run the remaining baseline suite without optional ML-specific tests.
       pytest_command: 'pytest tests/ -v --cov=sophia --cov-report=term --cov-report=xml --cov-fail-under=50 -m "not requires_torch" -r sS'
       coverage_python_version: "3.12"
     secrets:

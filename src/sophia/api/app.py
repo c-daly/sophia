@@ -346,7 +346,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     try:
         _hcg_client = HCGClient(
-            neo4j_uri=neo4j_config.uri,
+            neo4j_uri=get_env_value("NEO4J_URI") or neo4j_config.uri,
             neo4j_username=neo4j_config.user,
             neo4j_password=neo4j_config.password,
             milvus_host=milvus_config.host,
@@ -668,15 +668,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             pass
         logger.info("Maintenance scheduler stopped")
     if _maint_event_bus is not None:
-        # safe after scheduler.stop() — stop() halts the listen loop,
-        # close() releases the underlying Redis connection.
-        _maint_event_bus.close()
+        # The scheduler already allows five seconds for its listener to stop.
+        # Defer cleanup if a callback is still finishing.
+        _maint_event_bus.close(timeout=0.0)
     if _maint_redis is not None:
         _maint_redis.close()
     if _event_bus is not None:
         try:
-            _event_bus.close()
-            logger.info("EventBus closed")
+            await asyncio.to_thread(_event_bus.close)
+            logger.info("EventBus shutdown requested")
         except Exception:
             logger.exception("Error closing EventBus")
     if _redis_direct is not None:

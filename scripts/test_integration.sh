@@ -8,22 +8,13 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 COMPOSE_FILE="${REPO_ROOT}/containers/docker-compose.test.yml"
 COMPOSE_SOPHIA="${REPO_ROOT}/containers/docker-compose.test.sophia.yml"
 
-# All sophia ports use 47xxx prefix (logos_config.SOPHIA_PORTS)
-NEO4J_HTTP_PORT="${NEO4J_HTTP_PORT:-47474}"
-NEO4J_BOLT_PORT="${NEO4J_BOLT_PORT:-47687}"
-MILVUS_PORT="${MILVUS_PORT:-47530}"
-MILVUS_METRICS_PORT="${MILVUS_METRICS_PORT:-47091}"
-SOPHIA_PORT="${SOPHIA_PORT:-47000}"
+# shellcheck source=scripts/test_stack_env.sh
+source "${SCRIPT_DIR}/test_stack_env.sh"
 
-NEO4J_CONTAINER="${NEO4J_CONTAINER:-sophia-test-neo4j}"
-MILVUS_CONTAINER="${MILVUS_CONTAINER:-sophia-test-milvus}"
-SOPHIA_CONTAINER="${SOPHIA_CONTAINER:-sophia-test-api}"
 NEO4J_USER="${NEO4J_USER:-neo4j}"
-NEO4J_PASSWORD="${NEO4J_PASSWORD:-neo4jtest}"
 SOPHIA_API_TOKEN="${SOPHIA_API_TOKEN:-test-token-for-sophia}"
 
-export NEO4J_HTTP_PORT NEO4J_BOLT_PORT MILVUS_PORT MILVUS_METRICS_PORT SOPHIA_PORT
-export NEO4J_CONTAINER MILVUS_CONTAINER SOPHIA_CONTAINER NEO4J_USER NEO4J_PASSWORD SOPHIA_API_TOKEN
+export NEO4J_USER NEO4J_PASSWORD SOPHIA_API_TOKEN
 
 # Colors for output
 RED='\033[0;31m'
@@ -49,10 +40,7 @@ function print_usage() {
     echo "  clean      Clean up everything including volumes"
     echo "  help       Show this help message"
     echo ""
-    echo "Port Configuration (Sophia uses offset ports):"
-    echo "  Neo4j:  ${NEO4J_BOLT_PORT} (bolt), ${NEO4J_HTTP_PORT} (http)"
-    echo "  Milvus: ${MILVUS_PORT} (grpc), ${MILVUS_METRICS_PORT} (health)"
-    echo "  Sophia: ${SOPHIA_PORT} (API)"
+    echo "Use '$0 status' to see the running stack's published ports."
     echo ""
     echo "Examples:"
     echo "  $0                  # Run full test (start, seed, test)"
@@ -62,84 +50,11 @@ function print_usage() {
     echo "  $0 down            # Stop services"
 }
 
-function stop_containers_on_ports() {
-    local ports=(
-        "${NEO4J_HTTP_PORT}"
-        "${NEO4J_BOLT_PORT}"
-        "${MILVUS_PORT}"
-        "${MILVUS_METRICS_PORT}"
-        "${SOPHIA_PORT}"
-    )
-    for port in "${ports[@]}"; do
-        local container=$(docker ps --format '{{.ID}}' --filter "publish=${port}" 2>/dev/null)
-        if [ -n "$container" ]; then
-            echo -e "${YELLOW}Stopping container using port ${port}...${NC}"
-            docker stop "$container" 2>/dev/null || true
-        fi
-    done
-}
-
 function start_services() {
-    echo -e "${BLUE}Stopping any containers using test ports...${NC}"
-    stop_containers_on_ports
-    compose down 2>/dev/null || true
-    
     echo -e "${BLUE}Starting Sophia test services...${NC}"
-    compose up -d
-    
-    echo -e "${YELLOW}Waiting for services to be healthy...${NC}"
-    sleep 5
-    
-    # Check Neo4j
-    echo -n "Neo4j: "
-    local max_attempts=30
-    local attempt=1
-    while [ $attempt -le $max_attempts ]; do
-        if compose exec -T neo4j cypher-shell -u neo4j -p neo4jtest "RETURN 1" > /dev/null 2>&1; then
-            echo -e "${GREEN}✓ Ready${NC}"
-            break
-        fi
-        echo -n "."
-        sleep 2
-        ((attempt++))
-    done
-    if [ $attempt -gt $max_attempts ]; then
-        echo -e "${RED}✗ Not ready (timeout)${NC}"
-    fi
-    
-    # Check Milvus
-    echo -n "Milvus: "
-    max_attempts=60
-    attempt=1
-    while [ $attempt -le $max_attempts ]; do
-        if curl -s -f "http://localhost:${MILVUS_METRICS_PORT}/healthz" > /dev/null 2>&1; then
-            echo -e "${GREEN}✓ Ready${NC}"
-            break
-        fi
-        echo -n "."
-        sleep 2
-        ((attempt++))
-    done
-    if [ $attempt -gt $max_attempts ]; then
-        echo -e "${RED}✗ Not ready (timeout)${NC}"
-    fi
-    
-    # Check Sophia API
-    echo -n "Sophia API: "
-    max_attempts=60
-    attempt=1
-    while [ $attempt -le $max_attempts ]; do
-        if curl -s -f "http://localhost:${SOPHIA_PORT}/health" > /dev/null 2>&1; then
-            echo -e "${GREEN}✓ Ready${NC}"
-            break
-        fi
-        echo -n "."
-        sleep 2
-        ((attempt++))
-    done
-    if [ $attempt -gt $max_attempts ]; then
-        echo -e "${RED}✗ Not ready (timeout)${NC}"
-    fi
+    sophia_local_test_auth
+    compose up -d --wait --wait-timeout 240
+    sophia_test_ports
 }
 
 function stop_services() {
@@ -155,12 +70,14 @@ function show_logs() {
 function check_status() {
     echo -e "${BLUE}Service Status:${NC}"
     compose ps
+    sophia_local_test_auth
+    sophia_test_ports || return 0
     
     echo ""
     echo -e "${BLUE}Health Checks:${NC}"
     
     echo -n "Neo4j (bolt://localhost:${NEO4J_BOLT_PORT}): "
-    if compose exec -T neo4j cypher-shell -u neo4j -p neo4jtest "RETURN 1" > /dev/null 2>&1; then
+    if compose exec -T neo4j cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" "RETURN 1" > /dev/null 2>&1; then
         echo -e "${GREEN}✓ Healthy${NC}"
     else
         echo -e "${RED}✗ Unhealthy${NC}"
@@ -168,6 +85,13 @@ function check_status() {
     
     echo -n "Milvus (localhost:${MILVUS_PORT}): "
     if curl -s -f "http://localhost:${MILVUS_METRICS_PORT}/healthz" > /dev/null 2>&1; then
+        echo -e "${GREEN}✓ Healthy${NC}"
+    else
+        echo -e "${RED}✗ Unhealthy${NC}"
+    fi
+
+    echo -n "Redis (localhost:${REDIS_PORT}): "
+    if compose exec -T redis redis-cli ping | grep -q PONG; then
         echo -e "${GREEN}✓ Healthy${NC}"
     else
         echo -e "${RED}✗ Unhealthy${NC}"
@@ -262,6 +186,8 @@ case "$COMMAND" in
         stop_services
         ;;
     seed)
+        sophia_local_test_auth
+        sophia_test_ports
         seed_data
         ;;
     logs)

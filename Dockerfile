@@ -1,4 +1,6 @@
-FROM ghcr.io/c-daly/logos-foundry:0.7.3
+# Use the published Foundry release matching the locked source revision.
+ARG FOUNDRY_BASE=ghcr.io/c-daly/logos-foundry:0.7.5@sha256:058141eab48f4af0239381f6950c0909f2b6af0eeb149fba741d84abcd77858e
+FROM ${FOUNDRY_BASE}
 
 # Set working directory
 WORKDIR /app/sophia
@@ -8,18 +10,21 @@ WORKDIR /app/sophia
 # instead of the git-pinned version installed by poetry to site-packages.
 ENV PYTHONPATH=
 
-# Copy application code and configuration
-COPY src/ ./src/
-COPY pyproject.toml poetry.lock README.md ./
+# Share the CUDA-capable runtime across both images and source-only rebuilds.
+COPY pyproject.toml poetry.lock ./
+RUN --mount=type=cache,target=/root/.cache/pypoetry,sharing=locked \
+    poetry install --only main --no-root --no-interaction --no-ansi
 
-# Install ML dependencies only when requested to keep standard images small
+# Only the ML image needs Torchvision.
 ARG SOPHIA_INSTALL_ML=0
-
-RUN if [ "$SOPHIA_INSTALL_ML" = "1" ]; then \
-      poetry install --only main --with ml --no-interaction --no-ansi; \
-    else \
-      poetry install --only main --no-interaction --no-ansi; \
+RUN --mount=type=cache,target=/root/.cache/pypoetry,sharing=locked \
+    if [ "$SOPHIA_INSTALL_ML" = "1" ]; then \
+      poetry install --only main,ml --no-root --no-interaction --no-ansi; \
     fi
+
+COPY README.md ./
+COPY src/ ./src/
+RUN poetry install --only-root --no-interaction --no-ansi
 
 # Expose port
 EXPOSE 8000
