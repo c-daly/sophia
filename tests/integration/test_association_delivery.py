@@ -185,9 +185,11 @@ def test_recalls_actual_prior_material_and_retries_original_decision(
         planned = store.load(query.proposal_id)
         assert planned.result.status == "accepted"
         assert planned.result.associated.node_uuid == nodes["madrid"]
+        assert planned.result.contribution.text == first.raw_text
+        assert planned.result.supporting_count == 1
         assert (
-            planned.result.evidence[0].experience.content["proposal"]["raw_text"]
-            == first.raw_text
+            planned.result.evidence[0].event_id
+            == planned.result.contribution.annotation_event_id
         )
 
         monkeypatch.setattr(experiences, "admit", original_admit)

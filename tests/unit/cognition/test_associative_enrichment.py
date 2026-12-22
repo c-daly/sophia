@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from sophia.cognition.associative_enrichment import (
+    AssociationEvidence,
     AssociationQuery,
     AssociationResult,
     GraphAnnotation,
@@ -71,6 +72,7 @@ def annotation(
     complete=True,
     role="user",
     include_text=True,
+    raw_text=None,
 ):
     request = request or f"request-{event_id}"
     proposal_id = f"proposal-{event_id}"
@@ -79,7 +81,13 @@ def annotation(
         proposal={
             "proposal_id": proposal_id,
             **(
-                {"raw_text": f"Actual retained text {event_id} 🦉"}
+                {
+                    "raw_text": (
+                        raw_text
+                        if raw_text is not None
+                        else f"Actual retained text {event_id} 🦉"
+                    )
+                }
                 if include_text
                 else {}
             ),
@@ -162,10 +170,22 @@ def test_actual_recall_changed_cues_exclusions_and_no_extra_tie(setup):
     assert result.status == "accepted"
     assert result.associated == x.reference
     assert result.matched_count == 5
-    assert {member.experience.event_id for member in result.evidence} == {
+    assert {member.event_id for member in result.evidence} == {
         "support",
         "cue-only",
     }
+    assert result.supporting_count == 1
+    assert (
+        AssociationEvidence(
+            event_id="support",
+            proposal_event_id="proposal-support",
+            sequence=supporting.sequence,
+            whole_digest=supporting.whole_digest,
+            material_members_digest=supporting.material_members_digest,
+            cue_members_digest=supporting.cue_members_digest,
+        )
+        in result.evidence
+    )
     assert AssociationResult.model_validate_json(result.model_dump_json()) == result
     context = context_item(result)
     assert context is not None
@@ -175,6 +195,7 @@ def test_actual_recall_changed_cues_exclusions_and_no_extra_tie(setup):
         "relation": "shared_mention",
         "cue_names": ["B", "A"],
         "evidence_status": "unverified",
+        "supporting_count": 1,
         "evidence": [
             {
                 "event_id": "proposal-support",
@@ -215,6 +236,8 @@ def test_unequal_frequency_and_order_cannot_break_a_conflict(setup, first):
         assert result.status == "ambiguous"
         assert result.matched_count == 3
         assert len(result.evidence) == 3
+        assert result.supporting_count == 0 and result.contribution is None
+        assert "Actual retained text" not in result.model_dump_json()
         assert context_item(result) is None
 
 
@@ -242,7 +265,8 @@ def test_recall_requires_current_grounding_and_exact_member_bytes(setup, failure
         "invalid" if failure in {"missing", "changed-vector"} else "ambiguous"
     )
     assert result.matched_count == 1
-    assert result.evidence[0].experience.event_id == "prior"
+    assert result.evidence[0].event_id == "prior"
+    assert result.contribution is None
     assert context_item(result) is None
 
 
@@ -281,6 +305,7 @@ def test_structured_only_evidence_and_repeated_reference_reads(setup):
     result = ask(query, memory, a, b)
     assert result.status == "accepted"
     assert result.matched_count == 2
+    assert result.supporting_count == 2
     assert read.call_count == resolve.call_count == 3
     item = context_item(result)
     assert item is not None
@@ -294,3 +319,76 @@ def test_structured_only_evidence_and_repeated_reference_reads(setup):
         {"node_uuid": ref.node_uuid, "name": ref.name, "type": ref.node_type}
         for ref in (a.reference, b.reference, x.reference)
     ]
+
+
+def test_all_supporting_occurrences_referenced_with_one_deterministic_contribution(
+    setup,
+):
+    service, memory, registry, (a, b, _, x, _) = setup
+    query = AssociationQuery(service, registry)
+    first = admit(
+        service, "first", (a, b, x), raw_text="First actual supporting text 🦉"
+    )
+    baseline = ask(query, memory, a, b)
+    assert baseline.contribution is not None
+    assert baseline.contribution.text == "First actual supporting text 🦉"
+
+    # Unique large source payloads remain in continuing memory. Only their
+    # exact receipt identities should grow the saved associative decision.
+    later = {}
+    for index in range(4):
+        event_id = f"later-{index}"
+        text = f"{event_id} actual later supporting text. " * 50
+        later[event_id] = text
+        admit(service, event_id, (a, b, x), raw_text=text)
+
+    original_recall = service.recall
+    assert {
+        match.experience.event_id: match.experience.content["proposal"]["raw_text"]
+        for match in original_recall(torch.stack([a.cue, b.cue]))
+    } == {
+        "first": "First actual supporting text 🦉",
+        **later,
+    }
+    service.recall = Mock(
+        side_effect=lambda cues: tuple(reversed(original_recall(cues)))
+    )
+    result = ask(query, memory, a, b)
+    assert result.status == "accepted"
+    assert result.supporting_count == result.matched_count == 5
+    assert {member.event_id for member in result.evidence} == {"first", *later}
+    assert result.contribution == baseline.contribution
+    assert result.contribution.sequence == first.sequence
+    context = context_item(result)
+    assert context is not None and len(context["association"]["evidence"]) == 1
+    assert (
+        context["association"]["evidence"][0]["text"]
+        == "First actual supporting text 🦉"
+    )
+    assert context["association"]["supporting_count"] == 5
+    compact = result.model_dump_json()
+    assert "actual later supporting text" not in compact
+    assert "content_json" not in compact and "graph_result" not in compact
+    assert compact.count("First actual supporting text") == 1
+    assert len(compact) - len(baseline.model_dump_json()) < 4 * 512
+
+
+def test_malformed_decoded_annotation_keeps_occurrence_reference(setup):
+    service, memory, registry, (a, b, _, x, _) = setup
+    broken = annotation("broken", (a, b, x)).model_copy(
+        update={"content_json": '{"missing":"annotation"}'}
+    )
+    receipt = service.admit(broken, torch.stack([a.cue, b.cue, x.cue]))
+    result = ask(AssociationQuery(service, registry), memory, a, b)
+    assert result.status == "invalid"
+    assert result.contribution is None and result.supporting_count == 0
+    assert result.evidence == (
+        AssociationEvidence(
+            event_id="broken",
+            proposal_event_id=None,
+            sequence=receipt.sequence,
+            whole_digest=receipt.whole_digest,
+            material_members_digest=receipt.material_members_digest,
+            cue_members_digest=receipt.cue_members_digest,
+        ),
+    )

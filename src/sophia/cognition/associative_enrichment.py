@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 import torch
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from sophia.cognition.experience import (
     WIDTH,
@@ -40,13 +40,40 @@ class GraphAnnotation(BaseModel):
 
 
 class AssociationEvidence(BaseModel):
-    """An occurrence actually decoded from the recalled whole's members."""
+    """An exact reference to an occurrence decoded from its retained members."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    experience: Experience
+    event_id: str
+    proposal_event_id: str | None
     sequence: int = Field(gt=0)
     whole_digest: str
+    material_members_digest: str
+    cue_members_digest: str
+
+
+class AssociationMention(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    node_uuid: str
+    name: str
+    type: str
+
+
+class AssociationContribution(BaseModel):
+    """One actual decoded supporting proposal for the selected shared mention."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    event_id: str
+    annotation_event_id: str
+    sequence: int = Field(gt=0)
+    whole_digest: str
+    occurred_at: str
+    source: str
+    role: str
+    text: str | None
+    mentions: tuple[AssociationMention, ...]
 
 
 class AssociationResult(BaseModel):
@@ -57,7 +84,43 @@ class AssociationResult(BaseModel):
     associated: GraphBindingRef | None = None
     evidence: tuple[AssociationEvidence, ...] = ()
     matched_count: int = Field(default=0, ge=0)
+    supporting_count: int = Field(default=0, ge=0)
+    contribution: AssociationContribution | None = None
     reason: str | None = None
+
+    @model_validator(mode="after")
+    def validate_contribution(self) -> AssociationResult:
+        if self.matched_count < len(self.evidence):
+            raise ValueError(
+                "eligible evidence exceeds the number of recalled occurrences"
+            )
+        if self.status != "accepted":
+            if (
+                self.associated is not None
+                or self.contribution is not None
+                or self.supporting_count
+            ):
+                raise ValueError(
+                    "declined association cannot contain a selected contribution"
+                )
+            return self
+        contribution = self.contribution
+        if (
+            self.associated is None
+            or contribution is None
+            or not 0 < self.supporting_count <= len(self.evidence)
+            or not any(
+                ref.event_id == contribution.annotation_event_id
+                and ref.proposal_event_id == contribution.event_id
+                and ref.sequence == contribution.sequence
+                and ref.whole_digest == contribution.whole_digest
+                for ref in self.evidence
+            )
+        ):
+            raise ValueError(
+                "accepted association requires a referenced supporting occurrence"
+            )
+        return self
 
 
 class _Decline(Exception):
@@ -88,11 +151,27 @@ def _verify_binding(binding: GraphBinding, ref: GraphBindingRef) -> None:
         raise _Decline("invalid", "graph binding disagrees with its recorded vector")
 
 
+def _evidence_reference(match: DecodedExperience) -> AssociationEvidence:
+    content = match.experience.content
+    proposal_id = (
+        content.get("proposal_event_id") if isinstance(content, dict) else None
+    )
+    return AssociationEvidence(
+        event_id=match.experience.event_id,
+        proposal_event_id=(
+            proposal_id if isinstance(proposal_id, str) and proposal_id else None
+        ),
+        sequence=match.receipt.sequence,
+        whole_digest=match.receipt.whole_digest,
+        material_members_digest=match.receipt.material_members_digest,
+        cue_members_digest=match.receipt.cue_members_digest,
+    )
+
+
 def _proposal_evidence(
-    evidence: AssociationEvidence, annotation: GraphAnnotation
-) -> dict[str, JsonValue]:
+    experience: Experience, evidence: AssociationEvidence, annotation: GraphAnnotation
+) -> AssociationContribution:
     """Recover the original proposal's provenance from decoded material."""
-    experience = evidence.experience
     proposal = annotation.proposal
     source = proposal.get("source_service")
     metadata = proposal.get("metadata")
@@ -127,24 +206,28 @@ def _proposal_evidence(
         role = role if role in ("user", "assistant") else "proposal"
         occurred_at = proposal.get("generated_at")
     text = proposal.get("raw_text")
-    if not isinstance(occurred_at, str) or (
-        text is not None and not isinstance(text, str)
+    if (
+        not isinstance(role, str)
+        or not isinstance(occurred_at, str)
+        or (text is not None and not isinstance(text, str))
     ):
         raise _Decline("invalid", "recalled proposal has invalid text or timestamp")
-    return {
-        "event_id": annotation.proposal_event_id,
-        "annotation_event_id": experience.event_id,
-        "sequence": evidence.sequence,
-        "whole_digest": evidence.whole_digest,
-        "occurred_at": occurred_at,
-        "source": source,
-        "role": role,
-        "text": text,
-        "mentions": [
-            {"node_uuid": ref.node_uuid, "name": ref.name, "type": ref.node_type}
+    return AssociationContribution(
+        event_id=annotation.proposal_event_id,
+        annotation_event_id=experience.event_id,
+        sequence=evidence.sequence,
+        whole_digest=evidence.whole_digest,
+        occurred_at=occurred_at,
+        source=source,
+        role=role,
+        text=text,
+        mentions=tuple(
+            AssociationMention(
+                node_uuid=ref.node_uuid, name=ref.name, type=ref.node_type
+            )
             for ref in annotation.bindings
-        ],
-    }
+        ),
+    )
 
 
 class AssociationQuery:
@@ -169,6 +252,8 @@ class AssociationQuery:
         evidence: tuple[AssociationEvidence, ...] = ()
         matched_count = 0
         associated = None
+        contribution = None
+        supporting_count = 0
         reason = None
         status: AssociationStatus
         current: dict[GraphBindingRef, GraphBinding | None] = {}
@@ -205,23 +290,21 @@ class AssociationQuery:
                 and match.experience.request_id != request_id
                 and match.experience.role == "graph_bound_annotation"
             )
-            evidence = tuple(
-                AssociationEvidence(
-                    experience=match.experience,
-                    sequence=match.receipt.sequence,
-                    whole_digest=match.receipt.whole_digest,
-                )
-                for match in applicable
-            )
+            evidence = tuple(_evidence_reference(match) for match in applicable)
 
             additional: set[GraphBindingRef] = set()
             required = {binding.reference: binding.cue for binding in bindings}
+            earliest: AssociationContribution | None = None
+            supporting = 0
             for match, observed in zip(applicable, evidence, strict=True):
-                additional.update(
-                    self._additional_bindings(
-                        match, observed, required, historical, current
-                    )
+                extras, candidate = self._additional_bindings(
+                    match, observed, required, historical, current
                 )
+                additional.update(extras)
+                if extras:
+                    supporting += 1
+                    if earliest is None or candidate.sequence < earliest.sequence:
+                        earliest = candidate
 
             if not additional:
                 raise _Decline(
@@ -234,6 +317,10 @@ class AssociationQuery:
                     "matching experiences supply conflicting additional members",
                 )
             associated = next(iter(additional))
+            # Chronology selects a supporting example only after the full set
+            # of matching occurrences establishes one unambiguous extra.
+            contribution = earliest
+            supporting_count = supporting
             status = "accepted"
         except _Decline as declined:
             status, reason = declined.status, declined.reason
@@ -254,6 +341,8 @@ class AssociationQuery:
             associated=associated,
             evidence=evidence,
             matched_count=matched_count,
+            supporting_count=supporting_count,
+            contribution=contribution,
             reason=reason,
         )
 
@@ -264,7 +353,7 @@ class AssociationQuery:
         required: dict[GraphBindingRef, torch.Tensor],
         historical: dict[GraphBindingRef, GraphBinding],
         current: dict[GraphBindingRef, GraphBinding | None],
-    ) -> set[GraphBindingRef]:
+    ) -> tuple[set[GraphBindingRef], AssociationContribution]:
         experience = match.experience
         if (
             experience.kind != ExperienceKind.PROCESSING_RESULT
@@ -274,7 +363,7 @@ class AssociationQuery:
                 "invalid", "recalled graph annotation has invalid provenance"
             )
         annotation = GraphAnnotation.model_validate(experience.content)
-        _proposal_evidence(evidence, annotation)
+        candidate = _proposal_evidence(experience, evidence, annotation)
         _distinct(annotation.bindings)
         if match.cues.shape != (len(annotation.bindings), WIDTH):
             raise _Decline(
@@ -317,19 +406,15 @@ class AssociationQuery:
                 raise _Decline(
                     "invalid", "current graph binding differs from the retained member"
                 )
-        return additional
+        return additional, candidate
 
 
 def context_item(result: AssociationResult) -> dict[str, JsonValue] | None:
     """Return a provenance-bearing context addition only for an accepted result."""
     associated = result.associated
-    if result.status != "accepted" or associated is None:
+    contribution = result.contribution
+    if result.status != "accepted" or associated is None or contribution is None:
         return None
-    supporting: list[JsonValue] = []
-    for evidence in result.evidence:
-        annotation = GraphAnnotation.model_validate(evidence.experience.content)
-        if associated in annotation.bindings:
-            supporting.append(_proposal_evidence(evidence, annotation))
     return {
         "kind": "association",
         "node_uuid": associated.node_uuid,
@@ -340,6 +425,7 @@ def context_item(result: AssociationResult) -> dict[str, JsonValue] | None:
             "relation": "shared_mention",
             "cue_names": [ref.name for ref in result.cues],
             "evidence_status": "unverified",
-            "evidence": supporting,
+            "supporting_count": result.supporting_count,
+            "evidence": [contribution.model_dump(mode="json")],
         },
     }

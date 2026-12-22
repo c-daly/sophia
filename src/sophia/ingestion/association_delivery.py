@@ -225,7 +225,7 @@ class AssociationDelivery:
 
         result = plan.result
         recalled_ids = tuple(
-            dict.fromkeys(evidence.experience.event_id for evidence in result.evidence)
+            dict.fromkeys(evidence.event_id for evidence in result.evidence)
         )
         self._experiences.admit(
             Experience(
