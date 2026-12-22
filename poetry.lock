@@ -277,6 +277,27 @@ files = [
 colorama = {version = "*", markers = "platform_system == \"Windows\""}
 
 [[package]]
+name = "cliste-codecs"
+version = "0.2.0"
+description = ""
+optional = false
+python-versions = ">=3.12,<3.13"
+groups = ["main"]
+files = [
+    {file = "cliste_codecs-0.2.0-py3-none-any.whl", hash = "sha256:878e8d1182168f7ce375440ddc3f3e37762c76dd6b177f6f16ff48fef3966e2f"},
+]
+
+[package.dependencies]
+cliste-core = "0.2.0"
+
+[package.extras]
+video = ["av (>=15.1,<16)"]
+
+[package.source]
+type = "url"
+url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.2.0/cliste_codecs-0.2.0-py3-none-any.whl"
+
+[[package]]
 name = "cliste-core"
 version = "0.2.0"
 description = ""
@@ -3521,4 +3542,4 @@ otel = ["opentelemetry-exporter-otlp", "opentelemetry-sdk"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "ddcd2ed643e7c47e497e42c34b0ee04816f69a18dda700570406cbbbae20992e"
+content-hash = "2416b40d675a6875ca015eb034a8f55430d360322017609fe9d97d75380d5cdc"

@@ -3,7 +3,7 @@
 import asyncio
 import os
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional
 
@@ -286,6 +286,18 @@ _redis_direct: Optional[Any] = None
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan context manager."""
+    try:
+        async with AsyncExitStack() as resources:
+            async with _service_lifespan(app, resources):
+                yield
+    finally:
+        app.state.experience_coordinator = None
+
+
+@asynccontextmanager
+async def _service_lifespan(
+    app: FastAPI, resources: AsyncExitStack
+) -> AsyncIterator[None]:
     global _planner, _executor, _hcg_client, _cwm_g, _cwm_a, _cwm_a_state, _kg
     global _jepa_runner, _media_storage, _media_ingestion, _cwm_persistence
     global _feedback_dispatcher, _feedback_worker, _feedback_worker_task
@@ -295,6 +307,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Startup
     logger.info("Starting Sophia API service...")
+    app.state.experience_coordinator = None
+    experience_service = None
 
     # Initialize OpenTelemetry
     otlp_endpoint = get_env_value("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -406,6 +420,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             database=_hcg_client.database,
         )
         logger.info("CWM persistence service initialized")
+
+        # Restore the continuing life before starting any proposal consumers.
+        try:
+            from sophia.cognition.experience_service import ExperienceService
+
+            life_id = (
+                get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia") or "sophia"
+            )
+            interval = int(
+                get_env_value("SOPHIA_MEMORY_CHECKPOINT_INTERVAL", default="64") or "64"
+            )
+            experience_service = await ExperienceService.start(
+                _hcg_client.driver,
+                _hcg_client.database,
+                life_id,
+                checkpoint_interval=interval,
+            )
+            resources.push_async_callback(experience_service.close)
+            app.state.experience_coordinator = experience_service.coordinator
+            logger.info(
+                "Continuing experiential memory restored", extra={"life_id": life_id}
+            )
+        except Exception:
+            logger.exception("Continuing experiential memory unavailable")
 
     # Initialize media ingestion services
     storage_root = (
@@ -646,6 +684,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             pass
         logger.info("Proposal worker stopped")
 
+    if experience_service is not None:
+        try:
+            await experience_service.close()
+        except Exception:
+            logger.exception("Error closing continuing experiential memory")
+        finally:
+            app.state.experience_coordinator = None
+
     # Stop feedback worker
     if _feedback_worker:
         _feedback_worker.stop()
@@ -746,6 +792,15 @@ def create_app() -> FastAPI:
             dependencies["milvus"] = DependencyStatus(
                 status="unavailable", connected=False
             )
+
+        experience_coordinator = getattr(app.state, "experience_coordinator", None)
+        memory_available = (
+            experience_coordinator is not None and experience_coordinator.available
+        )
+        dependencies["experiential_memory"] = DependencyStatus(
+            status="healthy" if memory_available else "unavailable",
+            connected=memory_available,
+        )
 
         all_healthy = all(d.status == "healthy" for d in dependencies.values())
         overall_status: Literal["healthy", "degraded"] = (

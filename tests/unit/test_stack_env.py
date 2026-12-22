@@ -90,6 +90,28 @@ printf '%s\\n' "$REDIS_URL" "$SOPHIA_URL"
     ]
 
 
+def test_experience_tests_mark_the_compose_database_and_use_its_actual_port() -> None:
+    result = _run_shell(
+        """
+docker() {
+    case "$*" in
+        *' port neo4j 7687') printf '127.0.0.1:54742\\n';;
+        *' ps -q neo4j') printf 'abcdef123456\\n';;
+        *' exec -T neo4j cypher-shell '*"MERGE (:SophiaExperienceTestMarker {id:'abcdef123456'})") return 0;;
+        *) return 1;;
+    esac
+}
+sophia_experience_test_target || exit 1
+printf '%s\\n' "$SOPHIA_EXPERIENCE_TEST_URI" "$SOPHIA_EXPERIENCE_TEST_MARKER"
+""",
+        NEO4J_URI="bolt://localhost:7687",
+        NEO4J_USER="neo4j",
+        NEO4J_PASSWORD="test-password",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["bolt://127.0.0.1:54742", "abcdef123456"]
+
+
 @pytest.mark.parametrize("endpoint", ["not-a-port", "127.0.0.1:65536", "host:0"])
 def test_invalid_published_port_fails(endpoint: str) -> None:
     result = _run_shell(
