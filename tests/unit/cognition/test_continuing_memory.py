@@ -3,7 +3,7 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
-from threading import Event
+from threading import Event, current_thread
 
 import pytest
 import torch
@@ -172,7 +172,10 @@ def test_uncertain_admission_replays_to_exactly_one_occurrence(stage):
     store.fail = stage
     with pytest.raises(ConnectionError, match=stage):
         service.admit(input_event, cue)
+    if stage in {"after_append", "before_complete", "after_complete"}:
+        assert not service.available
     receipt = service.admit(input_event, cue)
+    assert service.available
     assert receipt.sequence == memory.sequence == len(store.entries) == 1
     assert len(service.recall(cue)) == 1
     assert service.recall(cue)[0].experience == input_event
@@ -194,6 +197,7 @@ def test_process_restart_with_pending_journal_preserves_exact_clock_and_receipt(
     with pytest.raises(ConnectionError):
         service.admit(experience("2"), cue)
     # Model process death and lease expiry without graceful checkpoint publication.
+    memory._stop_heartbeat()
     store.writer = None
     restarted = ContinuingMemory(store, "test-life")
     result = coordinator(restarted).recall(cue)
@@ -293,18 +297,17 @@ def test_same_seed_checkpoint_swap_does_not_change_durable_experience(change):
 async def test_cancelled_close_still_waits_for_renewal_and_releases():
     entered, finish = Event(), Event()
 
-    class BlockingMemory:
-        closed = False
+    class BlockingJournal(JournalDouble):
+        def renew(self, life_id, writer_id):
+            super().renew(life_id, writer_id)
+            if current_thread().name == "sophia-memory-lease":
+                entered.set()
+                assert finish.wait(timeout=5)
 
-        def renew(self):
-            entered.set()
-            assert finish.wait(timeout=5)
-
-        def close(self):
-            self.closed = True
-
-    memory = BlockingMemory()
-    service = ExperienceService(memory, heartbeat_seconds=0.01)
+    store = BlockingJournal()
+    store.lease_seconds = 1
+    memory = ContinuingMemory(store, "test-life")
+    service = ExperienceService(memory)
     assert await asyncio.to_thread(entered.wait, 5)
     closing = asyncio.create_task(service.close())
     await asyncio.sleep(0)
@@ -314,7 +317,35 @@ async def test_cancelled_close_still_waits_for_renewal_and_releases():
     with pytest.raises(asyncio.CancelledError):
         await closing
     await service.close()
-    assert memory.closed
+    assert store.writer is None
+    assert not memory.available
+
+
+def test_writer_lease_renews_during_checkpoint_validation(monkeypatch):
+    entered = Event()
+
+    class ObservedJournal(JournalDouble):
+        def renew(self, life_id, writer_id):
+            super().renew(life_id, writer_id)
+            if current_thread().name == "sophia-memory-lease":
+                entered.set()
+
+    store = ObservedJournal()
+    store.lease_seconds = 1
+    verify = ContinuingMemory._verified_base
+
+    def slow_verify(memory, state):
+        # Hold the restore thread until the independent heartbeat renews.
+        assert entered.wait(timeout=5)
+        return verify(memory, state)
+
+    monkeypatch.setattr(ContinuingMemory, "_verified_base", slow_verify)
+    memory = ContinuingMemory(store, "test-life")
+    try:
+        assert memory.available
+        assert entered.is_set()
+    finally:
+        memory.close()
 
 
 @pytest.mark.asyncio

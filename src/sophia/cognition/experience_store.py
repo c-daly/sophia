@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 import hashlib
 import logging
 from typing import Any, Protocol, TypeVar, cast
+from uuid import uuid4
 
 from neo4j import Driver, ManagedTransaction
 
@@ -37,6 +38,8 @@ class StoreState:
 
 class ExperienceStore(Protocol):
     """One durable journal per life, with a unique writer identity per owner."""
+
+    lease_seconds: int
 
     def claim(self, life_id: str, writer_id: str) -> None: ...
     def renew(self, life_id: str, writer_id: str) -> None: ...
@@ -156,13 +159,13 @@ def _write_chunks(
         ).consume()
 
 
-def _read_chunks(
+def _verified_chunks(
     tx: ManagedTransaction,
     life_id: str,
     record_key: str,
     kind: str,
     manifest: Mapping[str, Any],
-) -> bytes:
+) -> Iterator[bytes | bytearray]:
     size, digest, count = _checked_manifest(manifest, kind)
     result = tx.run(
         "MATCH (c:SophiaMemoryChunk {life_id:$life_id, record_key:$record_key, kind:$kind}) "
@@ -171,7 +174,8 @@ def _read_chunks(
         record_key=record_key,
         kind=kind,
     )
-    payload = bytearray()
+    checksum = hashlib.sha256()
+    length = 0
     observed = 0
     for chunk in result:
         data = chunk["data"]
@@ -179,17 +183,27 @@ def _read_chunks(
             chunk["position"] != observed
             or observed >= count
             or not isinstance(data, (bytes, bytearray))
-            or len(data) != min(_CHUNK_BYTES, size - len(payload))
+            or len(data) != min(_CHUNK_BYTES, size - length)
         ):
             raise CorruptExperienceStore(f"invalid {kind} chunks")
-        payload.extend(data)
+        checksum.update(data)
+        length += len(data)
         observed += 1
-    if (
-        observed != count
-        or len(payload) != size
-        or hashlib.sha256(payload).hexdigest() != digest
-    ):
+        yield data
+    if observed != count or length != size or checksum.hexdigest() != digest:
         raise CorruptExperienceStore(f"{kind} checksum or chunk count mismatch")
+
+
+def _read_chunks(
+    tx: ManagedTransaction,
+    life_id: str,
+    record_key: str,
+    kind: str,
+    manifest: Mapping[str, Any],
+) -> bytes:
+    payload = bytearray()
+    for data in _verified_chunks(tx, life_id, record_key, kind, manifest):
+        payload.extend(data)
     return bytes(payload)
 
 
@@ -346,7 +360,10 @@ class Neo4jExperienceStore:
             self._renew_locked(tx, life_id)
             return result
 
-        with self._driver.session(database=self._database) as session:
+        # A verify-only chunk scan must also bound the driver's fetch buffer.
+        with self._driver.session(
+            database=self._database, fetch_size=_CHUNK_BATCH
+        ) as session:
             return session.execute_write(run)
 
     def renew(self, life_id: str, writer_id: str) -> None:
@@ -451,6 +468,37 @@ class Neo4jExperienceStore:
             self._receipt(tx, life_id, record, completed),
         )
 
+    def _ordered_journal(
+        self, tx: ManagedTransaction, life_id: str, admitted: int
+    ) -> Iterator[tuple[int, str, dict[str, Any]]]:
+        records = [
+            cast(dict[str, Any], record["state"])
+            for record in tx.run(
+                "MATCH (j:SophiaExperienceJournal {life_id:$life_id}) "
+                "RETURN properties(j) AS state ORDER BY j.sequence",
+                life_id=life_id,
+            )
+        ]
+        if len(records) != admitted:
+            raise CorruptExperienceStore(
+                "journal entry count disagrees with admission sequence"
+            )
+        for expected, record in enumerate(records, 1):
+            sequence, event_id = self._validate_record(record, admitted)
+            if sequence != expected:
+                raise CorruptExperienceStore("noncontiguous journal sequence")
+            yield sequence, event_id, record
+
+    def _verify_complete_journal(
+        self, tx: ManagedTransaction, life_id: str, admitted: int, completed: int
+    ) -> None:
+        for sequence, _, record in self._ordered_journal(tx, life_id, admitted):
+            for _ in _verified_chunks(
+                tx, life_id, _journal_key(sequence), "payload", record
+            ):
+                pass
+            self._receipt(tx, life_id, record, completed)
+
     def append(
         self, life_id: str, writer_id: str, event_id: str, payload: bytes
     ) -> JournalEntry:
@@ -528,9 +576,9 @@ class Neo4jExperienceStore:
         self._owned(life_id, writer_id, run)
 
     @staticmethod
-    def _read_checkpoint(
+    def _checkpoint_record(
         tx: ManagedTransaction, life_id: str, generation: Any, completed: int
-    ) -> Checkpoint:
+    ) -> tuple[int, dict[str, Any]]:
         if not isinstance(generation, str) or not generation:
             raise CorruptExperienceStore("invalid checkpoint generation pointer")
         result = tx.run(
@@ -542,20 +590,63 @@ class Neo4jExperienceStore:
         if result is None:
             raise CorruptExperienceStore("checkpoint generation is missing")
         state = cast(dict[str, Any], result["state"])
+        if state.get("quarantined"):
+            raise CorruptExperienceStore("checkpoint generation was quarantined")
         sequence = state.get("sequence")
         if type(sequence) is not int or not 0 <= sequence <= completed:
             raise CorruptExperienceStore(
                 "checkpoint covers an invalid journal sequence"
             )
         _, digest, _ = _checked_manifest(state, "payload")
-        if generation != f"{sequence}:{digest}":
+        expected = f"{sequence}:{digest}"
+        # Previously stored generations used just sequence and digest. New
+        # physical copies include a unique suffix, leaving content identity in
+        # the manifest while allowing exact-byte repair of a damaged copy.
+        prefix, _, suffix = generation.rpartition(":")
+        if generation != expected and not (
+            prefix == expected
+            and len(suffix) == 32
+            and all(c in "0123456789abcdef" for c in suffix)
+        ):
             raise CorruptExperienceStore(
                 "checkpoint generation disagrees with its manifest"
             )
+        return sequence, state
+
+    @classmethod
+    def _read_checkpoint(
+        cls, tx: ManagedTransaction, life_id: str, generation: Any, completed: int
+    ) -> Checkpoint:
+        sequence, state = cls._checkpoint_record(tx, life_id, generation, completed)
         return Checkpoint(
             sequence,
             _read_chunks(tx, life_id, _checkpoint_key(generation), "payload", state),
         )
+
+    @classmethod
+    def _verify_checkpoint(
+        cls, tx: ManagedTransaction, life_id: str, generation: Any, completed: int
+    ) -> None:
+        _, state = cls._checkpoint_record(tx, life_id, generation, completed)
+        for _ in _verified_chunks(
+            tx, life_id, _checkpoint_key(generation), "payload", state
+        ):
+            pass
+
+    @staticmethod
+    def _quarantine(
+        tx: ManagedTransaction, life_id: str, generation: Any, reason: str
+    ) -> None:
+        if not isinstance(generation, str) or not generation:
+            return
+        tx.run(
+            "MATCH (c:SophiaMemoryCheckpoint {life_id:$life_id,generation:$generation}) "
+            "SET c.quarantined=true, c.quarantine_reason=coalesce(c.quarantine_reason,$reason), "
+            "c.quarantined_at=coalesce(c.quarantined_at,datetime.realtime())",
+            life_id=life_id,
+            generation=generation,
+            reason=reason,
+        ).consume()
 
     def _verified_checkpoint(
         self,
@@ -571,17 +662,60 @@ class Neo4jExperienceStore:
         try:
             checkpoint = self._read_checkpoint(tx, life_id, active, completed)
         except CorruptExperienceStore as error:
+            self._quarantine(tx, life_id, active, "storage_integrity")
             logger.warning(
                 "Cannot read active Cliste checkpoint for life %r: %s", life_id, error
             )
             if previous is None or previous == active:
                 raise
-            checkpoint = self._read_checkpoint(tx, life_id, previous, completed)
+            try:
+                checkpoint = self._read_checkpoint(tx, life_id, previous, completed)
+            except CorruptExperienceStore:
+                self._quarantine(tx, life_id, previous, "storage_integrity")
+                raise
             logger.warning(
                 "Restoring previous verified checkpoint for life %r", life_id
             )
             return checkpoint, previous
         return checkpoint, active
+
+    def _prune_checkpoints(
+        self, tx: ManagedTransaction, life_id: str, completed: int, keep: list[str]
+    ) -> None:
+        """Keep the active and prior verified copies, plus damaged evidence.
+
+        Only delete an enumerated, verified checkpoint's own payload chunks. An
+        orphan or a checkpoint failing validation is preserved for inspection.
+        """
+        generations = [
+            record["generation"]
+            for record in tx.run(
+                "MATCH (c:SophiaMemoryCheckpoint {life_id:$life_id}) "
+                "WHERE NOT coalesce(c.quarantined,false) AND NOT c.generation IN $keep "
+                "RETURN c.generation AS generation",
+                life_id=life_id,
+                keep=keep,
+            )
+        ]
+        for generation in generations:
+            try:
+                self._verify_checkpoint(tx, life_id, generation, completed)
+            except CorruptExperienceStore:
+                self._quarantine(tx, life_id, generation, "storage_integrity")
+                logger.warning(
+                    "Preserving unreadable historical checkpoint for life %r", life_id
+                )
+                continue
+            tx.run(
+                "MATCH (c:SophiaMemoryChunk {life_id:$life_id,record_key:$key,kind:'payload'}) DELETE c",
+                life_id=life_id,
+                key=_checkpoint_key(generation),
+            ).consume()
+            tx.run(
+                "MATCH (c:SophiaMemoryCheckpoint {life_id:$life_id,generation:$generation}) DELETE c",
+                life_id=life_id,
+                generation=generation,
+            ).consume()
 
     def load(
         self,
@@ -604,17 +738,26 @@ class Neo4jExperienceStore:
         def run(tx: ManagedTransaction, state: dict[str, Any]) -> StoreState:
             admitted, completed = self._watermarks(state)
             if genesis:
+                for candidate in (
+                    state.get("checkpoint_generation"),
+                    state.get("previous_checkpoint_generation"),
+                ):
+                    self._quarantine(tx, life_id, candidate, "owner_rejected")
                 checkpoint, generation = None, None
                 logger.warning(
                     "Verifying complete journal from genesis for life %r", life_id
                 )
             elif previous:
+                self._quarantine(
+                    tx, life_id, state.get("checkpoint_generation"), "owner_rejected"
+                )
                 generation = state.get("previous_checkpoint_generation")
                 try:
                     checkpoint = self._read_checkpoint(
                         tx, life_id, generation, completed
                     )
                 except CorruptExperienceStore as error:
+                    self._quarantine(tx, life_id, generation, "storage_integrity")
                     logger.warning(
                         "No verified previous checkpoint for life %r (%s); verifying complete journal",
                         life_id,
@@ -633,25 +776,19 @@ class Neo4jExperienceStore:
                 previous or genesis or generation != state.get("checkpoint_generation")
             )
             covered = checkpoint.sequence if checkpoint is not None else 0
-            records = [
-                cast(dict[str, Any], record["state"])
-                for record in tx.run(
-                    "MATCH (j:SophiaExperienceJournal {life_id:$life_id}) "
-                    "RETURN properties(j) AS state ORDER BY j.sequence",
-                    life_id=life_id,
-                )
-            ]
-            if len(records) != admitted:
-                raise CorruptExperienceStore(
-                    "journal entry count disagrees with admission sequence"
-                )
             receipts = []
             entries = []
-            for expected, record in enumerate(records, 1):
-                sequence, event_id = self._validate_record(record, admitted)
-                if sequence != expected:
-                    raise CorruptExperienceStore("noncontiguous journal sequence")
+            for sequence, event_id, record in self._ordered_journal(
+                tx, life_id, admitted
+            ):
                 if sequence <= covered:
+                    # The checkpoint provides fast restoration, but the journal
+                    # remains permanent authoritative material. Verify covered
+                    # payload chunks without retaining their bytes in StoreState.
+                    for _ in _verified_chunks(
+                        tx, life_id, _journal_key(sequence), "payload", record
+                    ):
+                        pass
                     receipt = self._receipt(tx, life_id, record, completed)
                     if receipt is None:
                         raise CorruptExperienceStore(
@@ -686,43 +823,68 @@ class Neo4jExperienceStore:
         _validate_bytes(checkpoint.payload)
 
         def run(tx: ManagedTransaction, state: dict[str, Any]) -> None:
-            _, completed = self._watermarks(state)
+            admitted, completed = self._watermarks(state)
             if checkpoint.sequence != completed:
                 raise JournalConflictError(
                     "checkpoint must cover the latest completed sequence"
                 )
             manifest = _manifest(checkpoint.payload, "payload")
-            generation = f"{checkpoint.sequence}:{manifest['payload_digest']}"
             recovery = state.get("recovery_writer") == writer_id
             if recovery:
                 previous_generation = state.get("recovery_generation")
-                previous = (
-                    self._read_checkpoint(tx, life_id, previous_generation, completed)
-                    if previous_generation is not None
-                    else None
-                )
-            else:
-                previous, previous_generation = self._verified_checkpoint(
-                    tx, life_id, state, completed
-                )
-            if previous_generation == generation:
-                if previous != checkpoint:
-                    raise CorruptExperienceStore(
-                        "checkpoint bytes disagree with generation identity"
+                try:
+                    previous = (
+                        self._read_checkpoint(
+                            tx, life_id, previous_generation, completed
+                        )
+                        if previous_generation is not None
+                        else None
                     )
-                if state.get("checkpoint_generation") == generation and not recovery:
-                    return
-                # Republish the verified fallback if recovery produced exactly
-                # the same bytes. A damaged active generation stays inspectable,
-                # but is never selected as the only fallback.
-                previous_generation = None
-            result = tx.run(
-                "MATCH (c:SophiaMemoryCheckpoint {life_id:$life_id,generation:$generation}) "
-                "RETURN c.generation AS generation",
-                life_id=life_id,
-                generation=generation,
-            ).single()
-            if result is None:
+                except CorruptExperienceStore:
+                    # The owner already reconstructed the complete memory. A
+                    # now-damaged recovery base cannot serve as its fallback.
+                    self._quarantine(
+                        tx, life_id, previous_generation, "storage_integrity"
+                    )
+                    self._verify_complete_journal(tx, life_id, admitted, completed)
+                    previous, previous_generation = None, None
+            else:
+                try:
+                    previous, previous_generation = self._verified_checkpoint(
+                        tx, life_id, state, completed
+                    )
+                except CorruptExperienceStore:
+                    # A live owner with a verified complete journal can supply
+                    # a replacement even when no older checkpoint survives.
+                    # The failures above already quarantined damaged copies.
+                    self._verify_complete_journal(tx, life_id, admitted, completed)
+                    previous, previous_generation = None, None
+            if (
+                previous == checkpoint
+                and previous_generation == state.get("checkpoint_generation")
+                and not recovery
+            ):
+                # Retry of an already published, verified active generation.
+                # Retention also applies to an older store on its first retry.
+                generation = previous_generation
+                assert generation is not None
+                prior = state.get("previous_checkpoint_generation")
+                if prior == generation:
+                    prior = None
+                if prior is not None:
+                    try:
+                        self._verify_checkpoint(tx, life_id, prior, completed)
+                    except CorruptExperienceStore:
+                        self._quarantine(tx, life_id, prior, "storage_integrity")
+                        prior = None
+                previous_generation = prior
+            else:
+                # Generation names identify physical snapshots, not just their
+                # content. Exact-byte replay can repair a corrupted snapshot
+                # while retaining its original node and surviving chunks.
+                generation = (
+                    f"{checkpoint.sequence}:{manifest['payload_digest']}:{uuid4().hex}"
+                )
                 tx.run(
                     "CREATE (c:SophiaMemoryCheckpoint "
                     "{life_id:$life_id,generation:$generation,sequence:$sequence}) SET c += $manifest",
@@ -750,5 +912,9 @@ class Neo4jExperienceStore:
                 generation=generation,
                 previous=previous_generation,
             ).consume()
+            keep = [generation]
+            if previous_generation is not None:
+                keep.append(previous_generation)
+            self._prune_checkpoints(tx, life_id, completed, keep)
 
         self._owned(life_id, writer_id, run)

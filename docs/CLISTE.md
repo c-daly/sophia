@@ -48,6 +48,14 @@ journal. It validates reconstructed identities and experience times against the
 durable receipts before serving requests. A graceful shutdown publishes a
 checkpoint and releases the writer lease.
 
+Checkpoint housekeeping retains the active verified snapshot and its previous
+verified fallback. Damaged or rejected snapshots are quarantined for inspection.
+The permanent journal and its admission receipts are retained in full.
+
+Lease renewal continues independently during long history restores and other
+memory operations. The `/health` response includes the `experiential_memory`
+dependency so a failed restore or unavailable writer is visible to operators.
+
 Admission and retrieval are available through Sophia's internal experience
 coordinator. Delivery of all actual conversation events and reciprocal HCG
 enrichment are the companion integration work.

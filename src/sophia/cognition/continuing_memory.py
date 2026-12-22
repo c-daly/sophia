@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import RLock
+from threading import Event, RLock, Thread
+from time import monotonic
 from uuid import uuid4
 
 import torch
@@ -44,6 +45,10 @@ class ContinuingMemory:
         self._writer_id = str(uuid4())
         self._checkpoint_interval = checkpoint_interval
         self._lock = RLock()
+        self._heartbeat_stop = Event()
+        self._heartbeat: Thread | None = None
+        self._lease_healthy = False
+        self._last_renewed = 0.0
         self._closed = False
         self._dirty = True
         self._sequence = 0
@@ -52,8 +57,18 @@ class ContinuingMemory:
         self._receipts: dict[str, AdmissionReceipt] = {}
         try:
             self._store.claim(self._life_id, self._writer_id)
+            self._lease_healthy = True
+            self._last_renewed = monotonic()
+            # Renewal must run independently of lengthy checkpoint validation,
+            # journal replay, or memory operations protected by the owner lock.
+            heartbeat = Thread(
+                target=self._maintain_lease, name="sophia-memory-lease", daemon=True
+            )
+            heartbeat.start()
+            self._heartbeat = heartbeat
             self._restore()
         except Exception:
+            self._stop_heartbeat()
             try:
                 self._store.release(self._life_id, self._writer_id)
             except Exception:
@@ -63,6 +78,37 @@ class ContinuingMemory:
     @property
     def life_id(self) -> str:
         return self._life_id
+
+    @property
+    def available(self) -> bool:
+        return (
+            not self._closed
+            and not self._dirty
+            and self._lease_healthy
+            and monotonic() - self._last_renewed < self._store.lease_seconds
+        )
+
+    def _renew_lease(self) -> None:
+        try:
+            self._store.renew(self._life_id, self._writer_id)
+        except Exception:
+            self._lease_healthy = False
+            raise
+        else:
+            self._last_renewed = monotonic()
+            self._lease_healthy = True
+
+    def _maintain_lease(self) -> None:
+        while not self._heartbeat_stop.wait(self._store.lease_seconds / 3):
+            try:
+                self._renew_lease()
+            except Exception:
+                logger.exception("Continuing experiential memory lease renewal failed")
+
+    def _stop_heartbeat(self) -> None:
+        self._heartbeat_stop.set()
+        if self._heartbeat is not None:
+            self._heartbeat.join()
 
     @property
     def sequence(self) -> int:
@@ -211,7 +257,7 @@ class ContinuingMemory:
         self._checkpoint_sequence = checkpoint_sequence
         if state.recovered:
             self._checkpoint(force=True)
-        self._store.renew(self._life_id, self._writer_id)
+        self._renew_lease()
         self._dirty = False
 
     def _replay(self, memory: Memory, entry: JournalEntry) -> AdmissionReceipt:
@@ -232,14 +278,9 @@ class ContinuingMemory:
     def _ensure_ready(self) -> None:
         if self._closed:
             raise RuntimeError("continuing memory is closed")
-        self._store.renew(self._life_id, self._writer_id)
+        self._renew_lease()
         if self._dirty:
             self._restore()
-
-    def renew(self) -> None:
-        """Renew the fenced writer lease during idle service periods."""
-        with self._lock:
-            self._ensure_ready()
 
     def admit(self, encoded: EncodedExperience) -> AdmissionReceipt:
         """Commit an event exactly once, resolving ambiguous failures on the next call."""
@@ -299,7 +340,7 @@ class ContinuingMemory:
                         )
                     results.append(RecalledOccurrence(receipt, material, members[1:]))
             # A slow recall may have crossed a lease expiry; reject stale answers.
-            self._store.renew(self._life_id, self._writer_id)
+            self._renew_lease()
             return tuple(results)
 
     def _checkpoint(self, *, force: bool = False) -> None:
@@ -321,4 +362,5 @@ class ContinuingMemory:
                 self._checkpoint()
             finally:
                 self._closed = True
+                self._stop_heartbeat()
                 self._store.release(self._life_id, self._writer_id)

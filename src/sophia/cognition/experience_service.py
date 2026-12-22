@@ -38,6 +38,10 @@ class ExperienceCoordinator:
     def life_id(self) -> str:
         return self._memory.life_id
 
+    @property
+    def available(self) -> bool:
+        return self._memory.available
+
     def admit(
         self, experience: Experience, cues: torch.Tensor | None = None
     ) -> AdmissionReceipt:
@@ -50,17 +54,14 @@ class ExperienceCoordinator:
 
 
 class ExperienceService:
-    """Retain the owner for the whole lifespan and renew its durable writer lease."""
+    """Retain and shut down the continuing owner across the service lifespan."""
 
-    def __init__(self, memory: ContinuingMemory, *, heartbeat_seconds: float) -> None:
+    def __init__(self, memory: ContinuingMemory) -> None:
         self._memory = memory
         self.coordinator = ExperienceCoordinator(
             memory, ExperienceEncoder(), ExperienceDecoder()
         )
-        self._heartbeat_seconds = heartbeat_seconds
-        self._stop = asyncio.Event()
         self._closing: asyncio.Task[None] | None = None
-        self._heartbeat = asyncio.create_task(self._maintain_lease())
 
     @classmethod
     async def start(
@@ -95,28 +96,10 @@ class ExperienceService:
                 finally:
                     raise
             else:
-                return cls(memory, heartbeat_seconds=store.lease_seconds / 3)
-
-    async def _maintain_lease(self) -> None:
-        while not self._stop.is_set():
-            try:
-                await asyncio.wait_for(
-                    self._stop.wait(), timeout=self._heartbeat_seconds
-                )
-            except TimeoutError:
-                try:
-                    await asyncio.to_thread(self._memory.renew)
-                except Exception:
-                    logger.exception(
-                        "Continuing experiential memory lease renewal failed"
-                    )
+                return cls(memory)
 
     async def _shutdown(self) -> None:
-        self._stop.set()
-        try:
-            await self._heartbeat
-        finally:
-            await asyncio.to_thread(self._memory.close)
+        await asyncio.to_thread(self._memory.close)
 
     async def close(self) -> None:
         if self._closing is None:

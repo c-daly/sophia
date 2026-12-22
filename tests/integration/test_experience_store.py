@@ -325,13 +325,116 @@ def test_owner_directed_recovery_does_not_republish_rejected_active_as_fallback(
             "RETURN l.checkpoint_generation AS active,l.previous_checkpoint_generation AS previous",
             life=life,
         ).single(strict=True)
-        assert state["previous"] == "1:" + hashlib.sha256(first.payload).hexdigest()
+        assert state["previous"].startswith(
+            "1:" + hashlib.sha256(first.payload).hexdigest()
+        )
+        rejected_generation = session.run(
+            "MATCH (c:SophiaMemoryCheckpoint {life_id:$life,sequence:2}) "
+            "WHERE c.quarantined=true RETURN c.generation AS generation, c.quarantine_reason AS reason",
+            life=life,
+        ).single(strict=True)
+        assert rejected_generation["reason"] == "owner_rejected"
+        assert rejected_generation["generation"] not in (
+            state["active"],
+            state["previous"],
+        )
         session.run(
             "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:'payload'}) DELETE c",
             life=life,
             key="checkpoint:" + state["active"],
         ).consume()
     assert store.load(life, "writer").checkpoint == first
+
+
+def test_checkpoint_retention_prunes_only_verified_healthy_copies(isolated_life):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "writer")
+    for sequence in range(1, 6):
+        event_id = str(sequence)
+        payload, receipt = bytes([sequence]), bytes([sequence + 10])
+        store.append(life, "writer", event_id, payload)
+        store.complete(life, "writer", sequence, receipt)
+        snapshot = Checkpoint(
+            sequence, bytes([sequence]) * (experience_store._CHUNK_BYTES + 3)
+        )
+        store.checkpoint(life, "writer", snapshot)
+        store.checkpoint(life, "writer", snapshot)  # identical retry
+        with driver.session(database="neo4j") as session:
+            if sequence == 1:
+                # Existing data from the original deterministic generation format
+                # must remain readable, and can later be safely pruned.
+                generation = session.run(
+                    "MATCH (l:SophiaMemoryLife {life_id:$life}) RETURN l.checkpoint_generation AS generation",
+                    life=life,
+                ).single(strict=True)["generation"]
+                legacy = "1:" + hashlib.sha256(snapshot.payload).hexdigest()
+                session.run(
+                    "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$old}) SET c.record_key=$new",
+                    life=life,
+                    old="checkpoint:" + generation,
+                    new="checkpoint:" + legacy,
+                ).consume()
+                session.run(
+                    "MATCH (c:SophiaMemoryCheckpoint {life_id:$life,generation:$old}) SET c.generation=$legacy "
+                    "WITH c MATCH (l:SophiaMemoryLife {life_id:$life}) SET l.checkpoint_generation=$legacy",
+                    life=life,
+                    old=generation,
+                    legacy=legacy,
+                ).consume()
+            generations = list(
+                session.run(
+                    "MATCH (c:SophiaMemoryCheckpoint {life_id:$life}) RETURN c.generation AS generation, "
+                    "c.sequence AS sequence, coalesce(c.quarantined,false) AS quarantined",
+                    life=life,
+                )
+            )
+            healthy = [row for row in generations if not row["quarantined"]]
+            assert {row["sequence"] for row in healthy} == set(
+                range(max(1, sequence - 1), sequence + 1)
+            )
+            assert len(healthy) == min(2, sequence)
+            assert {row["sequence"] for row in generations if row["quarantined"]} == (
+                {2} if sequence >= 4 else set()
+            )
+            checkpoint_chunks = list(
+                session.run(
+                    "MATCH (c:SophiaMemoryChunk {life_id:$life}) WHERE c.record_key STARTS WITH 'checkpoint:' "
+                    "RETURN c.record_key AS key, c.position AS position",
+                    life=life,
+                )
+            )
+            assert {row["key"] for row in checkpoint_chunks} == {
+                "checkpoint:" + row["generation"] for row in generations
+            }
+            assert len(checkpoint_chunks) == 2 * len(generations) - int(sequence >= 4)
+            journal_chunks = list(
+                session.run(
+                    "MATCH (c:SophiaMemoryChunk {life_id:$life}) WHERE c.record_key STARTS WITH 'journal:' "
+                    "RETURN c.record_key AS key, c.kind AS kind",
+                    life=life,
+                )
+            )
+            assert {(row["key"], row["kind"]) for row in journal_chunks} == {
+                (f"journal:{i}", kind)
+                for i in range(1, sequence + 1)
+                for kind in ("payload", "receipt")
+            }
+            if sequence == 3:
+                # Damage the previous generation (sequence 2). The next healthy
+                # publication must quarantine and retain its surviving chunk.
+                previous = next(
+                    row["generation"] for row in generations if row["sequence"] == 2
+                )
+                session.run(
+                    "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:'payload',position:0}) DELETE c",
+                    life=life,
+                    key="checkpoint:" + previous,
+                ).consume()
+        assert store.load(life, "writer").checkpoint == snapshot
+    assert store.append(life, "writer", "1", b"\x01") == JournalEntry(
+        1, "1", b"\x01", b"\x0b"
+    )
 
 
 def test_interruptions_roll_back_before_admission_receipt_or_publication(
@@ -374,12 +477,15 @@ def test_interruptions_roll_back_before_admission_receipt_or_publication(
     store.checkpoint(life, "writer", Checkpoint(2, b"new snapshot"))
 
 
-def test_missing_journal_chunk_never_returns_unverified_payload(isolated_life):
+@pytest.mark.parametrize("covered", [False, True])
+def test_missing_journal_chunk_never_returns_unverified_payload(isolated_life, covered):
     driver, life = isolated_life
     store = Neo4jExperienceStore(driver)
     store.claim(life, "writer")
     entry = store.append(life, "writer", "first", b"experience")
     store.complete(life, "writer", entry.sequence, b"receipt")
+    if covered:
+        store.checkpoint(life, "writer", Checkpoint(1, b"checkpoint"))
     with driver.session(database="neo4j") as session:
         session.run(
             "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:'journal:1',kind:'payload'}) DELETE c",
@@ -388,7 +494,18 @@ def test_missing_journal_chunk_never_returns_unverified_payload(isolated_life):
     with pytest.raises(CorruptExperienceStore):
         store.load(life, "writer")
     with pytest.raises(CorruptExperienceStore):
+        store.load(life, "writer", genesis=True)
+    with pytest.raises(CorruptExperienceStore):
         store.append(life, "writer", "first", b"experience")
+    if covered:
+        with driver.session(database="neo4j") as session:
+            session.run(
+                "MATCH (c:SophiaMemoryChunk {life_id:$life}) "
+                "WHERE c.record_key STARTS WITH 'checkpoint:' DELETE c",
+                life=life,
+            ).consume()
+        with pytest.raises(CorruptExperienceStore):
+            store.checkpoint(life, "writer", Checkpoint(1, b"replacement"))
 
 
 def test_real_cliste_owner_restarts_from_checkpoint_and_journal_suffix(isolated_life):
@@ -432,6 +549,7 @@ def test_real_cliste_owner_restarts_from_checkpoint_and_journal_suffix(isolated_
     )
     # Simulate a stopped service without a final checkpoint. The next owner can
     # only recover through the durable prefix and exact replay of the suffix.
+    first._stop_heartbeat()
     store.release(life, first._writer_id)
     recovered = ContinuingMemory(
         Neo4jExperienceStore(driver), life, checkpoint_interval=2
@@ -455,6 +573,11 @@ def test_real_cliste_owner_restarts_from_checkpoint_and_journal_suffix(isolated_
     # publish a repaired generation, preserving the rejected bytes for inspection.
     maintenance = Neo4jExperienceStore(driver)
     maintenance.claim(life, "test-maintenance")
+    with driver.session(database="neo4j") as session:
+        good_generation = session.run(
+            "MATCH (l:SophiaMemoryLife {life_id:$life}) RETURN l.checkpoint_generation AS generation",
+            life=life,
+        ).single(strict=True)["generation"]
     bad = Checkpoint(3, b"checksum valid, Cliste checkpoint invalid")
     maintenance.checkpoint(life, "test-maintenance", bad)
     maintenance.release(life, "test-maintenance")
@@ -467,8 +590,179 @@ def test_real_cliste_owner_restarts_from_checkpoint_and_journal_suffix(isolated_
         restored = repairing_store.load(life, repaired._writer_id)
         assert restored.checkpoint is not None and restored.checkpoint.sequence == 3
         assert restored.checkpoint != bad and not restored.recovered
+        with driver.session(database="neo4j") as session:
+            state = session.run(
+                "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+                "RETURN l.checkpoint_generation AS active,l.previous_checkpoint_generation AS previous",
+                life=life,
+            ).single(strict=True)
+        assert (
+            state["previous"] == good_generation and state["active"] != good_generation
+        )
     finally:
         repaired.close()
+
+
+def test_real_cliste_repairs_identical_checkpoint_bytes_without_overwriting_damage(
+    isolated_life,
+):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    encoder, decoder = ExperienceEncoder(), ExperienceDecoder()
+    experience = Experience(
+        life_id=life,
+        event_id="original",
+        conversation_id="conversation",
+        request_id="request",
+        kind=ExperienceKind.OBSERVATION,
+        source="Hermes",
+        role="user",
+        occurred_at=datetime(2026, 12, 22, tzinfo=timezone.utc),
+        content_json=canonical_json({"text": "The lamp is on."}),
+    )
+    cue = torch.randn(
+        (1, 2048), generator=torch.Generator().manual_seed(234), dtype=torch.complex64
+    )
+    owner = ContinuingMemory(store, life, checkpoint_interval=1)
+    try:
+        receipt = owner.admit(encoder.encode(experience, cue))
+        original = store.load(life, owner._writer_id).checkpoint
+        assert original is not None and original.sequence == 1
+    finally:
+        owner.close()
+    with driver.session(database="neo4j") as session:
+        damaged_generation = session.run(
+            "MATCH (l:SophiaMemoryLife {life_id:$life}) RETURN l.checkpoint_generation AS generation",
+            life=life,
+        ).single(strict=True)["generation"]
+        session.run(
+            "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:'payload',position:0}) DELETE c",
+            life=life,
+            key="checkpoint:" + damaged_generation,
+        ).consume()
+        remaining = session.run(
+            "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key}) RETURN count(c) AS count",
+            life=life,
+            key="checkpoint:" + damaged_generation,
+        ).single(strict=True)["count"]
+    # Canonical Cliste serialization is byte-identical after deterministic
+    # replay. A content-derived generation alone would collide with the old
+    # damaged physical snapshot and prevent a valid recovery.
+    restored_store = Neo4jExperienceStore(driver)
+    restored = ContinuingMemory(restored_store, life, checkpoint_interval=1)
+    try:
+        [result] = restored.recall(cue)
+        assert (
+            decoder.decode(result).experience == experience
+            and result.receipt == receipt
+        )
+        assert restored_store.load(life, restored._writer_id).checkpoint == original
+        with driver.session(database="neo4j") as session:
+            state = session.run(
+                "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+                "MATCH (c:SophiaMemoryCheckpoint {life_id:$life,generation:$damaged}) "
+                "RETURN l.checkpoint_generation AS active, c.quarantined AS quarantined",
+                life=life,
+                damaged=damaged_generation,
+            ).single(strict=True)
+            assert (
+                state["active"] != damaged_generation and state["quarantined"] is True
+            )
+            assert (
+                session.run(
+                    "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key}) RETURN count(c) AS count",
+                    life=life,
+                    key="checkpoint:" + damaged_generation,
+                ).single(strict=True)["count"]
+                == remaining
+            )
+            live_generation = state["active"]
+            session.run(
+                "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:'payload',position:0}) DELETE c",
+                life=life,
+                key="checkpoint:" + live_generation,
+            ).consume()
+        # The verified live owner can publish a newer checkpoint after another
+        # storage fault, without restarting merely to select genesis recovery.
+        second = experience.model_copy(
+            update={"event_id": "second", "request_id": "second"}
+        )
+        second_receipt = restored.admit(encoder.encode(second, cue))
+        assert second_receipt.sequence == 2
+        assert {result.receipt for result in restored.recall(cue)} == {
+            receipt,
+            second_receipt,
+        }
+        assert restored_store.load(life, restored._writer_id).checkpoint.sequence == 2
+        with driver.session(database="neo4j") as session:
+            generations = list(
+                session.run(
+                    "MATCH (c:SophiaMemoryCheckpoint {life_id:$life}) "
+                    "RETURN c.generation AS generation, coalesce(c.quarantined,false) AS quarantined",
+                    life=life,
+                )
+            )
+            assert {row["generation"] for row in generations if row["quarantined"]} == {
+                damaged_generation,
+                live_generation,
+            }
+            assert len([row for row in generations if not row["quarantined"]]) == 1
+    finally:
+        restored.close()
+
+
+def test_real_owner_renews_short_lease_while_restore_validation_is_blocked(
+    isolated_life, monkeypatch
+):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    experience = Experience(
+        life_id=life,
+        event_id="restore-observation",
+        conversation_id="conversation",
+        request_id="request",
+        kind=ExperienceKind.OBSERVATION,
+        source="Hermes",
+        role="user",
+        occurred_at=datetime(2026, 12, 22, tzinfo=timezone.utc),
+        content_json=canonical_json({"text": "Persist through restore."}),
+    )
+    cue = torch.randn(
+        (1, 2048), generator=torch.Generator().manual_seed(47), dtype=torch.complex64
+    )
+    initial = ContinuingMemory(store, life, checkpoint_interval=1)
+    try:
+        receipt = initial.admit(ExperienceEncoder().encode(experience, cue))
+    finally:
+        initial.close()
+
+    entered, finish = Event(), Event()
+    original = ContinuingMemory._verified_base
+
+    def hold(self, state):
+        entered.set()
+        assert finish.wait(8)
+        return original(self, state)
+
+    monkeypatch.setattr(ContinuingMemory, "_verified_base", hold)
+    short = Neo4jExperienceStore(driver, lease_seconds=1)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        opening = executor.submit(ContinuingMemory, short, life)
+        try:
+            assert entered.wait(5)
+            sleep(1.3)
+            assert not opening.done()
+            with pytest.raises(OwnershipError):
+                store.claim(life, "contender")
+        finally:
+            finish.set()
+        revived = opening.result(timeout=8)
+    try:
+        [result] = revived.recall(cue)
+        assert result.receipt == receipt
+        assert ExperienceDecoder().decode(result).experience == experience
+    finally:
+        revived.close()
 
 
 async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before_hcg_close(

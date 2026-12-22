@@ -793,6 +793,15 @@ def create_app() -> FastAPI:
                 status="unavailable", connected=False
             )
 
+        experience_coordinator = getattr(app.state, "experience_coordinator", None)
+        memory_available = (
+            experience_coordinator is not None and experience_coordinator.available
+        )
+        dependencies["experiential_memory"] = DependencyStatus(
+            status="healthy" if memory_available else "unavailable",
+            connected=memory_available,
+        )
+
         all_healthy = all(d.status == "healthy" for d in dependencies.values())
         overall_status: Literal["healthy", "degraded"] = (
             "healthy" if all_healthy else "degraded"
