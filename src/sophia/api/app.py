@@ -550,13 +550,30 @@ async def _service_lifespan(
             logger.warning(f"ProposalProcessor unavailable (Milvus not ready): {e}")
             _proposal_processor = None
 
-    if experience_service is not None:
+    if experience_service is not None and _hcg_client is not None:
+        from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
+        from sophia.ingestion.association_delivery import AssociationDelivery
+        from sophia.ingestion.association_store import Neo4jAssociationPlanStore
         from sophia.ingestion.conversation_delivery import (
             ConversationDeliveryCoordinator,
         )
 
+        experiences = experience_service.coordinator
+        binding_registry = Neo4jGraphBindingRegistry(
+            _hcg_client,
+            experiences.life_id,
+            owned_transaction=experiences.run_owned_transaction,
+        )
+        association_plans = Neo4jAssociationPlanStore(
+            _hcg_client.driver,
+            experiences.life_id,
+            _hcg_client.database,
+            owned_transaction=experiences.run_owned_transaction,
+        )
         app.state.delivery_coordinator = ConversationDeliveryCoordinator(
-            experience_service.coordinator, _proposal_processor
+            experiences,
+            _proposal_processor,
+            AssociationDelivery(experiences, binding_registry, association_plans),
         )
 
     # Raw experience admission remains possible when graph processing is unavailable.
@@ -1760,7 +1777,7 @@ def create_app() -> FastAPI:
 
         stored_node_ids = result.get("stored_node_ids", [])
         stored_edge_ids = result.get("stored_edge_ids", [])
-        relevant_context = result.get("relevant_context", [])
+        relevant_context = outcome.context or []
         span.set_attribute("ingest.stored_count", len(stored_node_ids))
         span.set_attribute("ingest.stored_edge_count", len(stored_edge_ids))
         span.set_attribute("ingest.context_count", len(relevant_context))

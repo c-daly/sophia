@@ -114,7 +114,8 @@ def _validate_bytes(payload: bytes) -> None:
         raise TypeError("experience store expects immutable bytes")
 
 
-def _manifest(payload: bytes, kind: str) -> dict[str, int | str]:
+def chunk_manifest(payload: bytes, kind: str) -> dict[str, int | str]:
+    """Describe an immutable payload for the shared life-scoped chunk store."""
     return {
         f"{kind}_size": len(payload),
         f"{kind}_digest": hashlib.sha256(payload).hexdigest(),
@@ -139,7 +140,7 @@ def _checked_manifest(record: Mapping[str, Any], kind: str) -> tuple[int, str, i
     return size, digest, count
 
 
-def _write_chunks(
+def write_chunks(
     tx: ManagedTransaction, life_id: str, record_key: str, kind: str, payload: bytes
 ) -> None:
     """Limit every Bolt write to a fixed number of bounded binary chunks."""
@@ -200,13 +201,14 @@ def _verified_chunks(
         raise CorruptExperienceStore(f"{kind} checksum or chunk count mismatch")
 
 
-def _read_chunks(
+def read_chunks(
     tx: ManagedTransaction,
     life_id: str,
     record_key: str,
     kind: str,
     manifest: Mapping[str, Any],
 ) -> bytes:
+    """Read and verify a life-scoped chunked payload in order."""
     payload = bytearray()
     for data in _verified_chunks(tx, life_id, record_key, kind, manifest):
         payload.extend(data)
@@ -448,7 +450,7 @@ class Neo4jExperienceStore:
         if sequence <= completed:
             if present != receipt_fields:
                 raise CorruptExperienceStore("completed journal record lacks a receipt")
-            return _read_chunks(tx, life_id, _journal_key(sequence), "receipt", record)
+            return read_chunks(tx, life_id, _journal_key(sequence), "receipt", record)
         if present:
             raise CorruptExperienceStore("pending journal record has a receipt")
         return None
@@ -479,7 +481,7 @@ class Neo4jExperienceStore:
         return JournalEntry(
             sequence,
             event_id,
-            _read_chunks(tx, life_id, _journal_key(sequence), "payload", record),
+            read_chunks(tx, life_id, _journal_key(sequence), "payload", record),
             self._receipt(tx, life_id, record, completed),
         )
 
@@ -541,9 +543,9 @@ class Neo4jExperienceStore:
                 life_id=life_id,
                 event_id=event_id,
                 sequence=sequence,
-                manifest=_manifest(payload, "payload"),
+                manifest=chunk_manifest(payload, "payload"),
             ).consume()
-            _write_chunks(tx, life_id, _journal_key(sequence), "payload", payload)
+            write_chunks(tx, life_id, _journal_key(sequence), "payload", payload)
             tx.run(
                 "MATCH (l:SophiaMemoryLife {life_id:$life_id}) SET l.admitted_sequence=$sequence",
                 life_id=life_id,
@@ -577,7 +579,7 @@ class Neo4jExperienceStore:
                 raise JournalConflictError(
                     "journal completion must follow admission order"
                 )
-            _write_chunks(tx, life_id, _journal_key(sequence), "receipt", receipt)
+            write_chunks(tx, life_id, _journal_key(sequence), "receipt", receipt)
             tx.run(
                 "MATCH (j:SophiaExperienceJournal {life_id:$life_id,sequence:$sequence}) "
                 "SET j += $manifest "
@@ -585,7 +587,7 @@ class Neo4jExperienceStore:
                 "SET l.completed_sequence=$sequence",
                 life_id=life_id,
                 sequence=sequence,
-                manifest=_manifest(receipt, "receipt"),
+                manifest=chunk_manifest(receipt, "receipt"),
             ).consume()
 
         self._owned(life_id, writer_id, run)
@@ -635,7 +637,7 @@ class Neo4jExperienceStore:
         sequence, state = cls._checkpoint_record(tx, life_id, generation, completed)
         return Checkpoint(
             sequence,
-            _read_chunks(tx, life_id, _checkpoint_key(generation), "payload", state),
+            read_chunks(tx, life_id, _checkpoint_key(generation), "payload", state),
         )
 
     @classmethod
@@ -843,7 +845,7 @@ class Neo4jExperienceStore:
                 raise JournalConflictError(
                     "checkpoint must cover the latest completed sequence"
                 )
-            manifest = _manifest(checkpoint.payload, "payload")
+            manifest = chunk_manifest(checkpoint.payload, "payload")
             recovery = state.get("recovery_writer") == writer_id
             if recovery:
                 previous_generation = state.get("recovery_generation")
@@ -908,7 +910,7 @@ class Neo4jExperienceStore:
                     sequence=checkpoint.sequence,
                     manifest=manifest,
                 ).consume()
-                _write_chunks(
+                write_chunks(
                     tx,
                     life_id,
                     _checkpoint_key(generation),

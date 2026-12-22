@@ -28,7 +28,8 @@ def app():
             "stored_node_ids": [],
             "stored_edge_ids": [],
             "relevant_context": [],
-        }
+        },
+        context=[],
     )
     app.state.delivery_coordinator = coordinator
     return app
@@ -38,6 +39,20 @@ def app():
 def client(app):
     """Create test client."""
     return TestClient(app)
+
+
+def test_direct_proposal_returns_the_composed_associative_context(
+    app, client, sample_proposal
+):
+    outcome = app.state.delivery_coordinator.process_proposal.return_value
+    graph_item = {"node_uuid": "graph-id", "name": "owl"}
+    association = {"kind": "association", "node_uuid": "recalled-id", "name": "tree"}
+    outcome.graph_result["relevant_context"] = [graph_item]
+    outcome.context = [graph_item, association]
+    response = client.post("/ingest/hermes_proposal", json=sample_proposal)
+    assert response.status_code == 201
+    assert response.json()["relevant_context"] == [graph_item, association]
+    assert outcome.graph_result["relevant_context"] == [graph_item]
 
 
 @pytest.fixture

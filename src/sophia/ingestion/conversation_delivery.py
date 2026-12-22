@@ -32,6 +32,7 @@ from sophia.cognition.experience import (
 )
 from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.experience_store import JournalConflictError
+from sophia.ingestion.association_delivery import AssociationDelivery
 from sophia.ingestion.delivery_errors import ConflictingDelivery, InvalidDelivery
 from sophia.ingestion.proposal_processing_store import ProposalProcessingConflict
 from sophia.ingestion.proposal_processor import ProposalProcessor
@@ -323,10 +324,14 @@ class ConversationDeliveryCoordinator:
     """One production path for asynchronous and direct cognitive intake."""
 
     def __init__(
-        self, experiences: ExperienceCoordinator, processor: ProposalProcessor | None
+        self,
+        experiences: ExperienceCoordinator,
+        processor: ProposalProcessor | None,
+        associations: AssociationDelivery | None = None,
     ) -> None:
         self._experiences = experiences
         self._processor = processor
+        self._associations = associations
         self._lock = RLock()
 
     def ensure_ready(self) -> None:
@@ -378,10 +383,13 @@ class ConversationDeliveryCoordinator:
                     receipt,
                     context=[] if delivery.generation is not None else None,
                 )
-            return self._process_graph(delivery, receipt)
+            return self._process_graph(delivery, receipt, material)
 
     def _process_graph(
-        self, delivery: ConversationDelivery, receipt: AdmissionReceipt
+        self,
+        delivery: ConversationDelivery,
+        receipt: AdmissionReceipt,
+        material: dict[str, JsonValue],
     ) -> DeliveryOutcome:
         try:
             if self._processor is None:
@@ -403,31 +411,40 @@ class ConversationDeliveryCoordinator:
         annotation_id = str(
             uuid5(NAMESPACE_URL, f"sophia:graph-result:{delivery.event_id}")
         )
-        self._admit(
-            Experience(
-                life_id=self._experiences.life_id,
-                event_id=annotation_id,
-                conversation_id=delivery.conversation_id,
-                request_id=delivery.request_id,
-                kind=ExperienceKind.PROCESSING_RESULT,
-                source="sophia",
-                role="graph_annotation",
-                occurred_at=timestamp,
-                produced_at=timestamp,
-                related_event_ids=(delivery.event_id,),
-                content_json=canonical_json(
-                    {
-                        "status": "completed",
-                        "proposal_id": delivery.event_id,
-                        "result": result,
-                    }
-                ),
-            )
+        annotation = Experience(
+            life_id=self._experiences.life_id,
+            event_id=annotation_id,
+            conversation_id=delivery.conversation_id,
+            request_id=delivery.request_id,
+            kind=ExperienceKind.PROCESSING_RESULT,
+            source="sophia",
+            role="graph_annotation",
+            occurred_at=timestamp,
+            produced_at=timestamp,
+            related_event_ids=(delivery.event_id,),
+            content_json=canonical_json(
+                {
+                    "status": "completed",
+                    "proposal_id": delivery.event_id,
+                    "result": result,
+                }
+            ),
         )
+        plan = (
+            self._associations.prepare(receipt, annotation, material, result)
+            if self._associations is not None
+            else None
+        )
+        self._admit(annotation)
+        context = list(result.get("relevant_context", []))
+        if plan is not None and self._associations is not None:
+            additional_context = self._associations.commit(plan, annotation)
+            if additional_context is not None:
+                context.append(additional_context)
         return DeliveryOutcome(
             delivery,
             receipt,
-            context=result.get("relevant_context", []),
+            context=context,
             graph_result=result,
         )
 

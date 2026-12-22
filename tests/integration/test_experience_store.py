@@ -215,14 +215,14 @@ def test_locked_admission_crosses_expiry_and_renews_before_takeover(
     store = Neo4jExperienceStore(driver, lease_seconds=1)
     store.claim(life, "writer")
     entered, finish = Event(), Event()
-    actual = experience_store._write_chunks
+    actual = experience_store.write_chunks
 
     def hold(*args, **kwargs):
         actual(*args, **kwargs)
         entered.set()
         assert finish.wait(5)
 
-    monkeypatch.setattr(experience_store, "_write_chunks", hold)
+    monkeypatch.setattr(experience_store, "write_chunks", hold)
     with ThreadPoolExecutor(max_workers=2) as executor:
         admission = executor.submit(
             store.append, life, "writer", "observation", b"data"
@@ -443,20 +443,20 @@ def test_interruptions_roll_back_before_admission_receipt_or_publication(
     driver, life = isolated_life
     store = Neo4jExperienceStore(driver)
     store.claim(life, "writer")
-    actual = experience_store._write_chunks
+    actual = experience_store.write_chunks
 
     def interrupted(*args, **kwargs):
         actual(*args, **kwargs)
         raise RuntimeError("after chunks, before publication")
 
     with monkeypatch.context() as patch:
-        patch.setattr(experience_store, "_write_chunks", interrupted)
+        patch.setattr(experience_store, "write_chunks", interrupted)
         with pytest.raises(RuntimeError, match="after chunks"):
             store.append(life, "writer", "first", b"observation")
     assert store.load(life, "writer") == StoreState(None, ())
     entry = store.append(life, "writer", "first", b"observation")
     with monkeypatch.context() as patch:
-        patch.setattr(experience_store, "_write_chunks", interrupted)
+        patch.setattr(experience_store, "write_chunks", interrupted)
         with pytest.raises(RuntimeError, match="after chunks"):
             store.complete(life, "writer", entry.sequence, b"receipt")
     assert store.load(life, "writer").entries == (entry,)
@@ -466,7 +466,7 @@ def test_interruptions_roll_back_before_admission_receipt_or_publication(
     entry2 = store.append(life, "writer", "next", b"new observation")
     store.complete(life, "writer", entry2.sequence, b"receipt2")
     with monkeypatch.context() as patch:
-        patch.setattr(experience_store, "_write_chunks", interrupted)
+        patch.setattr(experience_store, "write_chunks", interrupted)
         with pytest.raises(RuntimeError, match="after chunks"):
             store.checkpoint(life, "writer", Checkpoint(2, b"new snapshot"))
     persisted = store.load(life, "writer")
