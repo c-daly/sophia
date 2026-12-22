@@ -1,0 +1,641 @@
+"""Real Neo4j durability checks on an explicitly marked disposable database."""
+
+from concurrent.futures import ThreadPoolExecutor
+import asyncio
+from datetime import datetime, timezone
+import hashlib
+import importlib
+import os
+from threading import Barrier, Event
+from time import monotonic, sleep
+from types import SimpleNamespace
+from uuid import uuid4
+
+from neo4j import GraphDatabase
+import pytest
+import torch
+
+from sophia.cognition import experience_store
+from sophia.cognition.continuing_memory import ContinuingMemory
+from sophia.cognition.experience import (
+    Experience,
+    ExperienceDecoder,
+    ExperienceEncoder,
+    ExperienceKind,
+    canonical_json,
+)
+from sophia.cognition.experience_store import (
+    Checkpoint,
+    CorruptExperienceStore,
+    JournalConflictError,
+    JournalEntry,
+    Neo4jExperienceStore,
+    OwnershipError,
+    StoreState,
+)
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def isolated_life():
+    variables = (
+        "SOPHIA_EXPERIENCE_TEST_URI",
+        "SOPHIA_EXPERIENCE_TEST_USER",
+        "SOPHIA_EXPERIENCE_TEST_PASSWORD",
+        "SOPHIA_EXPERIENCE_TEST_MARKER",
+    )
+    if not all(os.getenv(name) for name in variables):
+        pytest.skip(
+            "explicitly marked disposable Neo4j required for experience store tests"
+        )
+    uri, user, password, marker = (os.environ[name] for name in variables)
+    with GraphDatabase.driver(uri, auth=(user, password)) as driver:
+        with driver.session(database="neo4j") as session:
+            confirmed = session.run(
+                "MATCH (n:SophiaExperienceTestMarker {id:$marker}) RETURN count(n) AS count",
+                marker=marker,
+            ).single(strict=True)
+            assert confirmed["count"] == 1, "disposable database marker is absent"
+        life_id = "sophia-experience-test-" + str(uuid4())
+        try:
+            yield driver, life_id
+        finally:
+            with driver.session(database="neo4j") as session:
+                session.run(
+                    "MATCH (n {life_id:$life_id}) WHERE any(label IN labels(n) WHERE "
+                    "label IN ['SophiaMemoryLife','SophiaExperienceJournal',"
+                    "'SophiaMemoryCheckpoint','SophiaMemoryChunk']) DETACH DELETE n",
+                    life_id=life_id,
+                ).consume()
+
+
+def test_journal_checkpoint_suffix_and_retry(isolated_life):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "first")
+    assert store.load(life, "first") == StoreState(None, ())
+    payload = bytes(range(256)) * 2300
+    receipt = b"receipt" * 41000
+    entry = JournalEntry(1, "event-a", payload, None)
+    assert store.append(life, "first", "event-a", payload) == entry
+    assert store.append(life, "first", "event-a", payload) == entry
+    with pytest.raises(JournalConflictError, match="conflicting payload"):
+        store.append(life, "first", "event-a", b"different")
+    with pytest.raises(JournalConflictError, match="pending"):
+        store.append(life, "first", "event-b", payload)
+    with pytest.raises(JournalConflictError):
+        store.complete(life, "first", 2, receipt)
+    with pytest.raises(JournalConflictError, match="latest completed"):
+        store.checkpoint(life, "first", Checkpoint(1, b"snapshot"))
+    store.complete(life, "first", 1, receipt)
+    store.complete(life, "first", 1, receipt)
+    with pytest.raises(JournalConflictError, match="conflicting receipt"):
+        store.complete(life, "first", 1, b"different")
+    checkpoint = Checkpoint(1, payload[::-1])
+    store.checkpoint(life, "first", checkpoint)
+    store.checkpoint(life, "first", checkpoint)
+    pending = store.append(life, "first", "event-b", payload)
+    assert pending.sequence == 2 and pending.receipt is None
+    store.release(life, "first")
+    reopened = Neo4jExperienceStore(driver)
+    reopened.claim(life, "second")
+    assert reopened.load(life, "second") == StoreState(
+        checkpoint, (pending,), ((1, "event-a", receipt),)
+    )
+    assert reopened.append(life, "second", "event-a", payload) == JournalEntry(
+        1, "event-a", payload, receipt
+    )
+    reopened.complete(life, "second", 2, b"")
+    assert reopened.load(life, "second").entries[0].receipt == b""
+    with driver.session(database="neo4j") as session:
+        chunks = list(
+            session.run(
+                "MATCH (n:SophiaMemoryChunk {life_id:$life}) RETURN n.data AS data",
+                life=life,
+            )
+        )
+        assert len(chunks) >= 10
+        assert all(
+            0 < len(chunk["data"]) <= experience_store._CHUNK_BYTES for chunk in chunks
+        )
+        assert (
+            session.run(
+                "MATCH (n:Node {life_id:$life}) RETURN count(n) AS count", life=life
+            ).single(strict=True)["count"]
+            == 0
+        )
+
+
+def test_one_writer_and_database_clock_fencing(isolated_life):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver, lease_seconds=10)
+    store.claim(life, "bootstrap")
+    store.release(life, "bootstrap")
+    barrier = Barrier(2)
+
+    def claim(writer: str) -> str | None:
+        barrier.wait()
+        try:
+            store.claim(life, writer)
+        except OwnershipError:
+            return None
+        return writer
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        winners = [
+            writer
+            for writer in executor.map(claim, ("one", "two"))
+            if writer is not None
+        ]
+    assert len(winners) == 1
+    store.release(life, winners[0])
+    short_lease = Neo4jExperienceStore(driver, lease_seconds=1)
+    short_lease.claim(life, "old")
+    short_lease.renew(life, "old")
+    with pytest.raises(OwnershipError):
+        store.claim(life, "new")
+    deadline = monotonic() + 5
+    while True:
+        try:
+            store.claim(life, "new")
+            break
+        except OwnershipError:
+            assert monotonic() < deadline, "database-clock lease did not expire"
+            sleep(0.1)
+    for operation in (
+        lambda: short_lease.append(life, "old", "late", b"data"),
+        lambda: short_lease.load(life, "old"),
+        lambda: short_lease.renew(life, "old"),
+        lambda: short_lease.complete(life, "old", 1, b"receipt"),
+        lambda: short_lease.checkpoint(life, "old", Checkpoint(0, b"stale")),
+    ):
+        with pytest.raises(OwnershipError):
+            operation()
+    short_lease.release(life, "old")
+    assert store.append(life, "new", "fresh", b"data").sequence == 1
+    with driver.session(database="neo4j") as session:
+        state = session.run(
+            "MATCH (l:SophiaMemoryLife {life_id:$life}) RETURN l.fence AS fence, l.writer_id AS owner",
+            life=life,
+        ).single(strict=True)
+        assert state["fence"] == 4 and state["owner"] == "new"
+
+
+def test_expired_generation_cannot_write_after_same_writer_token_reclaimed(
+    isolated_life,
+):
+    driver, life = isolated_life
+    old = Neo4jExperienceStore(driver, lease_seconds=1)
+    old.claim(life, "same-token")
+    deadline = monotonic() + 5
+    while True:
+        with driver.session(database="neo4j") as session:
+            expired = session.run(
+                "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+                "RETURN l.lease_until <= datetime.realtime().epochMillis AS expired",
+                life=life,
+            ).single(strict=True)["expired"]
+        if expired:
+            break
+        assert monotonic() < deadline
+        sleep(0.1)
+    successor = Neo4jExperienceStore(driver)
+    successor.claim(life, "same-token")
+    with pytest.raises(OwnershipError):
+        old.append(life, "same-token", "stale-event", b"data")
+    old.release(life, "same-token")
+    assert successor.append(life, "same-token", "current-event", b"data").sequence == 1
+
+
+def test_locked_admission_crosses_expiry_and_renews_before_takeover(
+    isolated_life, monkeypatch
+):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver, lease_seconds=1)
+    store.claim(life, "writer")
+    entered, finish = Event(), Event()
+    actual = experience_store._write_chunks
+
+    def hold(*args, **kwargs):
+        actual(*args, **kwargs)
+        entered.set()
+        assert finish.wait(5)
+
+    monkeypatch.setattr(experience_store, "_write_chunks", hold)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        admission = executor.submit(
+            store.append, life, "writer", "observation", b"data"
+        )
+        try:
+            assert entered.wait(5)
+            sleep(1.15)
+            contender = executor.submit(store.claim, life, "contender")
+            sleep(0.15)
+            assert (
+                not contender.done()
+            ), "lease takeover must await the life transaction lock"
+        finally:
+            finish.set()
+        assert admission.result(timeout=5).sequence == 1
+        with pytest.raises(OwnershipError):
+            contender.result(timeout=5)
+
+
+def test_checkpoint_fallback_preserves_corrupt_generation_and_journal(isolated_life):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "writer")
+    first, second = Checkpoint(1, b"first snapshot"), Checkpoint(2, b"second snapshot")
+    for sequence, checkpoint in enumerate((first, second), 1):
+        store.append(life, "writer", str(sequence), bytes([sequence]))
+        store.complete(life, "writer", sequence, bytes([sequence * 2]))
+        store.checkpoint(life, "writer", checkpoint)
+    with driver.session(database="neo4j") as session:
+        state = session.run(
+            "MATCH (l:SophiaMemoryLife {life_id:$life}) RETURN l.checkpoint_generation AS active, "
+            "l.previous_checkpoint_generation AS previous",
+            life=life,
+        ).single(strict=True)
+        active, previous = state["active"], state["previous"]
+        session.run(
+            "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:'payload',position:0}) "
+            "SET c.data=$data",
+            life=life,
+            key="checkpoint:" + active,
+            data=bytearray(b"x" * len(second.payload)),
+        ).consume()
+    assert store.load(life, "writer") == StoreState(
+        first, (JournalEntry(2, "2", b"\x02", b"\x04"),), ((1, "1", b"\x02"),), True
+    )
+    with driver.session(database="neo4j") as session:
+        assert (
+            session.run(
+                "MATCH (l:SophiaMemoryLife {life_id:$life}) RETURN l.checkpoint_generation AS active",
+                life=life,
+            ).single(strict=True)["active"]
+            == active
+        )
+        session.run(
+            "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:'payload',position:0}) "
+            "DELETE c",
+            life=life,
+            key="checkpoint:" + previous,
+        ).consume()
+    with pytest.raises(CorruptExperienceStore):
+        store.load(life, "writer")
+    genesis = store.load(life, "writer", previous=True)
+    assert genesis == StoreState(
+        None,
+        (
+            JournalEntry(1, "1", b"\x01", b"\x02"),
+            JournalEntry(2, "2", b"\x02", b"\x04"),
+        ),
+        recovered=True,
+    )
+    with driver.session(database="neo4j") as session:
+        session.run(
+            "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:'journal:1',kind:'payload'}) DELETE c",
+            life=life,
+        ).consume()
+    with pytest.raises(CorruptExperienceStore):
+        store.load(life, "writer", genesis=True)
+
+
+def test_owner_directed_recovery_does_not_republish_rejected_active_as_fallback(
+    isolated_life,
+):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "writer")
+    first, rejected = Checkpoint(1, b"first"), Checkpoint(2, b"rejected by decoder")
+    for sequence, checkpoint in enumerate((first, rejected), 1):
+        store.append(life, "writer", str(sequence), bytes([sequence]))
+        store.complete(life, "writer", sequence, bytes([sequence * 2]))
+        store.checkpoint(life, "writer", checkpoint)
+    assert store.load(life, "writer").checkpoint == rejected
+    recovery = store.load(life, "writer", previous=True)
+    assert recovery.recovered and recovery.checkpoint == first
+    assert recovery.entries == (JournalEntry(2, "2", b"\x02", b"\x04"),)
+    restored = Checkpoint(2, b"repaired by decoder")
+    store.checkpoint(life, "writer", restored)
+    with driver.session(database="neo4j") as session:
+        state = session.run(
+            "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+            "RETURN l.checkpoint_generation AS active,l.previous_checkpoint_generation AS previous",
+            life=life,
+        ).single(strict=True)
+        assert state["previous"] == "1:" + hashlib.sha256(first.payload).hexdigest()
+        session.run(
+            "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:'payload'}) DELETE c",
+            life=life,
+            key="checkpoint:" + state["active"],
+        ).consume()
+    assert store.load(life, "writer").checkpoint == first
+
+
+def test_interruptions_roll_back_before_admission_receipt_or_publication(
+    isolated_life, monkeypatch
+):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "writer")
+    actual = experience_store._write_chunks
+
+    def interrupted(*args, **kwargs):
+        actual(*args, **kwargs)
+        raise RuntimeError("after chunks, before publication")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(experience_store, "_write_chunks", interrupted)
+        with pytest.raises(RuntimeError, match="after chunks"):
+            store.append(life, "writer", "first", b"observation")
+    assert store.load(life, "writer") == StoreState(None, ())
+    entry = store.append(life, "writer", "first", b"observation")
+    with monkeypatch.context() as patch:
+        patch.setattr(experience_store, "_write_chunks", interrupted)
+        with pytest.raises(RuntimeError, match="after chunks"):
+            store.complete(life, "writer", entry.sequence, b"receipt")
+    assert store.load(life, "writer").entries == (entry,)
+    store.complete(life, "writer", entry.sequence, b"receipt")
+    initial = Checkpoint(1, b"initial snapshot")
+    store.checkpoint(life, "writer", initial)
+    entry2 = store.append(life, "writer", "next", b"new observation")
+    store.complete(life, "writer", entry2.sequence, b"receipt2")
+    with monkeypatch.context() as patch:
+        patch.setattr(experience_store, "_write_chunks", interrupted)
+        with pytest.raises(RuntimeError, match="after chunks"):
+            store.checkpoint(life, "writer", Checkpoint(2, b"new snapshot"))
+    persisted = store.load(life, "writer")
+    assert persisted.checkpoint == initial
+    assert persisted.entries == (
+        JournalEntry(2, "next", b"new observation", b"receipt2"),
+    )
+    store.checkpoint(life, "writer", Checkpoint(2, b"new snapshot"))
+
+
+def test_missing_journal_chunk_never_returns_unverified_payload(isolated_life):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "writer")
+    entry = store.append(life, "writer", "first", b"experience")
+    store.complete(life, "writer", entry.sequence, b"receipt")
+    with driver.session(database="neo4j") as session:
+        session.run(
+            "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:'journal:1',kind:'payload'}) DELETE c",
+            life=life,
+        ).consume()
+    with pytest.raises(CorruptExperienceStore):
+        store.load(life, "writer")
+    with pytest.raises(CorruptExperienceStore):
+        store.append(life, "writer", "first", b"experience")
+
+
+def test_real_cliste_owner_restarts_from_checkpoint_and_journal_suffix(isolated_life):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    encoder, decoder = ExperienceEncoder(), ExperienceDecoder()
+    cue = torch.randn(
+        (1, 2048), generator=torch.Generator().manual_seed(231), dtype=torch.complex64
+    )
+
+    def event(event_id: str, text: str = "The rain returned.\n") -> Experience:
+        return Experience(
+            life_id=life,
+            event_id=event_id,
+            conversation_id="conversation",
+            request_id=event_id,
+            kind=ExperienceKind.OBSERVATION,
+            source="Hermes",
+            role="user",
+            occurred_at=datetime(2026, 12, 22, tzinfo=timezone.utc),
+            content_json=canonical_json({"text": text}),
+        )
+
+    first = ContinuingMemory(store, life, checkpoint_interval=2)
+    accepted = [event("event-1"), event("event-2"), event("event-3", "Rain stopped.")]
+    encoded = [encoder.encode(experience, cue) for experience in accepted]
+    receipts = [first.admit(experience) for experience in encoded]
+    assert [receipt.sequence for receipt in receipts] == [1, 2, 3]
+    assert len({receipt.whole_digest for receipt in receipts}) == 3
+    assert first.admit(encoded[0]) == receipts[0]
+    with pytest.raises(JournalConflictError):
+        first.admit(encoder.encode(event("event-1", "Altered content"), cue))
+    persisted = store.load(life, first._writer_id)
+    assert persisted.checkpoint is not None and persisted.checkpoint.sequence == 2
+    assert persisted.receipts == tuple(
+        (receipt.sequence, receipt.event_id, receipt.to_bytes())
+        for receipt in receipts[:2]
+    )
+    assert persisted.entries == (
+        JournalEntry(3, "event-3", encoded[2].to_bytes(), receipts[2].to_bytes()),
+    )
+    # Simulate a stopped service without a final checkpoint. The next owner can
+    # only recover through the durable prefix and exact replay of the suffix.
+    store.release(life, first._writer_id)
+    recovered = ContinuingMemory(
+        Neo4jExperienceStore(driver), life, checkpoint_interval=2
+    )
+    try:
+        assert recovered.sequence == 3
+        recalls = {
+            decoded.experience.event_id: decoded
+            for decoded in map(decoder.decode, recovered.recall(cue))
+        }
+        for receipt, original in zip(receipts, accepted, strict=True):
+            assert recalls[receipt.event_id].receipt == receipt
+            assert recalls[receipt.event_id].experience == original
+            assert torch.equal(recalls[receipt.event_id].cues, cue)
+        assert recovered.admit(encoded[0]) == receipts[0]
+    finally:
+        recovered.close()
+
+    # A checkpoint can have a valid storage digest and an invalid Cliste format.
+    # The owner must verify the model format, recover through prior receipts and
+    # publish a repaired generation, preserving the rejected bytes for inspection.
+    maintenance = Neo4jExperienceStore(driver)
+    maintenance.claim(life, "test-maintenance")
+    bad = Checkpoint(3, b"checksum valid, Cliste checkpoint invalid")
+    maintenance.checkpoint(life, "test-maintenance", bad)
+    maintenance.release(life, "test-maintenance")
+    repairing_store = Neo4jExperienceStore(driver)
+    repaired = ContinuingMemory(repairing_store, life, checkpoint_interval=2)
+    try:
+        assert repaired.sequence == 3
+        assert repaired.admit(encoded[1]) == receipts[1]
+        assert {recalled.receipt for recalled in repaired.recall(cue)} == set(receipts)
+        restored = repairing_store.load(life, repaired._writer_id)
+        assert restored.checkpoint is not None and restored.checkpoint.sequence == 3
+        assert restored.checkpoint != bad and not restored.recovered
+    finally:
+        repaired.close()
+
+
+async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before_hcg_close(
+    isolated_life, monkeypatch, tmp_path
+):
+    driver, life = isolated_life
+    api = importlib.import_module("sophia.api.app")
+    milvus = importlib.import_module("logos_hcg.sync")
+    queue_module = importlib.import_module("sophia.feedback.proposal_queue")
+    worker_module = importlib.import_module("sophia.feedback.proposal_worker")
+    redis = importlib.import_module("redis")
+    # Isolate this lifespan from other tests using the module's existing globals.
+    for name in (
+        "_planner",
+        "_executor",
+        "_hcg_client",
+        "_cwm_g",
+        "_cwm_a",
+        "_cwm_a_state",
+        "_kg",
+        "_jepa_runner",
+        "_media_storage",
+        "_media_ingestion",
+        "_cwm_persistence",
+        "_feedback_dispatcher",
+        "_feedback_worker",
+        "_feedback_worker_task",
+        "_proposal_processor",
+        "_proposal_worker",
+        "_proposal_worker_task",
+        "_maintenance_scheduler",
+        "_maintenance_task",
+        "_maint_redis",
+        "_maint_event_bus",
+        "_event_bus",
+        "_redis_direct",
+    ):
+        monkeypatch.setattr(api, name, None)
+    for name, value in {
+        "SOPHIA_MEMORY_LIFE_ID": life,
+        "SOPHIA_MEMORY_CHECKPOINT_INTERVAL": "64",
+        "SOPHIA_FEEDBACK_ENABLED": "true",
+        "SOPHIA_MAINTENANCE_ENABLED": "false",
+        "SEED_PICK_AND_PLACE_DATA": "false",
+        "NEO4J_URI": os.environ["SOPHIA_EXPERIENCE_TEST_URI"],
+        "NEO4J_USER": os.environ["SOPHIA_EXPERIENCE_TEST_USER"],
+        "NEO4J_PASSWORD": os.environ["SOPHIA_EXPERIENCE_TEST_PASSWORD"],
+        "MEDIA_STORAGE_ROOT": str(tmp_path / "media"),
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    order = []
+    active = None
+
+    class BorrowedHCG:
+        database = "neo4j"
+
+        def __init__(self, **kwargs):
+            self.driver = driver
+
+        def close(self):
+            with driver.session(database=self.database) as session:
+                state = session.run(
+                    "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+                    "MATCH (c:SophiaMemoryCheckpoint {life_id:$life,generation:l.checkpoint_generation}) "
+                    "RETURN l.writer_id AS writer, c.sequence AS sequence",
+                    life=life,
+                ).single(strict=True)
+            assert state["writer"] is None and state["sequence"] == 1
+            order.append("hcg-close-after-checkpoint")
+
+    class IdleWorker:
+        def __init__(self, **kwargs):
+            self.stopping = asyncio.Event()
+
+        async def start(self):
+            await self.stopping.wait()
+
+        def stop(self):
+            self.stopping.set()
+
+    class CheckingProposalWorker(IdleWorker):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            assert active.state.experience_coordinator.life_id == life
+            order.append("proposal-created-after-restore")
+
+        async def start(self):
+            assert active.state.experience_coordinator.life_id == life
+            order.append("proposal-started-after-restore")
+            await super().start()
+
+        def stop(self):
+            order.append("proposal-stopped")
+            super().stop()
+
+    def queue(*args, **kwargs):
+        return SimpleNamespace(pending_count=lambda: 0)
+
+    def no_op(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(api, "HCGClient", BorrowedHCG)
+    monkeypatch.setattr(api, "load_kg_from_hcg", lambda _client: api.KnowledgeGraph())
+    monkeypatch.setattr(api, "setup_telemetry", no_op)
+    monkeypatch.setattr(api, "FeedbackQueue", queue)
+    monkeypatch.setattr(api, "FeedbackDispatcher", no_op)
+    monkeypatch.setattr(api, "FeedbackWorker", IdleWorker)
+    monkeypatch.setattr(queue_module, "ProposalQueue", queue)
+    monkeypatch.setattr(worker_module, "ProposalWorker", CheckingProposalWorker)
+    monkeypatch.setattr(
+        milvus,
+        "HCGMilvusSync",
+        lambda **kwargs: SimpleNamespace(connect=no_op, ensure_collection=no_op),
+    )
+    monkeypatch.setattr(
+        api, "EventBus", lambda *args, **kwargs: SimpleNamespace(close=no_op)
+    )
+    monkeypatch.setattr(
+        redis, "from_url", lambda *args, **kwargs: SimpleNamespace(close=no_op)
+    )
+    monkeypatch.setattr(api, "ProposalProcessor", lambda **kwargs: object())
+
+    experience = Experience(
+        life_id=life,
+        event_id="lifespan-observation",
+        conversation_id="conversation",
+        request_id="request",
+        kind=ExperienceKind.OBSERVATION,
+        source="Hermes",
+        role="user",
+        occurred_at=datetime(2026, 12, 22, tzinfo=timezone.utc),
+        content_json=canonical_json({"text": "A remembered request."}),
+    )
+    cue = torch.randn(
+        (1, 2048), generator=torch.Generator().manual_seed(232), dtype=torch.complex64
+    )
+    active = api.create_app()
+    async with active.router.lifespan_context(active):
+        await asyncio.sleep(0)
+        coordinator = active.state.experience_coordinator
+        receipt = coordinator.admit(experience, cue)
+        assert coordinator.recall(cue)[0].receipt == receipt
+        with driver.session(database="neo4j") as session:
+            saved = session.run(
+                "MATCH (l:SophiaMemoryLife {life_id:$life}) RETURN l.checkpoint_generation AS checkpoint",
+                life=life,
+            ).single(strict=True)
+            assert saved["checkpoint"] is None
+    assert active.state.experience_coordinator is None
+
+    active = api.create_app()
+    async with active.router.lifespan_context(active):
+        await asyncio.sleep(0)
+        coordinator = active.state.experience_coordinator
+        [decoded] = coordinator.recall(cue)
+        assert decoded.experience == experience and decoded.receipt == receipt
+        assert torch.equal(decoded.cues, cue)
+        assert coordinator.admit(experience, cue) == receipt
+    assert active.state.experience_coordinator is None
+    assert (
+        order
+        == [
+            "proposal-created-after-restore",
+            "proposal-started-after-restore",
+            "proposal-stopped",
+            "hcg-close-after-checkpoint",
+        ]
+        * 2
+    )

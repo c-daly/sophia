@@ -49,3 +49,21 @@ sophia_test_ports() {
     export SOPHIA_TEST_REDIS_URL="${SOPHIA_TEST_REDIS_URL:-redis://$REDIS_HOST:$REDIS_PORT/15}"
     export SOPHIA_URL="${SOPHIA_URL:-http://localhost:$SOPHIA_PORT}"
 }
+
+sophia_experience_test_target() {
+    # Mark the actual Compose database through its container, then connect to
+    # its discovered published port. Inherited development URIs are irrelevant.
+    local directory port marker
+    directory="$(cd "$(dirname "${BASH_SOURCE[0]}")/../containers" && pwd)" || return 1
+    local -a compose_args=(-f "$directory/docker-compose.test.yml" -f "$directory/docker-compose.test.sophia.yml")
+    port=$(sophia_test_port neo4j 7687) || return 1
+    marker=$(docker compose "${compose_args[@]}" ps -q neo4j) || return 1
+    [[ "$marker" =~ ^[a-f0-9]{12,64}$ ]] || return 1
+    docker compose "${compose_args[@]}" exec -T neo4j cypher-shell \
+        -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
+        "MERGE (:SophiaExperienceTestMarker {id:'$marker'})" >/dev/null || return 1
+    export SOPHIA_EXPERIENCE_TEST_URI="bolt://127.0.0.1:$port"
+    export SOPHIA_EXPERIENCE_TEST_USER="$NEO4J_USER"
+    export SOPHIA_EXPERIENCE_TEST_PASSWORD="$NEO4J_PASSWORD"
+    export SOPHIA_EXPERIENCE_TEST_MARKER="$marker"
+}

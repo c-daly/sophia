@@ -67,6 +67,7 @@ jobs:
         export SOPHIA_API_TOKEN=test-token-for-sophia
         export RUN_SOPHIA_INTEGRATION=1
         export CUDA_VISIBLE_DEVICES=""
+        sophia_experience_test_target
         poetry check --lock --strict
         poetry run python -m pip check
         poetry run pytest tests/unit/cognition tests/unit/test_distribution.py -v -r sS

@@ -151,6 +151,7 @@ function run_tests() {
     export MILVUS_PORT
     export SOPHIA_URL="http://localhost:${SOPHIA_PORT}"
     export SOPHIA_API_TOKEN
+    sophia_experience_test_target
     
     echo -e "${YELLOW}NEO4J_URI=${NEO4J_URI}${NC}"
     echo -e "${YELLOW}MILVUS_HOST=localhost:${MILVUS_PORT}${NC}"

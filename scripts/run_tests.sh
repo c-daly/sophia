@@ -104,6 +104,7 @@ function run_integration() {
     start_services
   fi
 
+  sophia_experience_test_target || echo "Experience persistence tests require a marked test database"
   poetry run pytest tests/integration/ -v --tb=short "$@"
 }
 
@@ -130,6 +131,7 @@ function run_all() {
     start_services
   fi
 
+  sophia_experience_test_target || echo "Experience persistence tests require a marked test database"
   poetry run pytest tests/ -v --tb=short "$@"
 }
 
@@ -143,6 +145,7 @@ function run_ci() {
     start_services
   fi
 
+  sophia_experience_test_target || echo "Experience persistence tests require a marked test database"
   poetry run pytest tests/ \
     --cov=src/sophia \
     --cov-report=term-missing \

@@ -1,7 +1,7 @@
 # Sophia's Cliste dependency
 
-Sophia uses the installed `cliste-core` library behind its private cognition
-imports. Python 3.12, PyTorch and NumPy are normal runtime dependencies.
+Sophia uses the installed `cliste-core` and `cliste-codecs` libraries behind its
+private cognition imports. Python 3.12, PyTorch and NumPy are normal runtime dependencies.
 The optional `ml` group adds Torchvision; the `otel` extra enables the SDK and
 OTLP exporter. The normal runtime can perform CPU operations even when the
 installed Linux PyTorch wheel also supports CUDA.
@@ -14,9 +14,9 @@ poetry run python -m pip check
 poetry run python -c 'from sophia.cognition.learner import Learner; from cliste.core import Memory; assert Learner is Memory'
 ```
 
-The normal installation downloads the public [Cliste core 0.2.0 wheel](https://github.com/c-daly/cliste-poibli/releases/tag/v0.2.0)
+The normal installation downloads the public [Cliste core and codecs 0.2.0 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.2.0)
 and resolves [Foundry v0.7.5](https://github.com/c-daly/logos/releases/tag/v0.7.5)
-from its Git release tag. Poetry's lock records the core wheel checksum and the
+from its Git release tag. Poetry's lock records both wheel checksums and the
 resolved Foundry source commit. The Docker base is pinned to the corresponding
 verified image digest and the shared CI workflows use that same Foundry revision.
 An optional historical checkpoint can be supplied through
@@ -29,8 +29,25 @@ development service, set `SOPHIA_TEST_NEO4J_HTTP_PORT` and
 Set `SOPHIA_TEST_REDIS_PORT` to an unused port as well when Redis is running
 locally. The test runners discover the published Compose mappings.
 
-The adapter uses the existing `Memory`, `byte_equal`, and `content_digest`
-implementations. Sophia's current service starts through its existing API
-entry point. This dependency work qualifies memory serialization and library
-compatibility; continuing service-owned memory and graph/recall invocations
-are integration work tracked separately.
+The adapter uses the existing `Memory`, `byte_equal`, `content_digest`,
+`utf8_vectors`, and `read_utf8` implementations. When HCG storage is available,
+Sophia restores one continuing experiential memory before starting its proposal
+worker. The life belongs to the Sophia deployment and its Neo4j database.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `SOPHIA_MEMORY_LIFE_ID` | `sophia` | Stable identity of the continuing memory in the configured database |
+| `SOPHIA_MEMORY_CHECKPOINT_INTERVAL` | `64` | Completed experiences between periodic snapshots |
+
+Neo4j stores the permanent experience journal, exact encoded constituents,
+admission receipts and Cliste checkpoints. A single renewable writer lease
+protects the life from concurrent owners. A retry of an identical event returns
+its existing receipt and a conflicting payload for that event is rejected.
+On restart, the owner restores a checkpoint and replays the ordered remaining
+journal. It validates reconstructed identities and experience times against the
+durable receipts before serving requests. A graceful shutdown publishes a
+checkpoint and releases the writer lease.
+
+Admission and retrieval are available through Sophia's internal experience
+coordinator. Delivery of all actual conversation events and reciprocal HCG
+enrichment are the companion integration work.

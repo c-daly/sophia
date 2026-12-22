@@ -20,27 +20,28 @@ def _runtime_requirements() -> dict[str, Requirement]:
     }
 
 
-def test_cliste_is_locked_and_portable() -> None:
+@pytest.mark.parametrize("component", ["cliste-core", "cliste-codecs"])
+def test_cliste_is_locked_and_portable(component: str) -> None:
     lock = tomllib.loads((ROOT / "poetry.lock").read_text())
-    (core,) = [pkg for pkg in lock["package"] if pkg["name"] == "cliste-core"]
-    assert "main" in core["groups"] and not core["optional"]
+    (package,) = [pkg for pkg in lock["package"] if pkg["name"] == component]
+    assert "main" in package["groups"] and not package["optional"]
 
-    requirement = _runtime_requirements()["cliste-core"]
-    source = core["source"]
+    requirement = _runtime_requirements()[component]
+    source = package["source"]
     assert source["type"] == "url"
     assert requirement.url == source["url"]
     assert source["url"].startswith(
         "https://github.com/c-daly/cliste-poibli/releases/download/"
     )
 
-    installed = distribution("cliste-core")
+    installed = distribution(component)
     direct_url = installed.read_text("direct_url.json")
     assert direct_url is not None
     installed_source = json.loads(direct_url)
     assert installed_source["url"] == source["url"]
     digest = installed_source["archive_info"]["hashes"]["sha256"]
-    assert f"sha256:{digest}" in {entry["hash"] for entry in core["files"]}
-    assert installed.version == core["version"]
+    assert f"sha256:{digest}" in {entry["hash"] for entry in package["files"]}
+    assert installed.version == package["version"]
 
 
 def test_worker_and_api_requirements_do_not_depend_on_dev_tools() -> None:
