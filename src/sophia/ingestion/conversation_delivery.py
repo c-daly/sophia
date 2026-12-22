@@ -1,0 +1,388 @@
+"""Typed boundary for Hermes conversation experiences and proposal processing."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from threading import RLock
+from typing import Any, Literal
+from uuid import NAMESPACE_URL, uuid4, uuid5
+
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    ValidationError,
+    model_validator,
+)
+
+from sophia.api.models import HermesProposalRequest
+from sophia.cognition.experience import (
+    AdmissionReceipt,
+    Experience,
+    ExperienceKind,
+    canonical_json,
+)
+from sophia.cognition.experience_service import ExperienceCoordinator
+from sophia.cognition.experience_store import JournalConflictError
+from sophia.ingestion.delivery_errors import ConflictingDelivery, InvalidDelivery
+from sophia.ingestion.proposal_processing_store import ProposalProcessingConflict
+from sophia.ingestion.proposal_processor import ProposalProcessor
+
+logger = logging.getLogger(__name__)
+GENERATION_PATTERN = r"^[0-9]{20}:[0-9a-f]{64}:[0-9]{2}$"
+
+
+def _source_time(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError) as error:
+        raise InvalidDelivery("invalid proposal source timestamp") from error
+    # Older proposals could omit an explicit timezone. Retain their source value
+    # in the payload while interpreting the legacy timestamp in UTC.
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _generation(
+    conversation_id: str, request_id: str, time: datetime, stage: int
+) -> str:
+    elapsed = time.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    micros = (elapsed.days * 86400 + elapsed.seconds) * 1_000_000 + elapsed.microseconds
+    if micros < 0:
+        raise InvalidDelivery("invalid context generation timestamp")
+    token = hashlib.sha256(
+        canonical_json([conversation_id, request_id]).encode()
+    ).hexdigest()
+    return f"{micros:020d}:{token}:{stage:02d}"
+
+
+class ProposalOrigin(BaseModel):
+    """Proposal identity carried through both supported delivery paths."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    event_id: str = Field(min_length=1)
+    kind: Literal["proposal"]
+    role: Literal["user", "assistant"]
+    conversation_id: str = Field(min_length=1)
+    request_id: str = Field(min_length=1)
+    occurred_at: AwareDatetime
+    produced_at: AwareDatetime | None = None
+    related_event_ids: tuple[str, ...] = ()
+    generation: str = Field(pattern=GENERATION_PATTERN)
+
+
+class ConversationDelivery(BaseModel):
+    """Versioned wire envelope; transport identity is separate from experience identity."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version: Literal[1] = 1
+    id: str = Field(min_length=1)
+    event_id: str = Field(min_length=1)
+    kind: Literal["experience", "proposal"]
+    experience_kind: ExperienceKind
+    conversation_id: str = Field(min_length=1)
+    request_id: str = Field(min_length=1)
+    source: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    occurred_at: AwareDatetime
+    produced_at: AwareDatetime | None = None
+    related_event_ids: tuple[str, ...] = ()
+    payload: dict[str, JsonValue]
+    created_at: AwareDatetime
+    generation: str | None = Field(default=None, pattern=GENERATION_PATTERN)
+
+    @model_validator(mode="after")
+    def validate_kind(self) -> ConversationDelivery:
+        # Pydantic accepts some floating-point values which JSON cannot retain.
+        # Detect those at the delivery boundary before mutating memory.
+        canonical_json(self.payload)
+        if self.kind == "proposal":
+            if (
+                self.experience_kind != ExperienceKind.PROPOSAL
+                or self.generation is None
+            ):
+                raise ValueError(
+                    "proposal delivery requires a proposal experience and a generation"
+                )
+        elif self.experience_kind == ExperienceKind.PROPOSAL:
+            raise ValueError("proposal experiences require proposal delivery")
+        elif self.generation is not None and (
+            self.experience_kind != ExperienceKind.PROCESSING_RESULT
+            or self.payload.get("status") != "failed"
+        ):
+            raise ValueError(
+                "only failed extraction outcomes may publish a non-proposal generation"
+            )
+        return self
+
+    @classmethod
+    def from_message(cls, message: dict[str, Any]) -> ConversationDelivery:
+        try:
+            if "version" not in message:
+                # Previously queued proposals have only transport ID, payload,
+                # conversation ID and creation time.
+                proposal = HermesProposalRequest.model_validate(message.get("payload"))
+                return cls.from_proposal(
+                    proposal,
+                    transport_id=str(message.get("id") or proposal.proposal_id),
+                    conversation_hint=message.get("conversation_id"),
+                )
+            delivery = cls.model_validate(message)
+            if delivery.kind == "proposal":
+                proposal = HermesProposalRequest.model_validate(delivery.payload)
+                normalized = cls.from_proposal(proposal, transport_id=delivery.id)
+                if delivery.model_dump(
+                    exclude={"payload", "created_at"}
+                ) != normalized.model_dump(exclude={"payload", "created_at"}):
+                    raise InvalidDelivery(
+                        "proposal envelope disagrees with its retained identity"
+                    )
+                return normalized.model_copy(update={"created_at": delivery.created_at})
+            return delivery
+        except ValidationError as error:
+            raise InvalidDelivery("invalid conversation delivery envelope") from error
+
+    @classmethod
+    def from_proposal(
+        cls,
+        proposal: HermesProposalRequest,
+        *,
+        transport_id: str | None = None,
+        conversation_hint: str | None = None,
+    ) -> ConversationDelivery:
+        metadata = proposal.metadata or {}
+        payload = proposal.model_dump(mode="json", exclude_none=True)
+        try:
+            if "experience_delivery" in metadata:
+                origin = ProposalOrigin.model_validate(metadata["experience_delivery"])
+                if (
+                    origin.event_id != proposal.proposal_id
+                    or origin.request_id != proposal.correlation_id
+                ):
+                    raise InvalidDelivery("proposal identity disagrees with its origin")
+                return cls(
+                    id=transport_id or f"direct-{proposal.proposal_id}",
+                    kind="proposal",
+                    experience_kind=ExperienceKind.PROPOSAL,
+                    source=proposal.source_service,
+                    payload=payload,
+                    created_at=origin.produced_at or origin.occurred_at,
+                    **origin.model_dump(exclude={"kind"}),
+                )
+
+            # Legacy proposals have no typed origin. Use the actual supplied
+            # correlation and conversation where available, and keep their role
+            # explicit as a proposal when a source role is unknown.
+            timestamp = _source_time(proposal.generated_at)
+            request_id = proposal.correlation_id or proposal.proposal_id
+            conversation_id = (
+                metadata.get("conversation_id")
+                or metadata.get("session_id")
+                or conversation_hint
+                or request_id
+            )
+            if not isinstance(conversation_id, str) or not conversation_id.strip():
+                raise InvalidDelivery("invalid proposal conversation identity")
+            role = metadata.get("role")
+            role = role if role in ("user", "assistant") else "proposal"
+            return cls(
+                id=transport_id or f"direct-{proposal.proposal_id}",
+                event_id=proposal.proposal_id,
+                kind="proposal",
+                experience_kind=ExperienceKind.PROPOSAL,
+                conversation_id=conversation_id,
+                request_id=request_id,
+                source=proposal.source_service,
+                role=role,
+                occurred_at=timestamp,
+                produced_at=timestamp,
+                payload=payload,
+                created_at=timestamp,
+                generation=_generation(
+                    conversation_id,
+                    request_id,
+                    timestamp,
+                    1 if role == "assistant" else 0,
+                ),
+            )
+        except ValidationError as error:
+            raise InvalidDelivery("invalid proposal delivery origin") from error
+
+
+def _proposal_material(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Retain actual proposal content and representation identities; vectors stay in HCG/Milvus."""
+    material = copy.deepcopy(payload)
+    records: list[JsonValue] = [material.get("document_embedding")]
+    for field in ("proposed_nodes", "proposed_edges"):
+        entries = material.get(field)
+        if isinstance(entries, list):
+            records.extend(entries)
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        vector = record.get("embedding")
+        if isinstance(vector, list):
+            del record["embedding"]
+            record["embedding_reference"] = {
+                "representation": "hermes_dense_embedding",
+                "dimension": len(vector),
+                "sha256": hashlib.sha256(canonical_json(vector).encode()).hexdigest(),
+            }
+    return material
+
+
+@dataclass(frozen=True)
+class DeliveryOutcome:
+    delivery: ConversationDelivery
+    receipt: AdmissionReceipt
+    context: list[dict[str, Any]] | None = None
+    graph_result: dict[str, Any] | None = None
+
+
+class ConversationDeliveryCoordinator:
+    """One production path for asynchronous and direct cognitive intake."""
+
+    def __init__(
+        self, experiences: ExperienceCoordinator, processor: ProposalProcessor | None
+    ) -> None:
+        self._experiences = experiences
+        self._processor = processor
+        self._lock = RLock()
+
+    def ensure_ready(self) -> None:
+        self._experiences.ensure_ready()
+
+    def _admit(self, experience: Experience) -> AdmissionReceipt:
+        try:
+            return self._experiences.admit(experience)
+        except JournalConflictError as error:
+            raise ConflictingDelivery(
+                "conflicting logical experience identity"
+            ) from error
+
+    def process_message(self, message: dict[str, Any]) -> DeliveryOutcome:
+        return self._process(ConversationDelivery.from_message(message))
+
+    def process_proposal(self, proposal: HermesProposalRequest) -> DeliveryOutcome:
+        return self._process(ConversationDelivery.from_proposal(proposal))
+
+    def _process(self, delivery: ConversationDelivery) -> DeliveryOutcome:
+        with self._lock:
+            material = (
+                _proposal_material(delivery.payload)
+                if delivery.kind == "proposal"
+                else delivery.payload
+            )
+            receipt = self._admit(
+                Experience(
+                    life_id=self._experiences.life_id,
+                    event_id=delivery.event_id,
+                    conversation_id=delivery.conversation_id,
+                    request_id=delivery.request_id,
+                    kind=delivery.experience_kind,
+                    source=delivery.source,
+                    role=delivery.role,
+                    occurred_at=delivery.occurred_at,
+                    produced_at=delivery.produced_at,
+                    related_event_ids=delivery.related_event_ids,
+                    content_json=canonical_json(
+                        {"payload": material, "generation": delivery.generation}
+                    ),
+                )
+            )
+            if delivery.kind == "experience":
+                # A failed extraction has no new graph result; its known outcome
+                # supersedes the earlier generation without asserting absence of facts.
+                return DeliveryOutcome(
+                    delivery,
+                    receipt,
+                    context=[] if delivery.generation is not None else None,
+                )
+            return self._process_graph(delivery, receipt)
+
+    def _process_graph(
+        self, delivery: ConversationDelivery, receipt: AdmissionReceipt
+    ) -> DeliveryOutcome:
+        try:
+            if self._processor is None:
+                raise RuntimeError("graph processing unavailable")
+            result = self._processor.process(
+                delivery.payload, processing_id=delivery.event_id
+            )
+        except ProposalProcessingConflict as error:
+            raise ConflictingDelivery("conflicting logical graph proposal") from error
+        except Exception as error:
+            self._record_graph_failure(delivery, error)
+            raise
+
+        timestamp = _source_time(result["processing_completed_at"])
+        annotation_id = str(
+            uuid5(NAMESPACE_URL, f"sophia:graph-result:{delivery.event_id}")
+        )
+        self._admit(
+            Experience(
+                life_id=self._experiences.life_id,
+                event_id=annotation_id,
+                conversation_id=delivery.conversation_id,
+                request_id=delivery.request_id,
+                kind=ExperienceKind.PROCESSING_RESULT,
+                source="sophia",
+                role="graph_annotation",
+                occurred_at=timestamp,
+                produced_at=timestamp,
+                related_event_ids=(delivery.event_id,),
+                content_json=canonical_json(
+                    {
+                        "status": "completed",
+                        "proposal_id": delivery.event_id,
+                        "result": result,
+                    }
+                ),
+            )
+        )
+        return DeliveryOutcome(
+            delivery,
+            receipt,
+            context=result.get("relevant_context", []),
+            graph_result=result,
+        )
+
+    def _record_graph_failure(
+        self, delivery: ConversationDelivery, error: Exception
+    ) -> None:
+        try:
+            now = datetime.now(timezone.utc)
+            self._admit(
+                Experience(
+                    life_id=self._experiences.life_id,
+                    event_id=str(uuid4()),
+                    conversation_id=delivery.conversation_id,
+                    request_id=delivery.request_id,
+                    kind=ExperienceKind.PROCESSING_RESULT,
+                    source="sophia",
+                    role="graph_processing",
+                    occurred_at=now,
+                    produced_at=now,
+                    related_event_ids=(delivery.event_id,),
+                    content_json=canonical_json(
+                        {
+                            "status": "failed",
+                            "proposal_id": delivery.event_id,
+                            "error_type": type(error).__name__,
+                        }
+                    ),
+                )
+            )
+        except Exception as failure:
+            logger.warning(
+                "Could not retain graph processing failure for delivery %s (%s)",
+                delivery.event_id,
+                type(failure).__name__,
+            )

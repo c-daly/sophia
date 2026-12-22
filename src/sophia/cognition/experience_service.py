@@ -42,6 +42,9 @@ class ExperienceCoordinator:
     def available(self) -> bool:
         return self._memory.available
 
+    def ensure_ready(self) -> None:
+        self._memory.ensure_ready()
+
     def admit(
         self, experience: Experience, cues: torch.Tensor | None = None
     ) -> AdmissionReceipt:

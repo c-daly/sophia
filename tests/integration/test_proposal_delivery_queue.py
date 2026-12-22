@@ -1,0 +1,216 @@
+"""Reliable delivery against an explicitly marked disposable Redis instance."""
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import pytest
+import redis
+
+from logos_config import RedisConfig
+from sophia.feedback.proposal_queue import ProposalQueue
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def delivery_queue():
+    uri = os.getenv("SOPHIA_DELIVERY_TEST_REDIS_URI")
+    marker = os.getenv("SOPHIA_DELIVERY_TEST_MARKER")
+    if not uri or not marker:
+        pytest.skip("explicit disposable delivery Redis and marker required")
+    parsed = urlsplit(uri)
+    assert parsed.scheme == "redis" and parsed.hostname and parsed.port
+    config = RedisConfig(
+        host=parsed.hostname,
+        port=parsed.port,
+        db=int(parsed.path.lstrip("/") or "0"),
+        password=parsed.password,
+    )
+    queue = ProposalQueue(config)
+    client = queue.redis
+    # Verify the sentinel before deleting or writing any fixed queue keys.
+    assert client.get("logos:delivery-test-marker") == marker.encode()
+    conversation = f"delivery-test-{uuid4()}"
+    keys = (
+        queue.QUEUE_KEY,
+        queue.PROCESSING_KEY,
+        queue.DEAD_LETTER_KEY,
+        queue.CONTEXT_PREFIX + conversation,
+        queue.GENERATION_PREFIX + conversation,
+    )
+    client.delete(*keys)
+    try:
+        yield queue, config, conversation
+    finally:
+        client.delete(*keys)
+        client.close()
+
+
+def test_fifo_claim_is_retained_across_consumer_connection_loss(delivery_queue):
+    queue, config, conversation = delivery_queue
+    ids = [
+        queue.enqueue({"event": value}, conversation)
+        for value in ("first", "second", "third")
+    ]
+    oldest = queue.claim()
+    assert oldest is not None and oldest.message["id"] == ids[0]
+    assert queue.pending_count() == 2
+    assert queue.redis.lrange(queue.PROCESSING_KEY, 0, -1) == [oldest.raw]
+    # A worker can disappear in processing (or lose its connection during an
+    # ambiguous claim response). A new connection sees the same raw delivery.
+    queue.redis.close()
+    successor = ProposalQueue(config)
+    try:
+        assert successor.claim() == oldest
+        assert successor.claim() == oldest  # transient application failure
+        assert successor.pending_count() == 2
+        assert successor.ack(oldest)
+        assert not successor.ack(oldest)
+        for message_id in ids[1:]:
+            claim = successor.claim()
+            assert claim is not None and claim.message["id"] == message_id
+            assert successor.ack(claim)
+        assert successor.pending_count() == 0
+        assert successor.redis.llen(successor.PROCESSING_KEY) == 0
+    finally:
+        successor.redis.close()
+
+
+def test_claim_response_lost_after_move_is_recoverable(delivery_queue, monkeypatch):
+    queue, config, conversation = delivery_queue
+    first_id = queue.enqueue({"event": "first"}, conversation)
+    second_id = queue.enqueue({"event": "second"}, conversation)
+    original = queue.redis.blmove
+
+    def move_then_disconnect(*args, **kwargs):
+        original(*args, **kwargs)
+        raise redis.exceptions.ConnectionError(
+            "response lost after Redis committed move"
+        )
+
+    monkeypatch.setattr(queue.redis, "blmove", move_then_disconnect)
+    with pytest.raises(redis.exceptions.ConnectionError):
+        queue.claim()
+    successor = ProposalQueue(config)
+    try:
+        assert successor.pending_count() == 1
+        for expected_id in (first_id, second_id):
+            claim = successor.claim()
+            assert claim is not None and claim.message["id"] == expected_id
+            assert successor.ack(claim)
+        assert successor.pending_count() == 0
+        assert successor.redis.llen(successor.PROCESSING_KEY) == 0
+    finally:
+        successor.redis.close()
+
+
+def test_abandoned_claims_recover_ahead_of_new_pending_in_fifo_order(delivery_queue):
+    queue, _, conversation = delivery_queue
+    ids = [
+        queue.enqueue({"event": value}, conversation)
+        for value in ("first", "second", "third")
+    ]
+    # Simulate a processing list left by an interrupted previous owner.
+    for _ in range(2):
+        assert queue.redis.lmove(queue.QUEUE_KEY, queue.PROCESSING_KEY, "RIGHT", "LEFT")
+    ids.append(queue.enqueue({"event": "fourth"}, conversation))
+    assert queue.recover_abandoned() == 2
+    assert queue.recover_abandoned() == 0
+    assert queue.redis.llen(queue.PROCESSING_KEY) == 0
+    assert queue.pending_count() == 4
+    for message_id in ids:
+        claim = queue.claim()
+        assert claim is not None and claim.message["id"] == message_id
+        assert queue.ack(claim)
+
+
+def test_ack_removes_only_one_exact_oldest_processing_copy(delivery_queue):
+    queue, _, _ = delivery_queue
+    same = b'{ "id": "same", "payload": {} }'
+    other = b'{"id":"different","payload":{}}'
+    queue.redis.rpush(queue.PROCESSING_KEY, same, other, same)
+    claim = queue.claim()
+    assert claim is not None and claim.raw == same
+    assert queue.ack(claim)
+    assert queue.redis.lrange(queue.PROCESSING_KEY, 0, -1) == [same, other]
+    next_claim = queue.claim()
+    assert next_claim is not None and next_claim.raw == other
+
+
+def test_dead_letter_is_lossless_and_failure_leaves_processing_claim(delivery_queue):
+    queue, _, _ = delivery_queue
+    malformed = b"\xff\x00broken-json"
+    queue.redis.lpush(queue.QUEUE_KEY, malformed)
+    claim = queue.claim()
+    assert claim is not None and claim.raw == malformed and claim.error
+    # A dead-letter storage failure must not ack the original item.
+    queue.redis.set(queue.DEAD_LETTER_KEY, "wrong key type")
+    with pytest.raises(redis.exceptions.ResponseError):
+        queue.reject(claim, claim.error)
+    assert queue.claim() == claim
+    queue.redis.delete(queue.DEAD_LETTER_KEY)
+    assert queue.reject(claim, claim.error)
+    assert not queue.reject(claim, claim.error)
+    assert queue.redis.llen(queue.PROCESSING_KEY) == 0
+    [record] = queue.redis.lrange(queue.DEAD_LETTER_KEY, 0, -1)
+    dead_letter = json.loads(record)
+    assert dead_letter["raw_encoding"] == "base64"
+    assert base64.b64decode(dead_letter["raw"]) == malformed
+    assert dead_letter["reason"] == claim.error
+
+
+def generation(timestamp: int, request: str, stage: int) -> str:
+    token = hashlib.sha256(request.encode()).hexdigest()
+    return f"{timestamp:020d}:{token}:{stage:02d}"
+
+
+def test_context_order_generation_retry_empty_completion_and_ttl(delivery_queue):
+    queue, _, conversation = delivery_queue
+    original = [{"name": "first", "score": 0.1}]
+    later = [{"name": "later", "score": 0.2}]
+    first = generation(1, "request", 1)
+    later_stage = generation(1, "request", 2)
+    newer_request = generation(2, "request-other", 1)
+    assert queue.store_context(conversation, original, ttl=120)
+    assert queue.store_context(conversation, original, ttl=120, generation=first)
+    assert queue.store_context(
+        conversation, [{"score": 0.1, "name": "first"}], generation=first
+    )
+    assert not queue.store_context(conversation, later, generation=first)
+    assert queue.store_context(conversation, later, ttl=120, generation=later_stage)
+    assert not queue.store_context(conversation, original, generation=first)
+    assert not queue.store_context(conversation, original)  # old unversioned producer
+    assert queue.get_context(conversation) == later
+    assert queue.store_context(conversation, [], ttl=120, generation=newer_request)
+    assert queue.get_context(conversation) == []
+    assert not queue.store_context(conversation, later, generation=later_stage)
+    context_key = queue.CONTEXT_PREFIX + conversation
+    generation_key = queue.GENERATION_PREFIX + conversation
+    assert queue.redis.get(context_key) == b"[]"
+    assert queue.redis.get(generation_key) == newer_request.encode()
+    ttl_context, ttl_generation = queue.redis.pttl(context_key), queue.redis.pttl(
+        generation_key
+    )
+    assert 0 < ttl_context <= 120_000 and 0 < ttl_generation <= 120_000
+    assert abs(ttl_context - ttl_generation) < 100
+
+
+def test_concurrent_context_publish_keeps_newer_request(delivery_queue):
+    queue, _, conversation = delivery_queue
+    lower, higher = generation(100, "old", 2), generation(101, "new", 1)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        old_write = executor.submit(
+            queue.store_context, conversation, [{"name": "old"}], generation=lower
+        )
+        new_write = executor.submit(
+            queue.store_context, conversation, [{"name": "new"}], generation=higher
+        )
+        old_write.result(timeout=5)
+        assert new_write.result(timeout=5)
+    assert queue.get_context(conversation) == [{"name": "new"}]
+    assert queue.redis.get(queue.GENERATION_PREFIX + conversation) == higher.encode()

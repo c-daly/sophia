@@ -1,4 +1,4 @@
-"""Background worker that processes proposals from the Redis queue."""
+"""Reliable FIFO delivery through the owned Sophia conversation coordinator."""
 
 from __future__ import annotations
 
@@ -7,85 +7,128 @@ import logging
 from typing import TYPE_CHECKING
 
 from sophia.feedback.proposal_queue import ProposalQueue
+from sophia.ingestion.delivery_errors import InvalidDelivery
 
 if TYPE_CHECKING:
-    from sophia.ingestion.proposal_processor import ProposalProcessor
+    from sophia.ingestion.conversation_delivery import ConversationDeliveryCoordinator
 
 logger = logging.getLogger(__name__)
 
 
 class ProposalWorker:
-    """Background worker that dequeues proposals and runs ProposalProcessor."""
+    """Keep a claim recoverable until its durable experience and graph effects finish."""
 
     def __init__(
         self,
         queue: ProposalQueue,
-        processor: ProposalProcessor,
+        coordinator: ConversationDeliveryCoordinator,
         context_ttl: int = 3600,
         error_backoff: float = 1.0,
-    ):
+    ) -> None:
+        if error_backoff <= 0:
+            raise ValueError("error backoff must be positive")
         self.queue = queue
-        self.processor = processor
+        self.coordinator = coordinator
         self.context_ttl = context_ttl
-        # Seconds to wait after a dequeue error before retrying, so a Redis
-        # outage throttles the loop instead of spinning hot.
         self._error_backoff = error_backoff
+        self._failures = 0
         self._running = False
+        self._stopping = asyncio.Event()
+        self._recovered = False
+        self._active_event_id: str | None = None
 
     async def start(self) -> None:
+        if self._stopping.is_set():
+            return
         self._running = True
-        logger.info("Proposal worker started")
-
-        while self._running:
-            await self._process_one()
+        self._recovered = False
+        logger.info("Proposal delivery worker started")
+        try:
+            while self._running:
+                await self._process_one()
+        finally:
+            self._running = False
 
     def stop(self) -> None:
         self._running = False
-        logger.info("Proposal worker stopping")
+        self._stopping.set()
+        logger.info("Proposal delivery worker stopping")
 
     async def _process_one(self) -> None:
+        # Thread cancellation cannot undo a Redis claim or a graph transaction.
+        # Finish the in-flight synchronous operation before lifespan teardown.
+        operation = asyncio.create_task(asyncio.to_thread(self._process_claim))
         try:
-            message = await asyncio.to_thread(self.queue.dequeue, timeout=1)
-        except Exception as e:
-            # Redis unavailable (e.g. a transient outage): log, back off, and
-            # keep the loop alive so the worker resumes when Redis recovers.
-            # The dequeue is a blocking brpop; previously this call sat outside
-            # any guard, so a dropped connection killed the worker task and
-            # silently stopped the cache pipeline until a sophia restart.
+            await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            try:
+                await operation
+            finally:
+                raise
+        except Exception as error:
+            self._failures += 1
+            delay = min(30.0, self._error_backoff * 2 ** min(self._failures - 1, 5))
             logger.warning(
-                "Proposal dequeue failed (Redis unavailable?); backing off %.1fs: %s",
-                self._error_backoff,
-                e,
-                exc_info=True,
+                "Proposal delivery %s interrupted (%s); retained claim will retry in %.1fs",
+                self._active_event_id or "queue",
+                type(error).__name__,
+                delay,
             )
-            # Don't burn the full backoff if we're shutting down mid-outage.
             if self._running:
-                await asyncio.sleep(self._error_backoff)
-            return
-        if not message:
-            return
+                try:
+                    await asyncio.wait_for(self._stopping.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+        else:
+            self._failures = 0
+            self._active_event_id = None
 
-        proposal = message.get("payload", {})
-        conversation_id = message.get("conversation_id")
-
+    def _process_claim(self) -> None:
+        # The durable continuing-memory owner is the exclusive consumer. Do not
+        # move a claim if that ownership is unavailable or has been fenced out.
+        self.coordinator.ensure_ready()
+        if not self._recovered:
+            self.queue.recover_abandoned()
+            self._recovered = True
+        claim = self.queue.claim(timeout=1)
+        if claim is None:
+            return
+        if claim.message is None:
+            self.coordinator.ensure_ready()
+            if not self.queue.reject(claim, claim.error or "invalid delivery message"):
+                raise RuntimeError("malformed delivery claim could not be rejected")
+            logger.warning("Rejected malformed conversation delivery")
+            return
+        self._active_event_id = str(
+            claim.message.get("event_id") or claim.message.get("id") or "unknown"
+        )[:128]
         try:
-            result = await asyncio.to_thread(self.processor.process, proposal)
-            relevant_context = result.get("relevant_context", [])
+            outcome = self.coordinator.process_message(claim.message)
+        except InvalidDelivery as error:
+            self.coordinator.ensure_ready()
+            if not self.queue.reject(claim, str(error)):
+                raise RuntimeError(
+                    "invalid delivery claim could not be rejected"
+                ) from error
+            logger.warning("Rejected invalid conversation delivery: %s", error)
+            return
 
-            if conversation_id and relevant_context:
-                await asyncio.to_thread(
-                    self.queue.store_context,
-                    conversation_id,
-                    relevant_context,
-                    self.context_ttl,
-                )
-
-            logger.info(
-                "Processed proposal %s: %d nodes, %d edges, %d context items",
-                message.get("id", "?"),
-                len(result.get("stored_node_ids", [])),
-                len(result.get("stored_edge_ids", [])),
-                len(relevant_context),
+        self.coordinator.ensure_ready()
+        if outcome.context is not None:
+            published = self.queue.store_context(
+                outcome.delivery.conversation_id,
+                outcome.context,
+                self.context_ttl,
+                generation=outcome.delivery.generation,
             )
-        except Exception as e:
-            logger.error("Proposal processing failed for %s: %s", message.get("id"), e)
+            if not published:
+                logger.info(
+                    "Context generation not applied for delivery %s; cached generation is newer or conflicting",
+                    outcome.delivery.event_id,
+                )
+        self.coordinator.ensure_ready()
+        if not self.queue.ack(claim):
+            raise RuntimeError(
+                "durably processed delivery claim could not be acknowledged"
+            )
+        logger.info("Committed conversation delivery %s", outcome.delivery.event_id)

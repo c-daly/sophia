@@ -1,0 +1,114 @@
+"""Ownership-aware reliable effects preserve stable allocations across interruption."""
+
+from copy import deepcopy
+from unittest.mock import MagicMock
+
+import pytest
+
+from sophia.ingestion.proposal_processing_store import (
+    ProcessingState,
+    ProposalProcessingError,
+)
+from sophia.ingestion.proposal_processor import ProposalProcessor
+from sophia.maintenance import placement
+
+
+class MemoryJournal:
+    def __init__(self):
+        self.life_id = "life"
+        self.steps = {}
+        self.result = None
+
+    def begin(self, processing_id, proposal):
+        return ProcessingState(deepcopy(self.steps), deepcopy(self.result))
+
+    def remember(self, processing_id, key, value):
+        return self.steps.setdefault(key, deepcopy(value))
+
+    def complete(self, processing_id, value):
+        self.result = {**value, "processing_completed_at": "2026-12-22T00:00:00+00:00"}
+        return self.result
+
+
+def test_lost_ownership_after_node_effect_leaves_receipt_uncommitted():
+    hcg, milvus = MagicMock(), MagicMock()
+    hcg.find_nodes_by_names.return_value = {}
+    graph = {}
+    stale = False
+
+    def create(**kwargs):
+        nonlocal stale
+        allocated = kwargs["uuid"]
+        graph[allocated] = {"uuid": allocated, "properties": kwargs["properties"]}
+        stale = True
+        return allocated
+
+    def check_owner():
+        if stale:
+            raise RuntimeError("writer lost ownership")
+
+    hcg.get_node.side_effect = graph.get
+    hcg.add_node.side_effect = create
+    proposal = {"proposal_id": "p", "proposed_nodes": [{"name": "input"}]}
+    journal = MemoryJournal()
+    processor = ProposalProcessor(
+        hcg, milvus, processing_store=journal, ownership_check=check_owner
+    )
+    with pytest.raises(RuntimeError, match="lost ownership"):
+        processor.process(proposal, processing_id="p")
+    assert "node:0" in journal.steps
+    assert "node:0:write" not in journal.steps and journal.result is None
+    assert hcg.add_node.call_count == 1
+    stale = False
+    recovered = ProposalProcessor(
+        hcg, milvus, processing_store=journal, ownership_check=check_owner
+    )
+    result = recovered.process(proposal, processing_id="p")
+    assert result["stored_node_ids"] == [journal.steps["node:0"]["uuid"]]
+    assert result["resolved_mentions"] == [
+        {"index": 0, "name": "input", "node_uuid": journal.steps["node:0"]["uuid"]}
+    ]
+    assert hcg.add_node.call_count == 1
+    assert recovered.process(proposal, processing_id="p") == result
+
+
+def test_reliable_identity_requires_durable_store():
+    with pytest.raises(ProposalProcessingError, match="durable store"):
+        ProposalProcessor(MagicMock(), MagicMock()).process({}, processing_id="p")
+
+
+def test_strict_initial_placement_does_not_move_a_refined_node():
+    hcg = MagicMock()
+    hcg.query_edges_from.return_value = [
+        {"id": "refined-edge", "relation": "IS_A", "target": "type"}
+    ]
+    assert (
+        placement.attach(
+            "child",
+            "realm",
+            hcg=hcg,
+            children_of={},
+            placed_by="root_fallback",
+            edge_uuid="initial-edge",
+            strict_initial=True,
+        )
+        == "refined-edge"
+    )
+    hcg.add_edge.assert_not_called()
+    hcg.delete_edge.assert_not_called()
+
+
+def test_strict_initial_placement_reports_absent_write():
+    hcg = MagicMock()
+    hcg.query_edges_from.return_value = []
+    hcg.add_edge.return_value = "initial-edge"
+    with pytest.raises(RuntimeError, match="not persisted"):
+        placement.attach(
+            "child",
+            "realm",
+            hcg=hcg,
+            children_of={},
+            placed_by="root_fallback",
+            edge_uuid="initial-edge",
+            strict_initial=True,
+        )

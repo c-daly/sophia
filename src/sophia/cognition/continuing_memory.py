@@ -282,6 +282,11 @@ class ContinuingMemory:
         if self._dirty:
             self._restore()
 
+    def ensure_ready(self) -> None:
+        """Fence an application operation against the current continuing owner."""
+        with self._lock:
+            self._ensure_ready()
+
     def admit(self, encoded: EncodedExperience) -> AdmissionReceipt:
         """Commit an event exactly once, resolving ambiguous failures on the next call."""
         if encoded.experience.life_id != self._life_id:

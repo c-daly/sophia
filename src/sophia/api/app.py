@@ -94,6 +94,7 @@ from sophia.jepa.models import (
 )
 from sophia.storage import MediaStorageService
 from sophia.ingestion import MediaIngestionService
+from sophia.ingestion.delivery_errors import ConflictingDelivery, InvalidDelivery
 from sophia.ingestion.proposal_processor import (
     ALL_MILVUS_COLLECTIONS,
     ProposalProcessor,
@@ -292,6 +293,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 yield
     finally:
         app.state.experience_coordinator = None
+        app.state.delivery_coordinator = None
+
+
+async def _stop_proposal_delivery(worker: Any, task: asyncio.Task[Any]) -> None:
+    if not task.done():
+        worker.stop()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.exception("Proposal delivery worker stopped with an error")
 
 
 @asynccontextmanager
@@ -308,6 +321,7 @@ async def _service_lifespan(
     # Startup
     logger.info("Starting Sophia API service...")
     app.state.experience_coordinator = None
+    app.state.delivery_coordinator = None
     experience_service = None
 
     # Initialize OpenTelemetry
@@ -463,6 +477,7 @@ async def _service_lifespan(
 
     # Initialize ProposalProcessor (requires HCG client + Milvus)
     _milvus_sync = None
+    _proposal_processor = None
     if _hcg_client:
         try:
             from logos_hcg.sync import HCGMilvusSync
@@ -506,33 +521,59 @@ async def _service_lifespan(
                 _event_bus = None
                 _redis_direct = None
 
+            processing_store = None
+            ownership_check = None
+            if experience_service is not None:
+                from sophia.ingestion.proposal_processing_store import (
+                    Neo4jProposalProcessingStore,
+                )
+
+                processing_store = Neo4jProposalProcessingStore(
+                    _hcg_client.driver,
+                    experience_service.coordinator.life_id,
+                    _hcg_client.database,
+                )
+                ownership_check = experience_service.coordinator.ensure_ready
+
             _proposal_processor = ProposalProcessor(
                 hcg_client=_hcg_client,
                 milvus_sync=_milvus_sync,
                 event_bus=_event_bus,
                 redis_client=_redis_direct,
+                processing_store=processing_store,
+                ownership_check=ownership_check,
             )
             logger.info("ProposalProcessor initialized")
         except Exception as e:
             logger.warning(f"ProposalProcessor unavailable (Milvus not ready): {e}")
-            # Processor not available without Milvus — endpoint will skip cognitive processing
             _proposal_processor = None
 
-    # Initialize proposal processing worker (requires feedback + processor)
+    if experience_service is not None:
+        from sophia.ingestion.conversation_delivery import (
+            ConversationDeliveryCoordinator,
+        )
+
+        app.state.delivery_coordinator = ConversationDeliveryCoordinator(
+            experience_service.coordinator, _proposal_processor
+        )
+
+    # Raw experience admission remains possible when graph processing is unavailable.
     _proposal_worker = None
     _proposal_worker_task = None
-    if feedback_config.enabled and _proposal_processor:
+    if feedback_config.enabled and app.state.delivery_coordinator is not None:
         try:
             from sophia.feedback.proposal_queue import ProposalQueue
             from sophia.feedback.proposal_worker import ProposalWorker
 
             proposal_queue = ProposalQueue(feedback_config.redis)
-            proposal_queue.pending_count()  # Test connection
             _proposal_worker = ProposalWorker(
                 queue=proposal_queue,
-                processor=_proposal_processor,
+                coordinator=app.state.delivery_coordinator,
             )
             _proposal_worker_task = asyncio.create_task(_proposal_worker.start())
+            resources.push_async_callback(
+                _stop_proposal_delivery, _proposal_worker, _proposal_worker_task
+            )
             logger.info("Proposal processing worker initialized")
         except Exception as e:
             logger.warning(f"Proposal worker unavailable: {e}")
@@ -674,14 +715,8 @@ async def _service_lifespan(
     logger.info("Shutting down Sophia API service...")
 
     # Stop proposal worker
-    if _proposal_worker:
-        _proposal_worker.stop()
-    if _proposal_worker_task:
-        _proposal_worker_task.cancel()
-        try:
-            await _proposal_worker_task
-        except asyncio.CancelledError:
-            pass
+    if _proposal_worker and _proposal_worker_task:
+        await _stop_proposal_delivery(_proposal_worker, _proposal_worker_task)
         logger.info("Proposal worker stopped")
 
     if experience_service is not None:
@@ -691,6 +726,7 @@ async def _service_lifespan(
             logger.exception("Error closing continuing experiential memory")
         finally:
             app.state.experience_coordinator = None
+            app.state.delivery_coordinator = None
 
     # Stop feedback worker
     if _feedback_worker:
@@ -1685,32 +1721,54 @@ def create_app() -> FastAPI:
                 f"Proposal {request.proposal_id} raw text: {request.raw_text[:100]}..."
             )
 
-        # Process through ProposalProcessor if available
-        stored_node_ids: List[str] = []
-        stored_edge_ids: List[str] = []
-        relevant_context: List[Dict[str, Any]] = []
-
-        if _proposal_processor:
-            try:
-                result = _proposal_processor.process(request.model_dump())
-                stored_node_ids = result.get("stored_node_ids", [])
-                stored_edge_ids = result.get("stored_edge_ids", [])
-                relevant_context = result.get("relevant_context", [])
-                span.set_attribute("ingest.stored_count", len(stored_node_ids))
-                span.set_attribute("ingest.stored_edge_count", len(stored_edge_ids))
-                span.set_attribute("ingest.context_count", len(relevant_context))
-                logger.info(
-                    f"Proposal {request.proposal_id}: stored {len(stored_node_ids)} nodes, "
-                    f"{len(stored_edge_ids)} edges, "
-                    f"found {len(relevant_context)} context items"
-                )
-            except Exception as e:
-                logger.error(f"ProposalProcessor failed for {request.proposal_id}: {e}")
-                span.record_exception(e)
-        else:
-            logger.debug(
-                "ProposalProcessor not initialized, skipping cognitive processing"
+        coordinator = getattr(app.state, "delivery_coordinator", None)
+        if coordinator is None:
+            raise HTTPException(
+                status_code=503, detail="Continuing experience delivery unavailable"
             )
+        try:
+            operation = asyncio.create_task(
+                asyncio.to_thread(coordinator.process_proposal, request)
+            )
+            try:
+                outcome = await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                try:
+                    await operation
+                finally:
+                    raise
+            result = outcome.graph_result
+            if result is None:
+                raise RuntimeError("proposal did not produce a durable graph outcome")
+        except ConflictingDelivery as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except InvalidDelivery as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        except Exception as error:
+            logger.error(
+                "Cognitive processing failed for proposal %s (%s)",
+                request.proposal_id,
+                type(error).__name__,
+            )
+            span.record_exception(error)
+            raise HTTPException(
+                status_code=503,
+                detail="Durable proposal processing unavailable; retry the same proposal ID",
+            ) from error
+
+        stored_node_ids = result.get("stored_node_ids", [])
+        stored_edge_ids = result.get("stored_edge_ids", [])
+        relevant_context = result.get("relevant_context", [])
+        span.set_attribute("ingest.stored_count", len(stored_node_ids))
+        span.set_attribute("ingest.stored_edge_count", len(stored_edge_ids))
+        span.set_attribute("ingest.context_count", len(relevant_context))
+        logger.info(
+            "Proposal %s: stored %d nodes, %d edges, found %d context items",
+            request.proposal_id,
+            len(stored_node_ids),
+            len(stored_edge_ids),
+            len(relevant_context),
+        )
 
         # Emit feedback to Hermes
         if _feedback_dispatcher:

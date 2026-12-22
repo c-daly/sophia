@@ -848,6 +848,7 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             assert active.state.experience_coordinator.life_id == life
+            assert kwargs["coordinator"] is active.state.delivery_coordinator
             order.append("proposal-created-after-restore")
 
         async def start(self):

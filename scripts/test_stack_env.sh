@@ -53,17 +53,27 @@ sophia_test_ports() {
 sophia_experience_test_target() {
     # Mark the actual Compose database through its container, then connect to
     # its discovered published port. Inherited development URIs are irrelevant.
-    local directory port marker
+    local directory port redis_port marker
     directory="$(cd "$(dirname "${BASH_SOURCE[0]}")/../containers" && pwd)" || return 1
     local -a compose_args=(-f "$directory/docker-compose.test.yml" -f "$directory/docker-compose.test.sophia.yml")
     port=$(sophia_test_port neo4j 7687) || return 1
+    redis_port=$(sophia_test_port redis 6379) || return 1
     marker=$(docker compose "${compose_args[@]}" ps -q neo4j) || return 1
     [[ "$marker" =~ ^[a-f0-9]{12,64}$ ]] || return 1
     docker compose "${compose_args[@]}" exec -T neo4j cypher-shell \
         -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-        "MERGE (:SophiaExperienceTestMarker {id:'$marker'})" >/dev/null || return 1
+        "MERGE (:SophiaExperienceTestMarker {id:'$marker'}) MERGE (:SophiaDeliveryTestMarker {id:'$marker'})" >/dev/null || return 1
+    # Queue tests use their own Redis database, independent of the live worker
+    # (DB 0) and maintenance integration cases (DB 15).
+    docker compose "${compose_args[@]}" exec -T redis redis-cli -n 14 \
+        SET logos:delivery-test-marker "$marker" >/dev/null || return 1
     export SOPHIA_EXPERIENCE_TEST_URI="bolt://127.0.0.1:$port"
     export SOPHIA_EXPERIENCE_TEST_USER="$NEO4J_USER"
     export SOPHIA_EXPERIENCE_TEST_PASSWORD="$NEO4J_PASSWORD"
     export SOPHIA_EXPERIENCE_TEST_MARKER="$marker"
+    export SOPHIA_DELIVERY_TEST_NEO4J_URI="$SOPHIA_EXPERIENCE_TEST_URI"
+    export SOPHIA_DELIVERY_TEST_NEO4J_USER="$NEO4J_USER"
+    export SOPHIA_DELIVERY_TEST_NEO4J_PASSWORD="$NEO4J_PASSWORD"
+    export SOPHIA_DELIVERY_TEST_REDIS_URI="redis://127.0.0.1:$redis_port/14"
+    export SOPHIA_DELIVERY_TEST_MARKER="$marker"
 }

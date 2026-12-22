@@ -96,20 +96,29 @@ def test_experience_tests_mark_the_compose_database_and_use_its_actual_port() ->
 docker() {
     case "$*" in
         *' port neo4j 7687') printf '127.0.0.1:54742\\n';;
+        *' port redis 6379') printf '127.0.0.1:54745\\n';;
         *' ps -q neo4j') printf 'abcdef123456\\n';;
-        *' exec -T neo4j cypher-shell '*"MERGE (:SophiaExperienceTestMarker {id:'abcdef123456'})") return 0;;
+        *' exec -T neo4j cypher-shell '*"MERGE (:SophiaExperienceTestMarker {id:'abcdef123456'}) MERGE (:SophiaDeliveryTestMarker {id:'abcdef123456'})") return 0;;
+        *' exec -T redis redis-cli -n 14 SET logos:delivery-test-marker abcdef123456') return 0;;
         *) return 1;;
     esac
 }
 sophia_experience_test_target || exit 1
-printf '%s\\n' "$SOPHIA_EXPERIENCE_TEST_URI" "$SOPHIA_EXPERIENCE_TEST_MARKER"
+printf '%s\\n' "$SOPHIA_EXPERIENCE_TEST_URI" "$SOPHIA_EXPERIENCE_TEST_MARKER" \
+    "$SOPHIA_DELIVERY_TEST_NEO4J_URI" "$SOPHIA_DELIVERY_TEST_REDIS_URI" "$SOPHIA_DELIVERY_TEST_MARKER"
 """,
         NEO4J_URI="bolt://localhost:7687",
         NEO4J_USER="neo4j",
         NEO4J_PASSWORD="test-password",
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == ["bolt://127.0.0.1:54742", "abcdef123456"]
+    assert result.stdout.splitlines() == [
+        "bolt://127.0.0.1:54742",
+        "abcdef123456",
+        "bolt://127.0.0.1:54742",
+        "redis://127.0.0.1:54745/14",
+        "abcdef123456",
+    ]
 
 
 @pytest.mark.parametrize("endpoint", ["not-a-port", "127.0.0.1:65536", "host:0"])
