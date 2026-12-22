@@ -8,10 +8,17 @@ The test stack is configured via compose files at the repository root:
 - `containers/docker-compose.test.yml` - Base infrastructure (Neo4j, Milvus)
 - `containers/docker-compose.test.sophia.yml` - Sophia API service overlay
 
+The default Compose project is now `sophia-test`. If upgrading a local test
+stack that used the implicit `containers` project, inspect
+`docker compose -p containers -f containers/docker-compose.test.yml -f containers/docker-compose.test.sophia.yml ps -a`.
+If the listed services belong to the old Sophia test stack, use the same command
+with `down` in place of `ps -a` before starting the renamed project. Previously
+selected explicit project names and port overrides are still supported.
+
 ### Services
 
 Sophia requires:
-- **Neo4j** (ports 47474/47687) - Knowledge graph storage
+- **Neo4j** (ports 7474/7687 by default) - Knowledge graph storage
 - **Milvus** (ports 47530/47091) - Vector similarity search
 - **Sophia API** (port 47000) - The service under test
 
@@ -20,8 +27,8 @@ Sophia requires:
 Sophia uses the 47xxx port range to avoid conflicts:
 | Service | Host Port | Container Port |
 |---------|-----------|----------------|
-| Neo4j HTTP | 47474 | 7474 |
-| Neo4j Bolt | 47687 | 7687 |
+| Neo4j HTTP | 7474 | 7474 |
+| Neo4j Bolt | 7687 | 7687 |
 | Milvus gRPC | 47530 | 19530 |
 | Milvus Health | 47091 | 9091 |
 

@@ -9,6 +9,7 @@ volumes:
   sophia_test_milvus_minio: {}
   sophia_test_milvus: {}
   sophia_test_redis_data: {}
+name: sophia-test
 services:
   neo4j:
     image: neo4j:5.11.0
@@ -116,7 +117,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-    - ${SOPHIA_TEST_REDIS_PORT:-6379}:6379
+    - 127.0.0.1:${SOPHIA_TEST_REDIS_PORT:-6379}:6379
     volumes:
     - sophia_test_redis_data:/data
     healthcheck:
