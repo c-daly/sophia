@@ -9,6 +9,7 @@ import pytest
 import torch
 from cliste.codecs.text import utf8_vectors
 
+from sophia.cognition.body_experience import BodyEffectLoop, action_cue
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.experience import (
     Experience,
@@ -119,6 +120,95 @@ def experience(event_id: str, text: str = "  Owl 🦉\n café\t ") -> Experience
 
 def coordinator(memory):
     return ExperienceCoordinator(memory, ExperienceEncoder(), ExperienceDecoder())
+
+
+class BodyDouble:
+    """Body feedback fixture with observable command dispatch and failure."""
+
+    def __init__(self, journal):
+        self.journal = journal
+        self.commands = []
+        self.effect = 1.0
+        self.closed = False
+        self.settled = True
+
+    def describe(self):
+        return {
+            "entity_id": "session",
+            "clock": "realtime",
+            "sensors": [{"name": "range_scan", "angles_rad": [0]}],
+            "actuators": [{"name": "pulse"}],
+        }
+
+    def observe(self):
+        return {"capture_time": 1.0, "observation": {"range_scan": [4.0]}}
+
+    def execute(self, command):
+        assert self.journal.entries[-1].receipt is not None
+        self.commands.append(command)
+        return {
+            "before": self.observe(),
+            "capture_time": 2.0,
+            "observation": {"range_scan": [4.0 + self.effect]},
+            "settled": self.settled,
+        }
+
+    def close(self):
+        self.closed = True
+
+
+def test_body_policy_uses_observed_consequences_and_rejects_uncertain_feedback():
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    service = coordinator(memory)
+    body = BodyDouble(journal)
+    loop = BodyEffectLoop(service, body)
+    command = {"pulse": [0.5]}
+    unknown = {"pulse": [-0.5]}
+    try:
+        assert loop.choose([command, unknown], 1) is None
+        first = loop.execute(command, decision={"exploration": True})
+        assert loop.choose([command, unknown], 1)["events"] == [first["event_id"]]
+        # A contradicting observation must change the subsequent prediction.
+        body.effect = -3.0
+        second = loop.execute(command, decision={"exploration": True})
+        assert loop.predict(command)["effect"] == -1.0
+        assert loop.choose([command, unknown], 1) is None
+        assert loop.choose([command, unknown], -1)["command"] == command
+        # A large apparent effect without confirmed settling is uncertain.
+        body.effect = 100.0
+        body.settled = False
+        uncertain = loop.execute(command, decision={"exploration": True})
+        assert uncertain["status"] == "uncertain"
+        assert body.closed
+        prediction = loop.predict(command)
+        assert prediction["effect"] == -1.0
+        assert set(prediction["events"]) == {first["event_id"], second["event_id"]}
+        recalled = service.recall(action_cue(loop.interface, command))
+        assert {item.experience.event_id for item in recalled} == {
+            first["event_id"],
+            second["event_id"],
+            uncertain["event_id"],
+        }
+        with pytest.raises(RuntimeError, match="operator recovery"):
+            loop.execute(command, decision={"exploration": True})
+        assert len(body.commands) == 3
+    finally:
+        memory.close()
+
+
+def test_body_command_is_not_dispatched_when_intent_admission_fails():
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    body = BodyDouble(journal)
+    loop = BodyEffectLoop(coordinator(memory), body)
+    try:
+        journal.fail = "after_append"
+        with pytest.raises(ConnectionError):
+            loop.execute({"pulse": [0.5]}, decision={"exploration": True})
+        assert body.commands == []
+    finally:
+        memory.close()
 
 
 def test_exact_readback_retry_and_distinct_occurrences_after_checkpoint():

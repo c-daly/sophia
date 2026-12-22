@@ -1,0 +1,199 @@
+"""A bounded exploratory body loop using Sophia's continuing experience."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import math
+from statistics import mean
+from typing import Any, Protocol
+from uuid import uuid4
+
+import torch
+
+from sophia.cognition.experience import (
+    WIDTH,
+    Experience,
+    ExperienceKind,
+    canonical_json,
+)
+from sophia.cognition.experience_service import ExperienceCoordinator
+
+
+class BodySession(Protocol):
+    """The discovered body interface; lifecycle management belongs to its operator."""
+
+    def describe(self) -> dict[str, Any]: ...
+    def observe(self) -> dict[str, Any]: ...
+    def execute(self, command: dict[str, Any]) -> dict[str, Any]: ...
+    def close(self) -> None: ...
+
+
+def action_cue(interface: dict[str, Any], command: dict[str, Any]) -> torch.Tensor:
+    """Associate an action identity with its experienced outcome."""
+    digest = hashlib.sha256(
+        canonical_json({"interface": interface, "command": command}).encode()
+    ).digest()
+    generator = torch.Generator(device="cpu").manual_seed(
+        int.from_bytes(digest[:8], "big")
+    )
+    phase = torch.rand(WIDTH, generator=generator) * math.tau
+    return torch.polar(torch.ones_like(phase), phase).unsqueeze(0)
+
+
+class BodyEffectLoop:
+    """Recall measured effects to choose a bounded action for a local range goal.
+
+    Exploration opportunities and the desired sign of range change are supplied
+    externally. The policy uses only the described interface and its experiences.
+    """
+
+    def __init__(self, memory: ExperienceCoordinator, body: BodySession) -> None:
+        self.memory = memory
+        self.body = body
+        manifest = body.describe()
+        self.session_id = manifest["entity_id"]
+        self.interface = {
+            key: manifest[key] for key in ("sensors", "actuators", "clock")
+        }
+        sensor = next(s for s in manifest["sensors"] if s["name"] == "range_scan")
+        self.front = [
+            i
+            for i, angle in enumerate(sensor["angles_rad"])
+            if abs(math.remainder(angle, math.tau)) <= math.pi / 12
+        ]
+        if not self.front:
+            raise ValueError("range sensor has no front-facing samples")
+        self.active = True
+
+    def _record(
+        self,
+        kind: ExperienceKind,
+        role: str,
+        request_id: str,
+        content: dict[str, Any],
+        *,
+        related: tuple[str, ...] = (),
+        cues: torch.Tensor | None = None,
+    ) -> str:
+        event = Experience(
+            life_id=self.memory.life_id,
+            event_id=uuid4().hex,
+            conversation_id=self.session_id,
+            request_id=request_id,
+            kind=kind,
+            source="body" if kind == ExperienceKind.OBSERVATION else "sophia",
+            role=role,
+            occurred_at=datetime.now(timezone.utc),
+            related_event_ids=related,
+            content_json=canonical_json(content),
+        )
+        self.memory.admit(event, cues)
+        return event.event_id
+
+    def _range(self, observation: dict[str, Any]) -> float:
+        scan = observation["observation"]["range_scan"]
+        samples = [scan[i] for i in self.front]
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, (float, int))
+            or not math.isfinite(value)
+            for value in samples
+        ):
+            raise ValueError("front range unavailable")
+        return float(mean(samples))
+
+    def _effect(self, reply: dict[str, Any]) -> float:
+        before = reply["before"]
+        if (
+            reply.get("settled") is not True
+            or not before["capture_time"] < reply["capture_time"]
+        ):
+            raise ValueError("movement lacks fresh settled feedback")
+        return self._range(reply) - self._range(before)
+
+    def predict(self, command: dict[str, Any]) -> dict[str, Any]:
+        """Recover actual action outcomes and the occurrences supporting a prediction."""
+        samples = []
+        events = []
+        for decoded in self.memory.recall(action_cue(self.interface, command)):
+            event = decoded.experience
+            content = event.content
+            if (
+                event.role != "body_action_result"
+                or not isinstance(content, dict)
+                or content.get("command") != command
+                or content.get("status") != "observed"
+            ):
+                continue
+            effect = content.get("effect")
+            if (
+                isinstance(effect, (int, float))
+                and not isinstance(effect, bool)
+                and math.isfinite(effect)
+            ):
+                samples.append(effect)
+                events.append(event.event_id)
+        return {"effect": mean(samples) if samples else None, "events": events}
+
+    def choose(
+        self, candidates: list[dict[str, Any]], direction: int
+    ) -> dict[str, Any] | None:
+        """Choose a predicted range change in the requested direction, or abstain."""
+        if direction not in (-1, 1):
+            raise ValueError("expected a signed range goal")
+        predictions = [
+            {"command": command, **self.predict(command)} for command in candidates
+        ]
+        supported = [
+            item
+            for item in predictions
+            if item["effect"] is not None and direction * item["effect"] > 0
+        ]
+        if not supported:
+            return None
+        return max(supported, key=lambda item: direction * item["effect"])
+
+    def execute(
+        self, command: dict[str, Any], *, decision: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Commit intent before dispatch and admit the actual observed result."""
+        if not self.active:
+            raise RuntimeError("body session requires operator recovery")
+        self.memory.ensure_ready()
+        request_id = uuid4().hex
+        intent = self._record(
+            ExperienceKind.OUTPUT,
+            "body_action_intent",
+            request_id,
+            {"command": command, "decision": decision},
+            related=tuple(decision.get("events", ())),
+        )
+        result: dict[str, Any] = {"command": command}
+        try:
+            feedback = self.body.execute(command)
+            canonical_json(feedback)
+            result["feedback"] = feedback
+            result.update(status="observed", effect=self._effect(feedback))
+        except Exception as exc:
+            result.update(status="uncertain", reason=str(exc), effect=None)
+            self.active = False
+            self.body.close()
+        try:
+            event_id = self._record(
+                (
+                    ExperienceKind.OBSERVATION
+                    if result["status"] == "observed"
+                    else ExperienceKind.PROCESSING_RESULT
+                ),
+                "body_action_result",
+                request_id,
+                result,
+                related=(intent,),
+                cues=action_cue(self.interface, command),
+            )
+        except Exception:
+            self.active = False
+            self.body.close()
+            raise
+        return {**result, "event_id": event_id}
