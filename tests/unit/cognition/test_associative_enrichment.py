@@ -11,10 +11,17 @@ from sophia.cognition.associative_enrichment import (
     AssociationQuery,
     AssociationResult,
     GraphAnnotation,
+    LegacyAssociationResult,
     context_item,
+    recalled_event_ids,
 )
 from sophia.cognition.continuing_memory import ContinuingMemory
-from sophia.cognition.experience import WIDTH, Experience, ExperienceKind
+from sophia.cognition.experience import (
+    WIDTH,
+    Experience,
+    ExperienceKind,
+    canonical_json,
+)
 from sophia.cognition.graph_bindings import (
     GRAPH_BINDING_REPRESENTATION,
     GraphBinding,
@@ -392,3 +399,89 @@ def test_malformed_decoded_annotation_keeps_occurrence_reference(setup):
             cue_members_digest=receipt.cue_members_digest,
         ),
     )
+
+
+def test_legacy_plan_replays_exact_result_context_and_occurrence_order():
+    registry = RegistryDouble()
+    a, x = (registry.add(name, seed) for seed, name in enumerate("AX"))
+    later = annotation("later", (a, x), role="assistant", include_text=False)
+    earlier = annotation("earlier", (a, x), raw_text="Old exact text 🦉")
+    cue_only = annotation("cue-only", (a,))
+    # The previous result format serialized every applicable decoded experience
+    # in recall order. Replaying it must preserve even a nonchronological order.
+    original = {
+        "status": "accepted",
+        "cues": [a.reference.model_dump(mode="json")],
+        "associated": x.reference.model_dump(mode="json"),
+        "evidence": [
+            {
+                "experience": experience.model_dump(mode="json"),
+                "sequence": sequence,
+                "whole_digest": digest,
+            }
+            for experience, sequence, digest in (
+                (later, 4, "later-whole"),
+                (cue_only, 2, "cue-whole"),
+                (earlier, 1, "earlier-whole"),
+            )
+        ],
+        "matched_count": 3,
+        "reason": None,
+    }
+    stored = canonical_json(original)
+    result = LegacyAssociationResult.model_validate_json(stored)
+    assert canonical_json(result.model_dump(mode="json")) == stored
+    assert recalled_event_ids(result) == ("later", "cue-only", "earlier")
+    mentions = [
+        {"node_uuid": ref.node_uuid, "name": ref.name, "type": ref.node_type}
+        for ref in (a.reference, x.reference)
+    ]
+    assert context_item(result) == {
+        "kind": "association",
+        "node_uuid": x.reference.node_uuid,
+        "name": x.reference.name,
+        "type": x.reference.node_type,
+        "representation": x.reference.representation,
+        "association": {
+            "relation": "shared_mention",
+            "cue_names": [a.reference.name],
+            "evidence_status": "unverified",
+            "evidence": [
+                {
+                    "event_id": "proposal-later",
+                    "annotation_event_id": "later",
+                    "sequence": 4,
+                    "whole_digest": "later-whole",
+                    "occurred_at": OCCURRED.isoformat(),
+                    "source": "hermes",
+                    "role": "assistant",
+                    "text": None,
+                    "mentions": mentions,
+                },
+                {
+                    "event_id": "proposal-earlier",
+                    "annotation_event_id": "earlier",
+                    "sequence": 1,
+                    "whole_digest": "earlier-whole",
+                    "occurred_at": OCCURRED.isoformat(),
+                    "source": "hermes",
+                    "role": "user",
+                    "text": "Old exact text 🦉",
+                    "mentions": mentions,
+                },
+            ],
+        },
+    }
+    missed = {
+        **original,
+        "status": "miss",
+        "associated": None,
+        "evidence": [original["evidence"][1]],
+        "matched_count": 1,
+        "reason": "no additional grounded member in prior matching experiences",
+    }
+    missed_json = canonical_json(missed)
+    missed_result = LegacyAssociationResult.model_validate_json(missed_json)
+    assert canonical_json(missed_result.model_dump(mode="json")) == missed_json
+    assert recalled_event_ids(missed_result) == ("cue-only",)
+    assert context_item(missed_result) is None

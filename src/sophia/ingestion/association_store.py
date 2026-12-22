@@ -2,26 +2,47 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+import json
+from typing import Any, Literal, Protocol
 
 from neo4j import Driver, ManagedTransaction
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
-from sophia.cognition.associative_enrichment import AssociationResult, GraphAnnotation
+from sophia.cognition.associative_enrichment import (
+    AssociationResult,
+    GraphAnnotation,
+    LegacyAssociationResult,
+)
 from sophia.cognition.experience import canonical_json
 from sophia.cognition.experience_store import chunk_manifest, read_chunks, write_chunks
 from sophia.ingestion.proposal_processing_store import OwnedTransaction
 
 
-class AssociationDeliveryPlan(BaseModel):
-    """The original decision, retained before committing its experience events."""
+class _StoredPlan(BaseModel):
+    """Shared identity and material for an already prepared decision."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     input_digest: str
     prepared_at: AwareDatetime
     annotation: GraphAnnotation
+
+
+class AssociationDeliveryPlan(_StoredPlan):
+    """New decisions retain compact references and one context contribution."""
+
+    version: Literal[2] = 2
     result: AssociationResult
+
+
+class LegacyAssociationDeliveryPlan(_StoredPlan):
+    """Replay the original full-result event from an earlier prepared decision."""
+
+    version: Literal[1] = 1
+    result: LegacyAssociationResult
+
+
+StoredAssociationPlan = AssociationDeliveryPlan | LegacyAssociationDeliveryPlan
 
 
 class AssociationStoreError(RuntimeError):
@@ -29,7 +50,7 @@ class AssociationStoreError(RuntimeError):
 
 
 class AssociationPlanStore(Protocol):
-    def load(self, proposal_id: str) -> AssociationDeliveryPlan | None: ...
+    def load(self, proposal_id: str) -> StoredAssociationPlan | None: ...
 
     def save(
         self, proposal_id: str, plan: AssociationDeliveryPlan
@@ -67,19 +88,41 @@ class Neo4jAssociationPlanStore:
 
     def _decode(
         self, tx: ManagedTransaction, proposal_id: str, manifest: dict[str, Any]
-    ) -> AssociationDeliveryPlan:
+    ) -> StoredAssociationPlan:
         payload = read_chunks(
             tx, self._life_id, f"association:{proposal_id}", "payload", manifest
         )
-        plan = AssociationDeliveryPlan.model_validate_json(payload)
+        data = json.loads(payload)
+        if not isinstance(data, dict) or not isinstance(data.get("result"), dict):
+            raise AssociationStoreError("invalid associative delivery decision")
+        version = data.get("version")
+        if version is None:
+            # The original two prepared formats were written without an
+            # explicit version. Compact results have both of these fields,
+            # including when the recalled query yielded no contribution.
+            version = (
+                2
+                if {"contribution", "supporting_count"} <= data["result"].keys()
+                else 1
+            )
+        if type(version) is not int:
+            raise AssociationStoreError("invalid associative delivery version")
+        if version == 1:
+            plan: StoredAssociationPlan = LegacyAssociationDeliveryPlan.model_validate(
+                data
+            )
+        elif version == 2:
+            plan = AssociationDeliveryPlan.model_validate(data)
+        else:
+            raise AssociationStoreError("unsupported associative delivery version")
         if plan.annotation.proposal_event_id != proposal_id:
             raise AssociationStoreError("associative delivery identity changed")
         return plan
 
-    def load(self, proposal_id: str) -> AssociationDeliveryPlan | None:
+    def load(self, proposal_id: str) -> StoredAssociationPlan | None:
         self._schema()
 
-        def read(tx: ManagedTransaction) -> AssociationDeliveryPlan | None:
+        def read(tx: ManagedTransaction) -> StoredAssociationPlan | None:
             record = tx.run(
                 "MATCH (p:SophiaAssociationDelivery {life_id:$life,proposal_id:$id}) "
                 "RETURN properties(p) AS manifest",
@@ -110,7 +153,7 @@ class Neo4jAssociationPlanStore:
             ).single()
             if record is not None:
                 prior = self._decode(tx, proposal_id, record["manifest"])
-                if record["manifest"]["payload_digest"] != manifest["payload_digest"]:
+                if not isinstance(prior, AssociationDeliveryPlan) or prior != plan:
                     raise AssociationStoreError(
                         "associative delivery decision already committed"
                     )

@@ -6,21 +6,34 @@ from uuid import uuid4
 
 from neo4j import GraphDatabase
 import pytest
+import torch
 
 from sophia.api.models import HermesProposalRequest
-from sophia.cognition.associative_enrichment import AssociationResult, GraphAnnotation
+from sophia.cognition.associative_enrichment import (
+    AssociationResult,
+    GraphAnnotation,
+    LegacyAssociationEvidence,
+    LegacyAssociationResult,
+)
 from sophia.cognition.continuing_memory import ContinuingMemory
-from sophia.cognition.experience import ExperienceDecoder, ExperienceEncoder
+from sophia.cognition.experience import (
+    ExperienceDecoder,
+    ExperienceEncoder,
+    canonical_json,
+)
 from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.experience_store import (
     CorruptExperienceStore,
     Neo4jExperienceStore,
+    chunk_manifest,
+    write_chunks,
 )
 from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
 from sophia.hcg_client import HCGClient
 from sophia.ingestion.association_delivery import AssociationDelivery
 from sophia.ingestion.association_store import (
     AssociationDeliveryPlan,
+    LegacyAssociationDeliveryPlan,
     Neo4jAssociationPlanStore,
 )
 from sophia.ingestion.conversation_delivery import ConversationDeliveryCoordinator
@@ -292,3 +305,142 @@ def test_prepared_large_decision_uses_verified_chunks(graph_life):
             store.load("large-decision")
     finally:
         memory.close()
+
+
+def test_recovers_unversioned_compact_plan(graph_life):
+    hcg, life, nodes = graph_life
+    memory, experiences, store, _ = services(hcg, life, nodes)
+    try:
+        plan = AssociationDeliveryPlan(
+            input_digest="input",
+            prepared_at=datetime.now(timezone.utc),
+            annotation=GraphAnnotation(
+                proposal_event_id="unversioned-compact",
+                proposal={},
+                graph_result={},
+                bindings=(),
+                bindings_complete=True,
+            ),
+            result=AssociationResult(status="no_cue", cues=()),
+        )
+        payload = canonical_json(
+            plan.model_dump(mode="json", exclude={"version"})
+        ).encode()
+
+        def persist(tx):
+            tx.run(
+                "CREATE (p:SophiaAssociationDelivery {life_id:$life,proposal_id:$id}) "
+                "SET p += $manifest",
+                life=life,
+                id=plan.annotation.proposal_event_id,
+                manifest=chunk_manifest(payload, "payload"),
+            ).consume()
+            write_chunks(
+                tx, life, "association:unversioned-compact", "payload", payload
+            )
+
+        experiences.run_owned_transaction(persist)
+        assert store.load("unversioned-compact") == plan
+        assert store.save("unversioned-compact", plan) == plan
+    finally:
+        memory.close()
+
+
+def test_recovers_unversioned_full_result_without_changing_its_query_event(
+    graph_life, monkeypatch
+):
+    hcg, life, nodes = graph_life
+    first = proposal(
+        "legacy-source", ["maria", "peter", "madrid"], text="Prior exact material."
+    )
+    query = proposal("legacy-query", ["maria", "peter"])
+    memory, experiences, store, coordinator = services(hcg, life, nodes)
+    try:
+        coordinator.process_proposal(first)
+        registry = Neo4jGraphBindingRegistry(
+            hcg, life, owned_transaction=experiences.run_owned_transaction
+        )
+
+        def save_old_plan(proposal_id, compact):
+            # Reconstruct the exact previous prepared schema from the original
+            # decoded occurrences, then store it as the previous writer did.
+            matches = experiences.recall(
+                torch.stack([registry.read(ref).cue for ref in compact.result.cues])
+            )
+            by_id = {match.experience.event_id: match for match in matches}
+            full = LegacyAssociationResult(
+                status=compact.result.status,
+                cues=compact.result.cues,
+                associated=compact.result.associated,
+                evidence=tuple(
+                    LegacyAssociationEvidence(
+                        experience=by_id[reference.event_id].experience,
+                        sequence=reference.sequence,
+                        whole_digest=reference.whole_digest,
+                    )
+                    for reference in compact.result.evidence
+                ),
+                matched_count=compact.result.matched_count,
+                reason=compact.result.reason,
+            )
+            old = LegacyAssociationDeliveryPlan(
+                input_digest=compact.input_digest,
+                prepared_at=compact.prepared_at,
+                annotation=compact.annotation,
+                result=full,
+            )
+            payload = canonical_json(
+                old.model_dump(mode="json", exclude={"version"})
+            ).encode()
+
+            def persist(tx):
+                tx.run(
+                    "CREATE (p:SophiaAssociationDelivery {life_id:$life,proposal_id:$id}) "
+                    "SET p += $manifest",
+                    life=life,
+                    id=proposal_id,
+                    manifest=chunk_manifest(payload, "payload"),
+                ).consume()
+                write_chunks(tx, life, f"association:{proposal_id}", "payload", payload)
+
+            experiences.run_owned_transaction(persist)
+            return old
+
+        original_save = store.save
+        original_admit = experiences.admit
+        monkeypatch.setattr(store, "save", save_old_plan)
+
+        def interrupt(experience, cues=None):
+            if (
+                experience.role == "association_query"
+                and experience.request_id == query.correlation_id
+            ):
+                raise RuntimeError("interrupted legacy query admission")
+            return original_admit(experience, cues)
+
+        monkeypatch.setattr(experiences, "admit", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted legacy"):
+            coordinator.process_proposal(query)
+        historical = store.load(query.proposal_id)
+        assert isinstance(historical, LegacyAssociationDeliveryPlan)
+        assert historical.result.status == "accepted"
+        monkeypatch.setattr(store, "save", original_save)
+        monkeypatch.setattr(experiences, "admit", original_admit)
+    finally:
+        memory.close()
+
+    restored, _, restored_store, restarted = services(hcg, life, nodes)
+    try:
+        assert restored_store.load(query.proposal_id) == historical
+        outcome = restarted.process_proposal(query)
+        assert (
+            outcome.context[1]["association"]["evidence"][0]["text"] == first.raw_text
+        )
+        assert "supporting_count" not in outcome.context[1]["association"]
+        count = restored.sequence
+        # Replay the already-admitted query event with precisely the old body.
+        assert restarted.process_proposal(query).context == outcome.context
+        assert restored.sequence == count
+        assert restored_store.load(query.proposal_id) == historical
+    finally:
+        restored.close()

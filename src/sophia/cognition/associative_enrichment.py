@@ -123,6 +123,40 @@ class AssociationResult(BaseModel):
         return self
 
 
+class LegacyAssociationEvidence(BaseModel):
+    """Exact persisted evidence shape from the initial enrichment format."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    experience: Experience
+    sequence: int = Field(gt=0)
+    whole_digest: str
+
+
+class LegacyAssociationResult(BaseModel):
+    """Replay an already prepared result without changing its original bytes."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: AssociationStatus
+    cues: tuple[GraphBindingRef, ...]
+    associated: GraphBindingRef | None = None
+    evidence: tuple[LegacyAssociationEvidence, ...] = ()
+    matched_count: int = Field(default=0, ge=0)
+    reason: str | None = None
+
+
+def recalled_event_ids(
+    result: AssociationResult | LegacyAssociationResult,
+) -> tuple[str, ...]:
+    """Preserve the recorded occurrence order for idempotent event admission."""
+    if isinstance(result, LegacyAssociationResult):
+        return tuple(
+            dict.fromkeys(item.experience.event_id for item in result.evidence)
+        )
+    return tuple(dict.fromkeys(item.event_id for item in result.evidence))
+
+
 class _Decline(Exception):
     """A deliberate refusal to select an association from the observed evidence."""
 
@@ -169,7 +203,10 @@ def _evidence_reference(match: DecodedExperience) -> AssociationEvidence:
 
 
 def _proposal_evidence(
-    experience: Experience, evidence: AssociationEvidence, annotation: GraphAnnotation
+    experience: Experience,
+    sequence: int,
+    whole_digest: str,
+    annotation: GraphAnnotation,
 ) -> AssociationContribution:
     """Recover the original proposal's provenance from decoded material."""
     proposal = annotation.proposal
@@ -215,8 +252,8 @@ def _proposal_evidence(
     return AssociationContribution(
         event_id=annotation.proposal_event_id,
         annotation_event_id=experience.event_id,
-        sequence=evidence.sequence,
-        whole_digest=evidence.whole_digest,
+        sequence=sequence,
+        whole_digest=whole_digest,
         occurred_at=occurred_at,
         source=source,
         role=role,
@@ -363,7 +400,9 @@ class AssociationQuery:
                 "invalid", "recalled graph annotation has invalid provenance"
             )
         annotation = GraphAnnotation.model_validate(experience.content)
-        candidate = _proposal_evidence(experience, evidence, annotation)
+        candidate = _proposal_evidence(
+            experience, evidence.sequence, evidence.whole_digest, annotation
+        )
         _distinct(annotation.bindings)
         if match.cues.shape != (len(annotation.bindings), WIDTH):
             raise _Decline(
@@ -409,23 +448,42 @@ class AssociationQuery:
         return additional, candidate
 
 
-def context_item(result: AssociationResult) -> dict[str, JsonValue] | None:
+def context_item(
+    result: AssociationResult | LegacyAssociationResult,
+) -> dict[str, JsonValue] | None:
     """Return a provenance-bearing context addition only for an accepted result."""
     associated = result.associated
-    contribution = result.contribution
-    if result.status != "accepted" or associated is None or contribution is None:
+    if result.status != "accepted" or associated is None:
         return None
+    supporting: list[JsonValue] = []
+    association: dict[str, JsonValue] = {
+        "relation": "shared_mention",
+        "cue_names": [ref.name for ref in result.cues],
+        "evidence_status": "unverified",
+    }
+    if isinstance(result, LegacyAssociationResult):
+        for evidence in result.evidence:
+            annotation = GraphAnnotation.model_validate(evidence.experience.content)
+            if associated in annotation.bindings:
+                supporting.append(
+                    _proposal_evidence(
+                        evidence.experience,
+                        evidence.sequence,
+                        evidence.whole_digest,
+                        annotation,
+                    ).model_dump(mode="json")
+                )
+    else:
+        if result.contribution is None:
+            return None
+        association["supporting_count"] = result.supporting_count
+        supporting.append(result.contribution.model_dump(mode="json"))
+    association["evidence"] = supporting
     return {
         "kind": "association",
         "node_uuid": associated.node_uuid,
         "name": associated.name,
         "type": associated.node_type,
         "representation": associated.representation,
-        "association": {
-            "relation": "shared_mention",
-            "cue_names": [ref.name for ref in result.cues],
-            "evidence_status": "unverified",
-            "supporting_count": result.supporting_count,
-            "evidence": [contribution.model_dump(mode="json")],
-        },
+        "association": association,
     }

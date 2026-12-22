@@ -16,6 +16,7 @@ from sophia.cognition.associative_enrichment import (
     AssociationResult,
     GraphAnnotation,
     context_item,
+    recalled_event_ids,
 )
 from sophia.cognition.experience import (
     AdmissionReceipt,
@@ -30,6 +31,7 @@ from sophia.ingestion.association_store import (
     AssociationDeliveryPlan,
     AssociationPlanStore,
     AssociationStoreError,
+    StoredAssociationPlan,
 )
 
 logger = logging.getLogger(__name__)
@@ -130,7 +132,7 @@ class AssociationDelivery:
         graph_annotation: Experience,
         proposal: dict[str, JsonValue],
         graph_result: dict[str, Any],
-    ) -> AssociationDeliveryPlan | None:
+    ) -> StoredAssociationPlan | None:
         """Capture the applicable earlier history before admitting bound material."""
         proposal_id = receipt.event_id
         if (
@@ -196,7 +198,7 @@ class AssociationDelivery:
         )
 
     def commit(
-        self, plan: AssociationDeliveryPlan, graph_annotation: Experience
+        self, plan: StoredAssociationPlan, graph_annotation: Experience
     ) -> dict[str, Any] | None:
         """Retain the prepared representation and actual query outcome once."""
         proposal_id = plan.annotation.proposal_event_id
@@ -224,9 +226,7 @@ class AssociationDelivery:
         )
 
         result = plan.result
-        recalled_ids = tuple(
-            dict.fromkeys(evidence.event_id for evidence in result.evidence)
-        )
+        recalled_ids = recalled_event_ids(result)
         self._experiences.admit(
             Experience(
                 life_id=graph_annotation.life_id,
