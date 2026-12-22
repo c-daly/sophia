@@ -15,6 +15,8 @@ from threading import RLock
 from typing import Any, Literal, Tuple, cast
 from uuid import uuid4
 
+from neo4j import ManagedTransaction
+
 from sophia.ingestion.proposal_processing_store import (
     ProcessingState,
     ProposalProcessingError,
@@ -188,6 +190,19 @@ class _ProcessingAttempt:
             self.steps[step] = self.store.remember(self.processing_id, step, value)
         return self.steps[step]
 
+    def graph_once(
+        self, step: str, operation: Callable[[ManagedTransaction], dict]
+    ) -> dict:
+        if step not in self.steps:
+            if self.check is not None:
+                self.check()
+            self.steps[step] = self.store.apply_graph_effect(
+                self.processing_id, step, operation
+            )
+            if self.check is not None:
+                self.check()
+        return self.steps[step]
+
     def marker(self, step: str) -> dict[str, str]:
         return {
             "proposal_processing_life_id": self.store.life_id,
@@ -244,6 +259,7 @@ class ProposalProcessor:
         redis_client: Any | None = None,
         processing_store: ProposalProcessingStore | None = None,
         ownership_check: Callable[[], None] | None = None,
+        require_notification: bool = False,
     ) -> None:
         self._hcg = hcg_client
         self._milvus = milvus_sync
@@ -252,6 +268,7 @@ class ProposalProcessor:
         self._processing_store = processing_store
         self._processing_lock = RLock()
         self._ownership_check = ownership_check
+        self._require_notification = require_notification
         # Publish the current type snapshot immediately: ingest stopped
         # minting types (#505), so the per-batch `new_types` gate below never
         # fires in production and a freshly reseeded stack would leave
@@ -266,6 +283,8 @@ class ProposalProcessor:
         new_types: list[dict[str, str]],
         updated_types: list[dict[str, str]],
         affected_node_uuids: list[str],
+        *,
+        strict: bool = False,
     ) -> None:
         """Publish a batch event summarizing the proposal processing."""
         if self._event_bus is None:
@@ -286,7 +305,29 @@ class ProposalProcessor:
                 },
             )
         except Exception:
+            if strict:
+                raise
             logger.exception("Failed to publish proposal_processed event")
+
+    def _notify_completed(
+        self, store: ProposalProcessingStore, processing_id: str, result: dict
+    ) -> None:
+        nodes, edges = result["stored_node_ids"], result["stored_edge_ids"]
+        if not nodes and not edges:
+            return
+        if self._event_bus is None and not self._require_notification:
+            return
+
+        def publish() -> None:
+            if self._event_bus is None:
+                raise ProposalProcessingError(
+                    "proposal processing notification transport unavailable"
+                )
+            self._publish_batch_event(nodes, edges, [], [], nodes, strict=True)
+
+        # Check the durable notification receipt before requiring a live bus:
+        # a completed, already-notified proposal is safe to retry during an outage.
+        store.notify(processing_id, publish)
 
     def _write_type_snapshot(self) -> None:
         """Write full type list to Redis for Hermes initial sync.
@@ -312,11 +353,31 @@ class ProposalProcessor:
                 self._ownership_check()
             state = self._processing_store.begin(processing_id, proposal)
             if state.result is not None:
+                self._notify_completed(
+                    self._processing_store, processing_id, state.result
+                )
                 return state.result
             attempt = _ProcessingAttempt(
                 self._processing_store, processing_id, state, self._ownership_check
             )
             return self._process(proposal, attempt)
+
+    def _graph_step(
+        self,
+        attempt: _ProcessingAttempt | None,
+        step: str,
+        operation: Callable[[], dict],
+    ) -> dict:
+        if attempt is None:
+            return operation()
+
+        def run(transaction: ManagedTransaction) -> dict:
+            # The journal owns the fenced transaction. Reuse it for normal HCG
+            # validation, reads, mutations and their durable step receipt.
+            with self._hcg.in_transaction(transaction):
+                return operation()
+
+        return attempt.graph_once(step, run)
 
     def _initial_context(self, proposal: dict, *, strict: bool) -> dict:
         relevant_context: list[dict] = []
@@ -739,7 +800,7 @@ class ProposalProcessor:
                         ):
                             relevant_context.append(match)
                         continue
-                    effect = _step(
+                    effect = self._graph_step(
                         attempt,
                         key + ":write",
                         lambda: self._create_node(
@@ -754,7 +815,7 @@ class ProposalProcessor:
                     resolved_mentions.append(
                         {"index": index, "name": name, "node_uuid": node_uuid}
                     )
-                    _step(
+                    self._graph_step(
                         attempt,
                         key + ":park",
                         lambda: self._park_node(node_uuid, decision, strict=strict),
@@ -792,7 +853,7 @@ class ProposalProcessor:
                     if decision["action"] == "unresolved":
                         dropped_unresolved += 1
                         continue
-                    effect = _step(
+                    effect = self._graph_step(
                         attempt,
                         key + ":write",
                         lambda: self._write_edge(
@@ -864,7 +925,8 @@ class ProposalProcessor:
                 if attempt.check is not None:
                     attempt.check()
                 result = attempt.store.complete(attempt.processing_id, result)
-            if stored_ids or stored_edge_ids:
+                self._notify_completed(attempt.store, attempt.processing_id, result)
+            elif stored_ids or stored_edge_ids:
                 self._publish_batch_event(
                     stored_ids, stored_edge_ids, [], [], stored_ids
                 )

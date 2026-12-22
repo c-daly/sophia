@@ -8,10 +8,12 @@ from uuid import uuid4
 from neo4j import GraphDatabase
 import pytest
 
+from sophia.cognition.experience_store import Neo4jExperienceStore, OwnershipError
 from sophia.hcg_client import HCGClient
 from sophia.ingestion.proposal_processing_store import (
     Neo4jProposalProcessingStore,
     ProposalProcessingConflict,
+    ProposalProcessingError,
 )
 from sophia.ingestion.proposal_processor import (
     EmbeddingPersistenceError,
@@ -64,7 +66,7 @@ def delivery_graph():
             hcg.delete_node(uuid)
         with hcg.driver.session(database="neo4j") as session:
             session.run(
-                "MATCH (p {life_id:$life}) WHERE p:SophiaProposalProcessing OR p:SophiaProposalStep "
+                "MATCH (p {life_id:$life}) WHERE p:SophiaProposalProcessing OR p:SophiaProposalStep OR p:SophiaMemoryLife "
                 "DETACH DELETE p",
                 life=life,
             ).consume()
@@ -228,38 +230,65 @@ def test_resume_graph_commit_when_node_and_edge_responses_are_lost(
     milvus = ControlledMilvus()
     original_node = hcg.add_node
 
-    def lost_node(**kwargs):
+    def interrupted_node(**kwargs):
         original_node(**kwargs)
-        raise RuntimeError("lost node write acknowledgement")
+        raise RuntimeError("interrupted node transaction")
 
     processor = ProposalProcessor(hcg, milvus, processing_store=store)
     with monkeypatch.context() as patch:
-        patch.setattr(hcg, "add_node", lost_node)
-        with pytest.raises(RuntimeError, match="lost node"):
+        patch.setattr(hcg, "add_node", interrupted_node)
+        with pytest.raises(RuntimeError, match="interrupted node"):
             processor.process(proposal, processing_id=event)
     state = store.begin(event, proposal)
     first = state.steps["node:0"]["uuid"]
-    original_created = hcg.get_node(first)["properties"]["created"]
-    assert hcg.get_node(first)["properties"]["derivation"] == "observed"
-    assert "node:0:write" not in state.steps
+    assert hcg.get_node(first) is None and "node:0:write" not in state.steps
 
-    original_edge = hcg.add_edge
+    original_effect = store.apply_graph_effect
 
-    def lost_edge(*args, **kwargs):
-        result = original_edge(*args, **kwargs)
-        if kwargs.get("relation") == "RELATED_TO":
-            raise RuntimeError("lost edge write acknowledgement")
+    def lost_node_receipt(processing_id, step, operation):
+        result = original_effect(processing_id, step, operation)
+        if step == "node:0:write":
+            raise RuntimeError("lost node transaction acknowledgement")
         return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(hcg, "add_edge", lost_edge)
-        with pytest.raises(RuntimeError, match="lost edge"):
+        patch.setattr(store, "apply_graph_effect", lost_node_receipt)
+        with pytest.raises(RuntimeError, match="lost node"):
+            processor.process(proposal, processing_id=event)
+    state = store.begin(event, proposal)
+    original_created = hcg.get_node(first)["properties"]["created"]
+    assert hcg.get_node(first)["properties"]["derivation"] == "observed"
+    assert state.steps["node:0:write"]["uuid"] == first
+
+    original_edge = hcg.add_edge
+
+    def interrupted_edge(*args, **kwargs):
+        result = original_edge(*args, **kwargs)
+        if kwargs.get("relation") == "RELATED_TO":
+            raise RuntimeError("interrupted edge transaction")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hcg, "add_edge", interrupted_edge)
+        with pytest.raises(RuntimeError, match="interrupted edge"):
             ProposalProcessor(hcg, milvus, processing_store=store).process(
                 proposal, processing_id=event
             )
     state = store.begin(event, proposal)
     edge = state.steps["edge:0"]["uuid"]
-    assert "edge:0:write" not in state.steps and hcg.get_edge(edge)
+    assert "edge:0:write" not in state.steps and hcg.get_edge(edge) is None
+
+    def lost_edge_receipt(processing_id, step, operation):
+        result = original_effect(processing_id, step, operation)
+        if step == "edge:0:write":
+            raise RuntimeError("lost edge transaction acknowledgement")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "apply_graph_effect", lost_edge_receipt)
+        with pytest.raises(RuntimeError, match="lost edge"):
+            processor.process(proposal, processing_id=event)
+    assert store.begin(event, proposal).steps["edge:0:write"]["uuid"] == edge
     completed = ProposalProcessor(hcg, milvus, processing_store=store).process(
         proposal, processing_id=event
     )
@@ -284,22 +313,31 @@ def test_retry_of_initial_placement_keeps_refined_parent(delivery_graph, monkeyp
     proposal["proposed_nodes"] = proposal["proposed_nodes"][:1]
     proposal["proposed_edges"] = []
     store = Neo4jProposalProcessingStore(hcg.driver, life)
-    original = store.remember
+    original = store.apply_graph_effect
 
-    def lose_parking_receipt(processing_id, step, value):
+    def lose_parking_receipt(processing_id, step, operation):
+        result = original(processing_id, step, operation)
         if step == "node:0:park":
             raise RuntimeError("lost parking receipt")
-        return original(processing_id, step, value)
+        return result
 
     milvus = ControlledMilvus()
     with monkeypatch.context() as patch:
-        patch.setattr(store, "remember", lose_parking_receipt)
+        patch.setattr(store, "apply_graph_effect", lose_parking_receipt)
         with pytest.raises(RuntimeError, match="lost parking"):
             ProposalProcessor(hcg, milvus, processing_store=store).process(
                 proposal, processing_id=event
             )
     state = store.begin(event, proposal)
     node = state.steps["node:0"]["uuid"]
+    # Reproduce a legacy incomplete step: the old processor committed the root
+    # placement separately, so it could lack a receipt despite the graph write.
+    with hcg.driver.session(database="neo4j") as session:
+        session.run(
+            "MATCH (s:SophiaProposalStep {life_id:$life,processing_id:$event,step:'node:0:park'}) DELETE s",
+            life=life,
+            event=event,
+        ).consume()
     parent = create(event + " refined parent")
     placement.reparent(node, parent, hcg=hcg, children_of={}, placed_by="root_fallback")
     before = hcg.query_edges_from(node)
@@ -357,3 +395,144 @@ def test_same_processing_id_in_two_lives_is_independent(delivery_graph):
                 "DETACH DELETE p",
                 life=other_life,
             ).consume()
+
+
+@pytest.mark.parametrize("paused_step", ("node:0:write", "node:0:park", "edge:0:write"))
+def test_stale_owner_replaced_between_precheck_and_graph_write(
+    delivery_graph, monkeypatch, paused_step
+):
+    hcg, life, event, _ = delivery_graph
+    old = Neo4jExperienceStore(hcg.driver, lease_seconds=30)
+    replacement = Neo4jExperienceStore(hcg.driver, lease_seconds=30)
+    old.claim(life, "old")
+    old_store = Neo4jProposalProcessingStore(
+        hcg.driver, life, owned_transaction=lambda op: old.run_owned(life, "old", op)
+    )
+    proposal = proposal_for(event)
+    proposal["document_embedding"] = None
+    milvus = ControlledMilvus()
+    original = old_store.apply_graph_effect
+
+    def takeover_before_effect(processing_id, step, operation):
+        if step == paused_step:
+            # The processor's separate ownership precheck has already succeeded.
+            # Expire that lease and let a real new owner claim the life before
+            # the stale processor executes its intended HCG write.
+            with hcg.driver.session(database="neo4j") as session:
+                session.run(
+                    "MATCH (l:SophiaMemoryLife {life_id:$life}) SET l.lease_until=0",
+                    life=life,
+                ).consume()
+            replacement.claim(life, "replacement")
+        return original(processing_id, step, operation)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(old_store, "apply_graph_effect", takeover_before_effect)
+            with pytest.raises(OwnershipError):
+                ProposalProcessor(
+                    hcg,
+                    milvus,
+                    processing_store=old_store,
+                    ownership_check=lambda: old.renew(life, "old"),
+                ).process(proposal, processing_id=event)
+
+        new_store = Neo4jProposalProcessingStore(
+            hcg.driver,
+            life,
+            owned_transaction=lambda op: replacement.run_owned(life, "replacement", op),
+        )
+        state = new_store.begin(event, proposal)
+        assert state.result is None and paused_step not in state.steps
+        first = state.steps["node:0"]["uuid"]
+        if paused_step == "node:0:write":
+            assert hcg.get_node(first) is None
+        elif paused_step == "node:0:park":
+            assert hcg.get_node(first) and not hcg.query_edges_from(first)
+        else:
+            edge = state.steps["edge:0"]["uuid"]
+            assert hcg.get_edge(edge) is None
+
+        result = ProposalProcessor(
+            hcg,
+            milvus,
+            processing_store=new_store,
+            ownership_check=lambda: replacement.renew(life, "replacement"),
+        ).process(proposal, processing_id=event)
+        assert result["stored_node_ids"][0] == first
+        assert len(result["stored_edge_ids"]) == 1
+        assert new_store.begin(event, proposal).steps[paused_step]
+    finally:
+        old.release(life, "old")
+        replacement.release(life, "replacement")
+
+
+class RecordingBus:
+    def __init__(self):
+        self.events = []
+        self.fail = False
+
+    def publish(self, channel, event):
+        if self.fail:
+            raise RuntimeError("broker unavailable")
+        self.events.append((channel, event))
+
+
+def test_completed_graph_resumes_unpublished_notification(delivery_graph, monkeypatch):
+    hcg, life, event, _ = delivery_graph
+    proposal = proposal_for(event)
+    milvus = ControlledMilvus()
+    store = Neo4jProposalProcessingStore(hcg.driver, life)
+    bus = RecordingBus()
+    original_complete = store.complete
+
+    def lost_after_completion(processing_id, result):
+        original_complete(processing_id, result)
+        raise RuntimeError("crashed before graph notification")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "complete", lost_after_completion)
+        with pytest.raises(RuntimeError, match="crashed before"):
+            ProposalProcessor(
+                hcg,
+                milvus,
+                event_bus=bus,
+                processing_store=store,
+                require_notification=True,
+            ).process(proposal, processing_id=event)
+    completed = store.begin(event, proposal).result
+    assert completed is not None and not bus.events
+    writes = list(milvus.writes)
+
+    # The completed result survives a missing transport and a failed broker
+    # publish. Neither failure causes graph or vector work to run again.
+    with pytest.raises(ProposalProcessingError, match="transport unavailable"):
+        ProposalProcessor(
+            hcg, milvus, processing_store=store, require_notification=True
+        ).process(proposal, processing_id=event)
+    successor = ProposalProcessor(
+        hcg,
+        milvus,
+        event_bus=bus,
+        processing_store=Neo4jProposalProcessingStore(hcg.driver, life),
+        require_notification=True,
+    )
+    bus.fail = True
+    with pytest.raises(RuntimeError, match="broker unavailable"):
+        successor.process(proposal, processing_id=event)
+    bus.fail = False
+    assert successor.process(proposal, processing_id=event) == completed
+    assert successor.process(proposal, processing_id=event) == completed
+    assert (
+        ProposalProcessor(
+            hcg, milvus, processing_store=store, require_notification=True
+        ).process(proposal, processing_id=event)
+        == completed
+    )
+    assert milvus.writes == writes
+    assert len(bus.events) == 1
+    channel, notification = bus.events[0]
+    assert channel == "logos:sophia:proposal_processed"
+    assert (
+        notification["payload"]["affected_node_uuids"] == completed["stored_node_ids"]
+    )

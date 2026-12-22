@@ -2,7 +2,7 @@
 
 
 class InvalidDelivery(ValueError):
-    """A malformed message that must be retained as a delivery failure."""
+    """A permanent input error retained as an auditable delivery failure."""
 
 
 class ConflictingDelivery(InvalidDelivery):

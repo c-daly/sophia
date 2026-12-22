@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import RLock
@@ -20,6 +21,7 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
+from pydantic_core import PydanticSerializationError
 
 from sophia.api.models import HermesProposalRequest
 from sophia.cognition.experience import (
@@ -36,6 +38,69 @@ from sophia.ingestion.proposal_processor import ProposalProcessor
 
 logger = logging.getLogger(__name__)
 GENERATION_PATTERN = r"^[0-9]{20}:[0-9a-f]{64}:[0-9]{2}$"
+# Milvus stores FLOAT_VECTOR values. Reject values that cannot reach its
+# numeric representation before journaling an unprocessable proposal.
+_FLOAT32_MAX = 3.4028234663852886e38
+
+
+def _validate_embedding(record: dict[str, Any], path: str) -> int:
+    """Accept omitted or empty vectors and validate any supplied vector."""
+    embedding = record.get("embedding")
+    if embedding is None:
+        return 0
+    if not isinstance(embedding, list):
+        raise InvalidDelivery(f"{path}.embedding must be a numeric array")
+    for value in embedding:
+        if (
+            type(value) not in (int, float)
+            or abs(value) > _FLOAT32_MAX
+            or not math.isfinite(value)
+        ):
+            raise InvalidDelivery(f"{path}.embedding must contain finite numbers")
+    return len(embedding)
+
+
+def _validate_graph_payload(payload: dict[str, Any]) -> None:
+    """Validate graph material consumed by the existing processor before admission."""
+    document = payload.get("document_embedding")
+    if document is not None:
+        _validate_embedding(document, "document_embedding")
+
+    for field in ("proposed_nodes", "proposed_edges"):
+        dimensions: set[int] = set()
+        for index, record in enumerate(payload.get(field) or []):
+            path = f"{field}[{index}]"
+            properties = record.get("properties")
+            if properties is not None and not isinstance(properties, dict):
+                raise InvalidDelivery(f"{path}.properties must be an object")
+            dimension = _validate_embedding(record, path)
+            if field == "proposed_nodes":
+                # The processor intentionally ignores missing/blank node names.
+                name = record.get("name")
+                writable = isinstance(name, str) and bool(name.strip())
+            else:
+                # IS_A typing is deferred; absent endpoints and blank relations
+                # are also skipped before the edge embedding batch is flushed.
+                relation = record.get("relation", "RELATED_TO")
+                for endpoint in ("source_name", "target_name"):
+                    name = record.get(endpoint)
+                    if name is not None and not isinstance(name, str):
+                        raise InvalidDelivery(f"{path}.{endpoint} must be a string")
+                writable = (
+                    isinstance(relation, str)
+                    and bool(relation.strip())
+                    and relation != "IS_A"
+                    and bool(record.get("source_name"))
+                    and bool(record.get("target_name"))
+                )
+            if dimension and writable:
+                # The processor supplies "unknown" for older payloads without
+                # a model and writes vectors from each of these groups together.
+                if not isinstance(record.get("model", "unknown"), str):
+                    raise InvalidDelivery(f"{path}.model must be a string")
+                dimensions.add(dimension)
+        if len(dimensions) > 1:
+            raise InvalidDelivery(f"{field} embeddings must have consistent dimensions")
 
 
 def _source_time(value: str) -> datetime:
@@ -51,7 +116,12 @@ def _source_time(value: str) -> datetime:
 def _generation(
     conversation_id: str, request_id: str, time: datetime, stage: int
 ) -> str:
-    elapsed = time.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    try:
+        elapsed = time.astimezone(timezone.utc) - datetime(
+            1970, 1, 1, tzinfo=timezone.utc
+        )
+    except (OverflowError, ValueError) as error:
+        raise InvalidDelivery("invalid context generation timestamp") from error
     micros = (elapsed.days * 86400 + elapsed.seconds) * 1_000_000 + elapsed.microseconds
     if micros < 0:
         raise InvalidDelivery("invalid context generation timestamp")
@@ -158,8 +228,9 @@ class ConversationDelivery(BaseModel):
         conversation_hint: str | None = None,
     ) -> ConversationDelivery:
         metadata = proposal.metadata or {}
-        payload = proposal.model_dump(mode="json", exclude_none=True)
         try:
+            payload = proposal.model_dump(mode="json", exclude_none=True)
+            _validate_graph_payload(payload)
             if "experience_delivery" in metadata:
                 origin = ProposalOrigin.model_validate(metadata["experience_delivery"])
                 if (
@@ -212,6 +283,8 @@ class ConversationDelivery(BaseModel):
                     1 if role == "assistant" else 0,
                 ),
             )
+        except PydanticSerializationError as error:
+            raise InvalidDelivery("invalid proposal payload") from error
         except ValidationError as error:
             raise InvalidDelivery("invalid proposal delivery origin") from error
 
@@ -318,6 +391,10 @@ class ConversationDeliveryCoordinator:
             )
         except ProposalProcessingConflict as error:
             raise ConflictingDelivery("conflicting logical graph proposal") from error
+        except InvalidDelivery:
+            # Only explicitly classified source validation failures are permanent.
+            # Do not manufacture a failed graph attempt for one rejected delivery.
+            raise
         except Exception as error:
             self._record_graph_failure(delivery, error)
             raise

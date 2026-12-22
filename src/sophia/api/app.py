@@ -532,6 +532,7 @@ async def _service_lifespan(
                     _hcg_client.driver,
                     experience_service.coordinator.life_id,
                     _hcg_client.database,
+                    owned_transaction=experience_service.coordinator.run_owned_transaction,
                 )
                 ownership_check = experience_service.coordinator.ensure_ready
 
@@ -542,6 +543,7 @@ async def _service_lifespan(
                 redis_client=_redis_direct,
                 processing_store=processing_store,
                 ownership_check=ownership_check,
+                require_notification=processing_store is not None,
             )
             logger.info("ProposalProcessor initialized")
         except Exception as e:

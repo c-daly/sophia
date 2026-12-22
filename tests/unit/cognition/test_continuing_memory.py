@@ -46,6 +46,10 @@ class JournalDouble:
     def renew(self, life_id, writer_id):
         assert life_id == "test-life" and self.writer == writer_id
 
+    def run_owned(self, life_id, writer_id, operation):
+        self.renew(life_id, writer_id)
+        return operation(self)
+
     def release(self, life_id, writer_id):
         self.renew(life_id, writer_id)
         self.writer = None
@@ -252,6 +256,18 @@ def test_invalid_snapshot_recovers_from_verified_journal():
     assert coordinator(restored).recall(cue)[0].receipt == first
     assert coordinator(restored).admit(experience("next"), cue).sequence == 2
     restored.close()
+
+
+def test_coordinator_authorizes_related_transaction_only_while_open():
+    store = JournalDouble()
+    memory = ContinuingMemory(store, "test-life")
+    active = coordinator(memory)
+    try:
+        assert active.run_owned_transaction(lambda transaction: transaction) is store
+    finally:
+        memory.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        active.run_owned_transaction(lambda transaction: transaction)
 
 
 def test_inconsistent_receipt_prevents_restoring_a_corrupt_history():

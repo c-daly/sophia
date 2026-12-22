@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from neo4j import Driver, ManagedTransaction
+
+_T = TypeVar("_T")
+
+
+class OwnedTransaction(Protocol):
+    """Execute an operation under the continuing owner's fenced life lock."""
+
+    def __call__(self, operation: Callable[[ManagedTransaction], _T], /) -> _T: ...
 
 
 class ProposalProcessingError(RuntimeError):
@@ -40,6 +49,13 @@ class ProposalProcessingStore(Protocol):
     def complete(
         self, processing_id: str, result: dict[str, Any]
     ) -> dict[str, Any]: ...
+    def apply_graph_effect(
+        self,
+        processing_id: str,
+        step: str,
+        operation: Callable[[ManagedTransaction], dict[str, Any]],
+    ) -> dict[str, Any]: ...
+    def notify(self, processing_id: str, publish: Callable[[], None]) -> None: ...
 
 
 def _json(value: dict[str, Any]) -> str:
@@ -71,18 +87,27 @@ def _decode(value: Any, digest: Any) -> dict[str, Any]:
 class Neo4jProposalProcessingStore:
     """Journal for effect intents, resolutions and completion of one Sophia life.
 
-    Each decision/receipt is committed separately around its external effect.
-    The owner reuses the committed decision if the effect or its receipt failed.
-    Lock the proposal record before updating steps or completing, retaining the
-    first persisted resolution if an identical delivery retries concurrently.
+    Decisions precede graph effects. Graph writes and their step receipts share
+    an owner-fenced Neo4j transaction. Milvus and Pub/Sub remain external keyed
+    writes and retryable publish attempts respectively. A separate notification
+    receipt lets completed processing resume publication without replaying the
+    graph. Pub/Sub acknowledgement does not prove subscriber consumption.
     """
 
-    def __init__(self, driver: Driver, life_id: str, database: str = "neo4j") -> None:
+    def __init__(
+        self,
+        driver: Driver,
+        life_id: str,
+        database: str = "neo4j",
+        *,
+        owned_transaction: OwnedTransaction | None = None,
+    ) -> None:
         if not life_id:
             raise ValueError("proposal processing requires a life ID")
         self._driver = driver
         self._life_id = life_id
         self._database = database
+        self._owned_transaction = owned_transaction
         self._schema_ready = False
 
     @property
@@ -101,6 +126,14 @@ class Neo4jProposalProcessingStore:
             ):
                 session.run(statement).consume()
         self._schema_ready = True
+
+    def _run(self, operation: Callable[[ManagedTransaction], _T]) -> _T:
+        if self._owned_transaction is not None:
+            return self._owned_transaction(operation)
+        # Explicit standalone stores serve isolated storage tests. The normal
+        # Sophia lifespan supplies the continuing memory's owner fence.
+        with self._driver.session(database=self._database) as session:
+            return session.execute_write(operation)
 
     def _lock(self, tx: ManagedTransaction, processing_id: str) -> dict[str, Any]:
         result = tx.run(
@@ -150,42 +183,65 @@ class Neo4jProposalProcessingStore:
             }
             return ProcessingState(steps, result)
 
-        with self._driver.session(database=self._database) as session:
-            return session.execute_write(run)
+        return self._run(run)
+
+    def _existing_step(
+        self, tx: ManagedTransaction, processing_id: str, step: str
+    ) -> dict[str, Any] | None:
+        existing = tx.run(
+            "MATCH (s:SophiaProposalStep {life_id:$life,processing_id:$id,step:$step}) "
+            "RETURN s.value AS value,s.digest AS digest",
+            life=self._life_id,
+            id=processing_id,
+            step=step,
+        ).single()
+        if existing is None:
+            return None
+        return _decode(existing["value"], existing["digest"])
+
+    def _record_step(
+        self,
+        tx: ManagedTransaction,
+        processing_id: str,
+        step: str,
+        value: dict[str, Any],
+    ) -> dict[str, Any]:
+        text = _json(value)
+        digest = _digest(text)
+        tx.run(
+            "CREATE (:SophiaProposalStep {life_id:$life,processing_id:$id,step:$step,"
+            "value:$value,digest:$digest})",
+            life=self._life_id,
+            id=processing_id,
+            step=step,
+            value=text,
+            digest=digest,
+        ).consume()
+        return _decode(text, digest)
 
     def remember(
         self, processing_id: str, step: str, value: dict[str, Any]
     ) -> dict[str, Any]:
-        text = _json(value)
+        return self.apply_graph_effect(processing_id, step, lambda _tx: value)
 
+    def apply_graph_effect(
+        self,
+        processing_id: str,
+        step: str,
+        operation: Callable[[ManagedTransaction], dict[str, Any]],
+    ) -> dict[str, Any]:
         def run(tx: ManagedTransaction) -> dict[str, Any]:
             record = self._lock(tx, processing_id)
-            existing = tx.run(
-                "MATCH (s:SophiaProposalStep {life_id:$life,processing_id:$id,step:$step}) "
-                "RETURN s.value AS value,s.digest AS digest",
-                life=self._life_id,
-                id=processing_id,
-                step=step,
-            ).single()
+            existing = self._existing_step(tx, processing_id, step)
             if existing is not None:
-                return _decode(existing["value"], existing["digest"])
+                return existing
             if self._result(record) is not None:
                 raise ProposalProcessingError(
                     "cannot add a step to completed proposal processing"
                 )
-            tx.run(
-                "CREATE (:SophiaProposalStep {life_id:$life,processing_id:$id,step:$step,"
-                "value:$value,digest:$digest})",
-                life=self._life_id,
-                id=processing_id,
-                step=step,
-                value=text,
-                digest=_digest(text),
-            ).consume()
-            return _decode(text, _digest(text))
+            return self._record_step(tx, processing_id, step, operation(tx))
 
-        with self._driver.session(database=self._database) as session:
-            return session.execute_write(run)
+        return self._run(run)
 
     def complete(self, processing_id: str, result: dict[str, Any]) -> dict[str, Any]:
         completed = {
@@ -216,5 +272,29 @@ class Neo4jProposalProcessingStore:
             ).consume()
             return _decode(text, _digest(text))
 
-        with self._driver.session(database=self._database) as session:
-            return session.execute_write(run)
+        return self._run(run)
+
+    def notify(self, processing_id: str, publish: Callable[[], None]) -> None:
+        """Retry publication until the completed proposal has a broker receipt.
+
+        A crash after publishing but before the marker commits can cause a
+        duplicate notification. Graph effects remain independently committed.
+        """
+
+        def run(tx: ManagedTransaction) -> None:
+            record = self._lock(tx, processing_id)
+            if self._result(record) is None:
+                raise ProposalProcessingError(
+                    "cannot notify before proposal completion"
+                )
+            if record.get("notification_published") is True:
+                return
+            publish()
+            tx.run(
+                "MATCH (p:SophiaProposalProcessing {life_id:$life,processing_id:$id}) "
+                "SET p.notification_published=true",
+                life=self._life_id,
+                id=processing_id,
+            ).consume()
+
+        self._run(run)

@@ -18,6 +18,7 @@ class MemoryJournal:
         self.life_id = "life"
         self.steps = {}
         self.result = None
+        self.notified = False
 
     def begin(self, processing_id, proposal):
         return ProcessingState(deepcopy(self.steps), deepcopy(self.result))
@@ -25,12 +26,22 @@ class MemoryJournal:
     def remember(self, processing_id, key, value):
         return self.steps.setdefault(key, deepcopy(value))
 
+    def apply_graph_effect(self, processing_id, key, operation):
+        if key not in self.steps:
+            self.steps[key] = deepcopy(operation(MagicMock()))
+        return self.steps[key]
+
     def complete(self, processing_id, value):
         self.result = {**value, "processing_completed_at": "2026-12-22T00:00:00+00:00"}
         return self.result
 
+    def notify(self, processing_id, publish):
+        if not self.notified:
+            publish()
+            self.notified = True
 
-def test_lost_ownership_after_node_effect_leaves_receipt_uncommitted():
+
+def test_lost_ownership_after_committed_graph_effect_preserves_receipt():
     hcg, milvus = MagicMock(), MagicMock()
     hcg.find_nodes_by_names.return_value = {}
     graph = {}
@@ -57,7 +68,7 @@ def test_lost_ownership_after_node_effect_leaves_receipt_uncommitted():
     with pytest.raises(RuntimeError, match="lost ownership"):
         processor.process(proposal, processing_id="p")
     assert "node:0" in journal.steps
-    assert "node:0:write" not in journal.steps and journal.result is None
+    assert "node:0:write" in journal.steps and journal.result is None
     assert hcg.add_node.call_count == 1
     stale = False
     recovered = ProposalProcessor(
