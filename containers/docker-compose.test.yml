@@ -81,8 +81,8 @@ services:
       timeout: 20s
       retries: 3
     ports:
-    - ${SOPHIA_TEST_MINIO_API_PORT:-47900}:9000
-    - ${SOPHIA_TEST_MINIO_CONSOLE_PORT:-47901}:9001
+    - 127.0.0.1:${SOPHIA_TEST_MINIO_API_PORT:-47900}:9000
+    - 127.0.0.1:${SOPHIA_TEST_MINIO_CONSOLE_PORT:-47901}:9001
     networks:
     - default
   milvus:

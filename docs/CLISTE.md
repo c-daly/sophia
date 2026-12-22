@@ -22,6 +22,13 @@ verified image digest and the shared CI workflows use that same Foundry revision
 An optional historical checkpoint can be supplied through
 `SOPHIA_COMPATIBILITY_HISTORY` for the previous-history compatibility check.
 
+The shared development Neo4j service uses ports 7474 and 7687. The generated
+Sophia test stack uses host ports 47474 and 47687 by default so that tests
+can use a dedicated database alongside the development service. Set
+`SOPHIA_TEST_NEO4J_HTTP_PORT` and `SOPHIA_TEST_NEO4J_BOLT_PORT` to choose other
+host ports. Neo4j still listens on 7474 and 7687 inside the container. The
+test runners discover the actual Compose mappings.
+
 The adapter uses the existing `Memory`, `byte_equal`, and `content_digest`
 implementations. Sophia's current service starts through its existing API
 entry point. This dependency work qualifies memory serialization and library
