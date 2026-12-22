@@ -16,7 +16,6 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 # Colors
 RED='\033[0;31m'
-GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 CYAN='\033[0;36m'
@@ -24,11 +23,8 @@ NC='\033[0m'
 
 cd "${REPO_ROOT}"
 
-# Port configuration (all 47xxx per logos_config.SOPHIA_PORTS)
-NEO4J_HTTP_PORT="${NEO4J_HTTP_PORT:-47474}"
-NEO4J_BOLT_PORT="${NEO4J_BOLT_PORT:-47687}"
-MILVUS_PORT="${MILVUS_PORT:-47530}"
-MILVUS_METRICS_PORT="${MILVUS_METRICS_PORT:-47091}"
+# shellcheck source=scripts/test_stack_env.sh
+source "${SCRIPT_DIR}/test_stack_env.sh"
 
 function show_help() {
   echo -e "${CYAN}Sophia Test Runner${NC}"
@@ -64,27 +60,18 @@ function show_help() {
 }
 
 function check_services() {
-  local neo4j_ok=false
-  local milvus_ok=false
-
-  if curl -s "http://localhost:${NEO4J_HTTP_PORT}/" >/dev/null 2>&1; then
-    neo4j_ok=true
-  fi
-
-  if curl -s "http://localhost:${MILVUS_METRICS_PORT}/healthz" >/dev/null 2>&1; then
-    milvus_ok=true
-  fi
-
-  if $neo4j_ok && $milvus_ok; then
-    return 0
-  else
-    return 1
-  fi
+  sophia_local_test_auth || return 1
+  sophia_test_ports || return 1
+  curl -fs --max-time 5 "http://localhost:${NEO4J_HTTP_PORT}/" >/dev/null &&
+    curl -fs --max-time 5 "$MILVUS_HEALTHCHECK" >/dev/null &&
+    curl -fs --max-time 5 "${SOPHIA_URL}/health" >/dev/null
 }
 
 function start_services() {
   echo -e "${BLUE}Starting test services...${NC}"
+  sophia_local_test_auth
   "${SCRIPT_DIR}/test_integration.sh" up
+  sophia_test_ports
 }
 
 function stop_services() {

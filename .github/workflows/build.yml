@@ -15,6 +15,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        install_ml: ['0', '1']
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -29,5 +32,17 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           push: false
+          load: true
+          tags: sophia-qualification:ml-${{ matrix.install_ml }}
+          build-args: |
+            SOPHIA_INSTALL_ML=${{ matrix.install_ml }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify installed runtime
+        run: |
+          docker run --rm --entrypoint python sophia-qualification:ml-${{ matrix.install_ml }} -m pip check
+          docker run --rm -e CUDA_VISIBLE_DEVICES= --entrypoint python sophia-qualification:ml-${{ matrix.install_ml }} -c 'import sophia.api.app; import sophia.feedback.proposal_worker; import torch; from cliste.core import Memory; from sophia.cognition.learner import Learner; assert Learner is Memory; assert torch.ones(5).sum().item() == 5'
+      - name: Verify optional Torchvision runtime
+        if: matrix.install_ml == '1'
+        run: docker run --rm --entrypoint python sophia-qualification:ml-1 -c 'import torch; from torchvision.ops import nms; assert nms(torch.tensor([[0.,0.,1.,1.]]), torch.tensor([1.]), 0.5).tolist() == [0]'

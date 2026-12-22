@@ -1,0 +1,80 @@
+"""Guard the deployment dependency and wheel metadata boundaries."""
+
+from importlib.metadata import distribution, requires, version
+import json
+from pathlib import Path
+import tomllib
+
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+import pytest
+
+pytestmark = pytest.mark.unit
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _runtime_requirements() -> dict[str, Requirement]:
+    requirements = map(Requirement, requires("sophia") or [])
+    return {
+        canonicalize_name(req.name): req for req in requirements if req.marker is None
+    }
+
+
+def test_cliste_is_locked_and_portable() -> None:
+    lock = tomllib.loads((ROOT / "poetry.lock").read_text())
+    (core,) = [pkg for pkg in lock["package"] if pkg["name"] == "cliste-core"]
+    assert "main" in core["groups"] and not core["optional"]
+
+    requirement = _runtime_requirements()["cliste-core"]
+    source = core["source"]
+    assert source["type"] == "url"
+    assert requirement.url == source["url"]
+    assert source["url"].startswith(
+        "https://github.com/c-daly/cliste-poibli/releases/download/"
+    )
+
+    installed = distribution("cliste-core")
+    direct_url = installed.read_text("direct_url.json")
+    assert direct_url is not None
+    installed_source = json.loads(direct_url)
+    assert installed_source["url"] == source["url"]
+    digest = installed_source["archive_info"]["hashes"]["sha256"]
+    assert f"sha256:{digest}" in {entry["hash"] for entry in core["files"]}
+    assert installed.version == core["version"]
+
+
+def test_worker_and_api_requirements_do_not_depend_on_dev_tools() -> None:
+    dependencies = _runtime_requirements()
+    assert "httpx" in dependencies
+    assert "82.0.0" not in dependencies["setuptools"].specifier
+    assert version("setuptools") in dependencies["setuptools"].specifier
+
+
+def test_runtime_dependencies_keep_vision_optional() -> None:
+    lock = tomllib.loads((ROOT / "poetry.lock").read_text())
+    packages = {entry["name"]: entry for entry in lock["package"]}
+    for name in ("torch", "numpy", "nvidia-cuda-runtime-cu12"):
+        assert "main" in packages[name]["groups"]
+        assert not packages[name]["optional"]
+    assert "nvidia-cuda-runtime-cu12" in packages["torch"]["dependencies"]
+    assert packages["torchvision"]["groups"] == ["ml"]
+    dependencies = _runtime_requirements()
+    for name in ("torch", "numpy"):
+        assert packages[name]["version"] in dependencies[name].specifier
+    assert "torchvision" not in dependencies
+
+
+def test_foundry_source_matches_package_metadata() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    foundry = project["tool"]["poetry"]["dependencies"]["logos-foundry"]
+    lock = tomllib.loads((ROOT / "poetry.lock").read_text())
+    (package,) = [pkg for pkg in lock["package"] if pkg["name"] == "logos-foundry"]
+    installed = distribution("logos-foundry")
+    direct_url = json.loads(installed.read_text("direct_url.json") or "{}")
+    assert installed.version == package["version"]
+    expected = f"logos-foundry @ git+{foundry['git']}@{foundry['tag']}"
+    assert expected in project["project"]["dependencies"]
+    assert package["source"]["type"] == "git"
+    assert (
+        direct_url["vcs_info"]["commit_id"] == package["source"]["resolved_reference"]
+    )

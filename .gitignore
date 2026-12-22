@@ -31,6 +31,9 @@ ENV/
 # Poetry
 poetry.toml
 
+# Local, pre-publication Cliste qualification artifacts
+/vendor/
+
 # IDE
 .vscode/
 .idea/

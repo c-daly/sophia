@@ -14,10 +14,8 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
-# Port configuration (all 47xxx per logos_config.SOPHIA_PORTS)
-SOPHIA_PORT="${SOPHIA_PORT:-47000}"
-NEO4J_HTTP_PORT="${NEO4J_HTTP_PORT:-47474}"
-MILVUS_METRICS_PORT="${MILVUS_METRICS_PORT:-47091}"
+# shellcheck source=scripts/test_stack_env.sh
+source "${SCRIPT_DIR}/test_stack_env.sh"
 
 cd "${REPO_ROOT}"
 
@@ -27,9 +25,8 @@ if [ ! -d "tests/e2e" ] || [ -z "$(find tests/e2e -name 'test_*.py' 2>/dev/null)
     exit 0
 fi
 
-# Export environment variables for tests
-export SOPHIA_PORT="${SOPHIA_PORT}"
-export SOPHIA_URL="http://localhost:${SOPHIA_PORT}"
+sophia_local_test_auth
+sophia_test_ports
 
 # Check if test stack is running
 echo -e "${BLUE}Checking test stack...${NC}"

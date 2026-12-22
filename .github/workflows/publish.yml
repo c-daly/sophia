@@ -22,16 +22,17 @@ permissions:
 
 jobs:
   publish:
-    uses: c-daly/logos/.github/workflows/reusable-publish.yml@ci/v2
+    uses: c-daly/logos/.github/workflows/reusable-publish.yml@5ec785a47b91923395297dd0290eba5aba2374c7
     with:
       image_name: sophia
+      stable_release_tags: true
     secrets: inherit
 
   publish-ml:
-    uses: c-daly/logos/.github/workflows/reusable-publish.yml@ci/v2
+    uses: c-daly/logos/.github/workflows/reusable-publish.yml@5ec785a47b91923395297dd0290eba5aba2374c7
     with:
       image_name: sophia
-      tag_override: ml-latest
+      release_variant: ml
       build_args: |
         SOPHIA_INSTALL_ML=1
     secrets: inherit
