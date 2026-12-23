@@ -56,3 +56,23 @@ jobs:
       - name: Verify optional Torchvision runtime
         if: matrix.install_ml == '1'
         run: docker run --rm --entrypoint python sophia-qualification:ml-1 -c 'import torch; from torchvision.ops import nms; assert nms(torch.tensor([[0.,0.,1.,1.]]), torch.tensor([1.]), 0.5).tolist() == [0]'
+
+  macos-cpu:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - uses: snok/install-poetry@v1
+        with:
+          version: latest
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+      - name: Install and verify macOS CPU runtime
+        run: |
+          poetry check --lock --strict
+          poetry install --only main --no-interaction
+          poetry run python -m pip check
+          poetry run python -c 'from importlib.metadata import distributions; import torch; from cliste.core import Memory; from sophia.cognition.learner import Learner; names = {d.metadata["Name"].lower() for d in distributions()}; assert torch.version.cuda is None and Learner is Memory; assert not ({"torchvision", "triton"} & names or any(n.startswith("nvidia-") for n in names))'
