@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, cast
 from uuid import uuid4
@@ -249,6 +250,114 @@ class HCGClient(LogosHCGClient):
         if not records:
             raise ValueError(f"Node with uuid '{uuid}' not found")
         return str(records[0]["uuid"])
+
+    def update_current_state(
+        self,
+        transform: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        source: str,
+        execution_id: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Replace the current state and its edges in one managed transaction.
+
+        The transform receives the latest accepted properties under the state
+        node's write lock. It may return None to leave that state untouched.
+        Validation, edge cleanup, replacement and any resulting execution link
+        commit together. The returned snapshots are available only after commit.
+        """
+        state_id = "current_state"
+        state_name = "Current State"
+        state_type = "state"
+
+        def write(
+            transaction: ManagedTransaction,
+        ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+            with self.in_transaction(transaction):
+                # MERGE serializes first creation against the unique node UUID.
+                # A write to the canonical UUID locks the existing node before
+                # reading its properties, including when it has no state data.
+                creation_token = str(uuid4())
+                rows = self._execute_query(
+                    """
+                    MERGE (n:Node {uuid: $uuid})
+                    ON CREATE SET n.__sophia_state_creation = $token
+                    SET n.uuid = n.uuid
+                    RETURN n.__sophia_state_creation = $token AS created
+                    """,
+                    {"uuid": state_id, "token": creation_token},
+                )
+                if len(rows) != 1:
+                    raise RuntimeError("Ambiguous current state identity")
+                created = rows[0]["created"] is True
+                if created:
+                    self._execute_query(
+                        "MATCH (n:Node {uuid: $uuid}) "
+                        "REMOVE n.__sophia_state_creation",
+                        {"uuid": state_id},
+                    )
+
+                previous = self.get_node(state_id)
+                if previous is None:
+                    raise ValueError("Current state identity is not a content node")
+                before = previous["properties"]
+                state = transform(deepcopy(before))
+                if state is None:
+                    if created:
+                        self._execute_query(
+                            "MATCH (n:Node {uuid: $uuid}) DELETE n",
+                            {"uuid": state_id},
+                        )
+                    return before, None
+
+                # State payloads cannot change the canonical graph identity or
+                # turn the content node into a reified edge.
+                for key, expected in {
+                    "uuid": state_id,
+                    "name": state_name,
+                    "type": state_type,
+                }.items():
+                    if key in state and state[key] != expected:
+                        raise ValueError(
+                            f"State property {key!r} conflicts with its identity"
+                        )
+                if state.get("relation") is not None:
+                    raise ValueError(
+                        "State property 'relation' conflicts with its identity"
+                    )
+
+                # Keep the locked node in place so concurrent replacements use
+                # the same lock. Clear omitted properties and incident edges as
+                # before; validation and writes still roll back together.
+                if not created:
+                    self._delete_incident_edges(state_id)
+                    self._execute_query(
+                        "MATCH (n:Node {uuid: $uuid}) "
+                        "OPTIONAL MATCH (n)-[r]-() "
+                        "DELETE r SET n = {uuid: $uuid}",
+                        {"uuid": state_id},
+                    )
+                written_id = self.add_node(
+                    uuid=state_id,
+                    name=state_name,
+                    node_type=state_type,
+                    properties=state,
+                    source=source,
+                    derivation="observed",
+                    links={"execution_id": execution_id} if execution_id else None,
+                )
+                if written_id != state_id:
+                    raise RuntimeError("Current state replacement changed its identity")
+                if execution_id is not None:
+                    self.add_edge(
+                        edge_uuid=f"e_{execution_id}_results_in_state",
+                        source_uuid=execution_id,
+                        target_uuid=state_id,
+                        relation="RESULTS_IN",
+                    )
+                return before, state
+
+        with self.driver.session(database=self.database) as session:
+            return session.execute_write(write)
 
     def add_node_legacy(
         self,
@@ -1088,9 +1197,8 @@ class HCGClient(LogosHCGClient):
 
         return {"nodes": nodes, "edges": edges}
 
-    def delete_node(self, uuid: str) -> bool:
-        """Delete a content node, its edge nodes, and all relationships."""
-        # First delete any edge nodes that reference this node
+    def _delete_incident_edges(self, uuid: str) -> None:
+        """Delete reified edge nodes referencing this UUID."""
         cleanup_query = """
         MATCH (edge:Node)
         WHERE edge.relation IS NOT NULL
@@ -1098,6 +1206,10 @@ class HCGClient(LogosHCGClient):
         DETACH DELETE edge
         """
         self._execute_query(cleanup_query, {"uuid": uuid})
+
+    def delete_node(self, uuid: str) -> bool:
+        """Delete a content node, its edge nodes, and all relationships."""
+        self._delete_incident_edges(uuid)
 
         # Then delete the content node itself
         query = """

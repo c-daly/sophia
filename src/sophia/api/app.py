@@ -988,25 +988,12 @@ def create_app() -> FastAPI:
             )
 
         try:
-            # Get existing state for diff computation
-            existing_state = _hcg_client.get_node("current_state")
-            before_properties = (
-                existing_state.get("properties", {}) if existing_state else {}
-            )
-
-            if existing_state:
-                # Update existing state node
-                # Delete and recreate with new properties (Neo4j pattern)
-                _hcg_client.delete_node("current_state")
-
-            # Create new state node with SHACL validation
-            _hcg_client.add_node(
-                uuid="current_state",
-                name="Current State",
-                node_type="state",
-                properties=request.state,
+            # Obtain the before-state from the same transaction that accepts
+            # the replacement. A validation or persistence failure rolls back
+            # the node and its previous relationships.
+            before_properties, _ = _hcg_client.update_current_state(
+                lambda _previous: request.state,
                 source="orchestrator",
-                derivation="observed",
             )
 
             # Emit CWM-A state envelope
@@ -1989,44 +1976,25 @@ def create_app() -> FastAPI:
                 results.append(result)
 
             # Apply state changes based on the goal's target_state
-            if not request.dry_run and target_state:
-                # Get current state
-                current_state_node = _hcg_client.get_node("current_state")
-                current_state = (
-                    current_state_node.get("properties", {})
-                    if current_state_node
-                    else {}
+            if not request.dry_run and target_state == "red_block_in_bin":
+                # The existing goal-specific transition reads and modifies the
+                # state under the same transaction that replaces it.
+                def apply_transition(
+                    current_state: Dict[str, Any],
+                ) -> Dict[str, Any] | None:
+                    if "red_block" not in current_state:
+                        return None
+                    current_state["red_block"]["location"] = "bin"
+                    current_state["red_block"]["grasped"] = False
+                    return current_state
+
+                _, current_state = _hcg_client.update_current_state(
+                    apply_transition,
+                    source="executor",
+                    execution_id=execution_id,
                 )
-
-                # Apply goal-based state transitions
-                # This handles known goal patterns like "red_block_in_bin"
-                if target_state == "red_block_in_bin":
-                    if "red_block" in current_state:
-                        current_state["red_block"]["location"] = "bin"
-                        current_state["red_block"]["grasped"] = False
-                        state_changes["red_block"] = current_state["red_block"]
-
-                # Update state in Neo4j if there are changes
-                if state_changes:
-                    _hcg_client.delete_node("current_state")
-                    _hcg_client.add_node(
-                        uuid="current_state",
-                        name="Current State",
-                        node_type="state",
-                        properties=current_state,
-                        source="executor",
-                        derivation="observed",
-                        links={"execution_id": execution_id},
-                    )
-
-                    # Link execution to resulting state
-                    _hcg_client.add_edge(
-                        edge_uuid=f"e_{execution_id}_results_in_state",
-                        source_uuid=execution_id,
-                        target_uuid="current_state",
-                        relation="RESULTS_IN",
-                    )
-
+                if current_state is not None:
+                    state_changes["red_block"] = current_state["red_block"]
                     # Update planner state
                     if _planner:
                         _planner.update_state(current_state)
