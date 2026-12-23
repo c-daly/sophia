@@ -1,6 +1,7 @@
 """The worker retains claims through failures and acknowledges durable outcomes."""
 
 import asyncio
+from datetime import UTC, datetime
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -27,7 +28,10 @@ def parts():
     queue.store_context.return_value = True
     coordinator.process_message.return_value = SimpleNamespace(
         delivery=SimpleNamespace(
-            event_id="event", conversation_id="conversation", generation=GENERATION
+            event_id="event",
+            conversation_id="conversation",
+            generation=GENERATION,
+            created_at=datetime.now(UTC),
         ),
         context=[{"node_uuid": "node"}],
     )

@@ -951,7 +951,8 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
 
     monkeypatch.setattr(api, "HCGClient", BorrowedHCG)
     monkeypatch.setattr(api, "load_kg_from_hcg", lambda _client: api.KnowledgeGraph())
-    monkeypatch.setattr(api, "setup_telemetry", no_op)
+    monkeypatch.setattr(api, "setup_service_telemetry", no_op)
+    monkeypatch.setattr(api, "flush_telemetry", no_op)
     monkeypatch.setattr(api, "FeedbackQueue", queue)
     monkeypatch.setattr(api, "FeedbackDispatcher", no_op)
     monkeypatch.setattr(api, "FeedbackWorker", IdleWorker)

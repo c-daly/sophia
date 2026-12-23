@@ -18,6 +18,13 @@ services:
     env_file:
       - .env.test
     environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT-}
+      - OTEL_SDK_DISABLED=${OTEL_SDK_DISABLED:-true}
+      - OTEL_CONSOLE_EXPORT=${OTEL_CONSOLE_EXPORT:-false}
+      - OTEL_SERVICE_NAME=${SOPHIA_OTEL_SERVICE_NAME:-sophia}
+      - OTEL_EXPORTER_OTLP_TIMEOUT
+      - OTEL_EXPORTER_OTLP_INSECURE
+      - OTEL_METRIC_EXPORT_INTERVAL
       # Internal container ports (override .env.test external ports)
       - NEO4J_HOST=neo4j
       - NEO4J_URI=bolt://neo4j:7687

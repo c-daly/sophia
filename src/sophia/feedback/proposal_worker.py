@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from logos_observability.cognition import (
@@ -14,6 +16,8 @@ from logos_observability.cognition import (
     DeliveryDetail,
     EvidenceReference,
 )
+from opentelemetry import metrics, trace
+from opentelemetry.trace import StatusCode
 
 from sophia.operational_inspection import OperationalInspectionRecorder
 from sophia.feedback.proposal_queue import Claim, ProposalQueue
@@ -26,6 +30,13 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+tracer = trace.get_tracer(__name__)
+meter = metrics.get_meter(__name__)
+_delivery_duration = meter.create_histogram(
+    "sophia.delivery.duration",
+    unit="ms",
+    description="Claim processing attempt duration",
+)
 
 
 @dataclass(frozen=True)
@@ -258,6 +269,28 @@ class ProposalWorker:
         self._active_event_id = str(
             claim.message.get("event_id") or claim.message.get("id") or "unknown"
         )[:128]
+        with tracer.start_as_current_span(
+            "sophia.delivery.process",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            started = monotonic()
+            span.set_attribute("logos.event_id", self._active_event_id)
+            for field in ("request_id", "conversation_id"):
+                value = claim.message.get(field)
+                if isinstance(value, str):
+                    span.set_attribute(f"logos.{field}", value[:128])
+            try:
+                self._process_delivery(claim)
+            except Exception as error:
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                raise
+            finally:
+                _delivery_duration.record((monotonic() - started) * 1000)
+
+    def _process_delivery(self, claim: Claim) -> None:
+        assert claim.message is not None
+        claimed_at = datetime.now(UTC)
         try:
             outcome = self.coordinator.process_message(claim.message)
         except InvalidDelivery as error:
@@ -267,23 +300,38 @@ class ProposalWorker:
                     "invalid delivery claim could not be rejected"
                 ) from error
             logger.warning("Rejected invalid conversation delivery: %s", error)
+            trace.get_current_span().set_status(StatusCode.ERROR, "InvalidDelivery")
             return
 
         self._observe_processed(outcome)
+        trace.get_current_span().set_attribute(
+            "delivery.age_at_claim_ms",
+            (claimed_at - outcome.delivery.created_at).total_seconds() * 1000,
+        )
         self.coordinator.ensure_ready()
         if outcome.context is not None:
-            try:
-                published = self.queue.store_context(
-                    outcome.delivery.conversation_id,
-                    outcome.context,
-                    self.context_ttl,
-                    generation=outcome.delivery.generation,
-                )
-            except Exception:
-                self._observe_context("store_uncertain")
-                raise
+            with tracer.start_as_current_span(
+                "sophia.delivery.publish_context",
+                record_exception=False,
+                set_status_on_exception=False,
+            ) as span:
+                try:
+                    published = self.queue.store_context(
+                        outcome.delivery.conversation_id,
+                        outcome.context,
+                        self.context_ttl,
+                        generation=outcome.delivery.generation,
+                    )
+                except Exception as error:
+                    self._observe_context("store_uncertain")
+                    span.set_status(StatusCode.ERROR, type(error).__name__)
+                    raise
+                span.set_attribute("delivery.context_published", published)
+                if outcome.delivery.generation is not None:
+                    span.set_attribute(
+                        "delivery.generation", outcome.delivery.generation
+                    )
             if published:
-                # A successful return can also describe an exact idempotent retry.
                 self._observe_context("store_applied_or_idempotent")
             if not published:
                 self._observe_context(

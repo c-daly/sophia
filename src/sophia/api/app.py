@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 # Load .env file before any pydantic-settings models are instantiated
 load_dotenv()
 
-from logos_observability import setup_telemetry
+from logos_observability import flush_telemetry, setup_service_telemetry
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.trace import StatusCode, get_current_span
 
@@ -289,6 +289,7 @@ _redis_direct: Optional[Any] = None
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan context manager."""
     try:
+        setup_service_telemetry("sophia")
         async with AsyncExitStack() as resources:
             async with _service_lifespan(app, resources):
                 yield
@@ -296,6 +297,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.experience_coordinator = None
         app.state.delivery_coordinator = None
         app.state.cognitive_inspector = None
+        await asyncio.to_thread(flush_telemetry)
 
 
 async def _stop_proposal_delivery(worker: Any, task: asyncio.Task[Any]) -> None:
@@ -327,21 +329,6 @@ async def _service_lifespan(
     app.state.cognitive_inspector = None
     experience_service = None
     operational_recorder = None
-
-    # Initialize OpenTelemetry
-    otlp_endpoint = get_env_value("OTEL_EXPORTER_OTLP_ENDPOINT")
-    setup_telemetry(
-        service_name=get_env_value("OTEL_SERVICE_NAME", default="sophia") or "sophia",
-        export_to_console=(
-            get_env_value("OTEL_CONSOLE_EXPORT", default="false") or "false"
-        ).lower()
-        == "true",
-        otlp_endpoint=otlp_endpoint,
-    )
-    logger.info(
-        "OpenTelemetry initialized",
-        extra={"otlp_endpoint": otlp_endpoint or "none"},
-    )
 
     # Initialize feedback system (non-critical, graceful degradation)
     feedback_config = FeedbackConfig()
@@ -853,7 +840,8 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=(
             get_env_value(
-                "CORS_ORIGINS", default="http://localhost:3000,http://localhost:3001"
+                "CORS_ORIGINS",
+                default="http://localhost:3000,http://localhost:3001,http://localhost:3010",
             )
             or ""
         ).split(","),
@@ -1299,7 +1287,7 @@ def create_app() -> FastAPI:
         """
         span = get_current_span()
         span.update_name("sophia.plan")
-        span.set_attribute("plan.goal", str(request.goal)[:200])
+        span.set_attribute("plan.goal_length", len(str(request.goal)))
         if not _planner:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
