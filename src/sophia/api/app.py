@@ -5,6 +5,7 @@ import os
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
+from functools import partial
 from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
@@ -294,6 +295,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         app.state.experience_coordinator = None
         app.state.delivery_coordinator = None
+        app.state.cognitive_inspector = None
 
 
 async def _stop_proposal_delivery(worker: Any, task: asyncio.Task[Any]) -> None:
@@ -322,7 +324,9 @@ async def _service_lifespan(
     logger.info("Starting Sophia API service...")
     app.state.experience_coordinator = None
     app.state.delivery_coordinator = None
+    app.state.cognitive_inspector = None
     experience_service = None
+    operational_recorder = None
 
     # Initialize OpenTelemetry
     otlp_endpoint = get_env_value("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -435,13 +439,14 @@ async def _service_lifespan(
         )
         logger.info("CWM persistence service initialized")
 
+        from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
+
+        life_id = get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia") or "sophia"
+        operational_recorder = OperationalInspectionRecorder(life_id)
         # Restore the continuing life before starting any proposal consumers.
         try:
             from sophia.cognition.experience_service import ExperienceService
 
-            life_id = (
-                get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia") or "sophia"
-            )
             interval = int(
                 get_env_value("SOPHIA_MEMORY_CHECKPOINT_INTERVAL", default="64") or "64"
             )
@@ -450,6 +455,7 @@ async def _service_lifespan(
                 _hcg_client.database,
                 life_id,
                 checkpoint_interval=interval,
+                inspection=operational_recorder,
             )
             resources.push_async_callback(experience_service.close)
             app.state.experience_coordinator = experience_service.coordinator
@@ -458,6 +464,34 @@ async def _service_lifespan(
             )
         except Exception:
             logger.exception("Continuing experiential memory unavailable")
+
+        from sophia.cognition.experience_store import Neo4jExperienceStore
+        from sophia.cognition.inspection import CognitiveInspector
+        from sophia.ingestion.association_store import Neo4jAssociationPlanStore
+        from sophia.ingestion.proposal_processing_store import (
+            Neo4jProposalProcessingStore,
+        )
+
+        app.state.cognitive_inspector = CognitiveInspector(
+            Neo4jExperienceStore(_hcg_client.driver, _hcg_client.database),
+            experience_service.coordinator if experience_service is not None else None,
+            association_reader=partial(
+                Neo4jAssociationPlanStore.inspect_plan,
+                _hcg_client.driver,
+                _hcg_client.database,
+            ),
+            graph_steps=partial(
+                Neo4jProposalProcessingStore.inspect_steps,
+                _hcg_client.driver,
+                _hcg_client.database,
+            ),
+            graph_step=partial(
+                Neo4jProposalProcessingStore.inspect_step,
+                _hcg_client.driver,
+                _hcg_client.database,
+            ),
+            operations=operational_recorder,
+        )
 
     # Initialize media ingestion services
     storage_root = (
@@ -588,6 +622,7 @@ async def _service_lifespan(
             _proposal_worker = ProposalWorker(
                 queue=proposal_queue,
                 coordinator=app.state.delivery_coordinator,
+                inspection=operational_recorder,
             )
             _proposal_worker_task = asyncio.create_task(_proposal_worker.start())
             resources.push_async_callback(
@@ -720,6 +755,7 @@ async def _service_lifespan(
                 handlers=_handlers,
                 hcg_client=_hcg_client,
                 redis_client=_maint_redis,
+                inspection=operational_recorder,
             )
             _maintenance_task = asyncio.create_task(_maintenance_scheduler.start())
             logger.info("Maintenance scheduler started")
@@ -746,6 +782,7 @@ async def _service_lifespan(
         finally:
             app.state.experience_coordinator = None
             app.state.delivery_coordinator = None
+            app.state.cognitive_inspector = None
 
     # Stop feedback worker
     if _feedback_worker:
@@ -804,6 +841,10 @@ def create_app() -> FastAPI:
         version="0.1.0",
         lifespan=lifespan,
     )
+
+    from sophia.api.cognitive_inspection import router as cognitive_inspection_router
+
+    app.include_router(cognitive_inspection_router)
 
     FastAPIInstrumentor.instrument_app(app)
 

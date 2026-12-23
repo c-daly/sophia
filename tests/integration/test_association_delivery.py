@@ -2,7 +2,8 @@
 
 import os
 from datetime import datetime, timezone
-from uuid import uuid4
+from functools import partial
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from neo4j import GraphDatabase
 import pytest
@@ -29,6 +30,7 @@ from sophia.cognition.experience_store import (
     write_chunks,
 )
 from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
+from sophia.cognition.inspection import CognitiveInspector
 from sophia.hcg_client import HCGClient
 from sophia.ingestion.association_delivery import AssociationDelivery
 from sophia.ingestion.association_store import (
@@ -200,6 +202,12 @@ def test_recalls_actual_prior_material_and_retries_original_decision(
         assert planned.result.associated.node_uuid == nodes["madrid"]
         assert planned.result.contribution.text == first.raw_text
         assert planned.result.supporting_count == 1
+        assert planned.inspection is not None
+        assert planned.inspection.eligible_count == 1
+        assert planned.inspection.distinct_extra_count == 1
+        assert Neo4jAssociationPlanStore.inspect_plan(
+            hcg.driver, hcg.database, life, query.proposal_id
+        ) == planned
         assert (
             planned.result.evidence[0].event_id
             == planned.result.contribution.annotation_event_id
@@ -210,7 +218,7 @@ def test_recalls_actual_prior_material_and_retries_original_decision(
     finally:
         memory.close()
 
-    restored, _, restored_store, restarted = services(hcg, life, nodes)
+    restored, restored_experiences, restored_store, restarted = services(hcg, life, nodes)
     try:
         result = restarted.process_proposal(query)
         assert restored_store.load(query.proposal_id) == planned
@@ -219,6 +227,18 @@ def test_recalls_actual_prior_material_and_retries_original_decision(
         assert association["node_uuid"] == nodes["madrid"]
         assert association["association"]["evidence"][0]["text"] == first.raw_text
         assert association["association"]["evidence"][0]["role"] == "user"
+        inspector = CognitiveInspector(
+            Neo4jExperienceStore(hcg.driver, hcg.database),
+            restored_experiences,
+            association_reader=partial(Neo4jAssociationPlanStore.inspect_plan,
+                                       hcg.driver, hcg.database),
+        )
+        event_id = str(uuid5(NAMESPACE_URL, f"sophia:association-query:{query.proposal_id}"))
+        actual = inspector.event(life, event_id)
+        assert actual is not None and actual.detail.kind == "association"
+        assert actual.detail.before_sequence == planned.inspection.before_sequence
+        assert actual.detail.eligible_count == 1 and actual.detail.distinct_extra_count == 1
+        assert actual.detail.associated.node_uuid == nodes["madrid"]
         count = restored.sequence
         assert restarted.process_proposal(query).context == result.context
         assert restored.sequence == count

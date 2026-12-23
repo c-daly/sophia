@@ -127,6 +127,89 @@ def test_journal_checkpoint_suffix_and_retry(isolated_life):
         )
 
 
+def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated_life):
+    from sophia.cognition.experience_service import ExperienceCoordinator
+    from sophia.cognition.inspection import CognitiveInspector
+
+    driver, life = isolated_life
+
+    class LegacyStore(Neo4jExperienceStore):
+        def append(self, life_id, writer_id, event_id, payload, metadata=None):
+            return super().append(life_id, writer_id, event_id, payload)
+
+    def event(identity, conversation, role="assistant", content=None):
+        return Experience(
+            life_id=life,
+            event_id=identity,
+            conversation_id=conversation,
+            request_id="request-" + identity,
+            kind=ExperienceKind.PROCESSING_RESULT,
+            source="sophia",
+            role=role,
+            occurred_at=datetime(2026, 12, 23, tzinfo=timezone.utc),
+            content_json=canonical_json(
+                content if content is not None else {"text": identity}
+            ),
+        )
+
+    previous = ContinuingMemory(LegacyStore(driver), life)
+    previous.admit(ExperienceEncoder().encode(event("legacy", "other")))
+    previous.close()
+
+    store = Neo4jExperienceStore(driver)
+    memory = ContinuingMemory(store, life)
+    coordinator = ExperienceCoordinator(
+        memory, ExperienceEncoder(), ExperienceDecoder()
+    )
+    inspector = CognitiveInspector(store, coordinator)
+    try:
+        graph = event(
+            "graph",
+            "conversation",
+            "graph_annotation",
+            {
+                "status": "completed",
+                "result": {
+                    "stored_node_ids": ["actual-node"],
+                    "stored_edge_ids": [],
+                    "resolved_mentions": [],
+                },
+            },
+        )
+        coordinator.admit(graph)
+        coordinator.admit(event("third", "conversation"))
+        filtered = inspector.timeline(life, "conversation", None, None, None, 1)
+        assert not filtered.records and filtered.next_cursor
+        assert filtered.high_watermark == 3
+        coordinator.admit(event("fourth", "conversation"))
+        page = inspector.timeline(
+            life, "conversation", None, filtered.next_cursor, None, 1
+        )
+        assert [record.record_id for record in page.records] == ["graph"]
+        assert page.high_watermark == 3 and page.next_cursor
+        with pytest.raises(ValueError, match="scope"):
+            inspector.timeline(life, "other", None, page.next_cursor, None, 1)
+        last = inspector.timeline(life, "conversation", None, page.next_cursor, None, 1)
+        assert [record.record_id for record in last.records] == ["third"]
+        assert last.next_cursor is None
+        following = inspector.timeline(life, "conversation", None, None, 3, 2)
+        assert [record.record_id for record in following.records] == ["fourth"]
+
+        detail = inspector.event(life, "graph")
+        assert detail is not None and detail.detail.kind == "graph"
+        assert detail.detail.node_ids == ("actual-node",)
+        readback = inspector.readback(life, "graph")
+        assert readback is not None and readback.source == "verified_retained"
+        assert readback.content == graph.content
+        assert inspector.event(life, "legacy") is not None
+        scopes = inspector.scopes("conversation", life, None, None, 10)
+        assert scopes.availability == "partial"
+        assert [scope.id for scope in scopes.scopes] == ["conversation"]
+        assert memory.sequence == 4
+    finally:
+        memory.close()
+
+
 def test_one_writer_and_database_clock_fencing(isolated_life):
     driver, life = isolated_life
     store = Neo4jExperienceStore(driver, lease_seconds=10)

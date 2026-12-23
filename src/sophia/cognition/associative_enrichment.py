@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from time import perf_counter
 from typing import Literal
 
 import torch
@@ -25,6 +27,21 @@ from sophia.cognition.tensors import byte_equal, content_digest
 AssociationStatus = Literal[
     "accepted", "no_cue", "miss", "ambiguous", "invalid", "unavailable"
 ]
+
+
+class AssociationQueryInspection(BaseModel):
+    """Actual filtering counts for an observed query, independent of its result."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    before_sequence: int
+    matched_count: int | None = None
+    earlier_count: int | None = None
+    same_conversation_count: int | None = None
+    distinct_request_count: int | None = None
+    eligible_count: int | None = None
+    distinct_extra_count: int | None = None
+    duration_ms: float | None = None
 
 
 class GraphAnnotation(BaseModel):
@@ -284,7 +301,10 @@ class AssociationQuery:
         conversation_id: str,
         request_id: str,
         before_sequence: int,
+        inspection: Callable[[AssociationQueryInspection], None] | None = None,
     ) -> AssociationResult:
+        started = perf_counter()
+        inspected: dict[str, int | float | None] = {}
         cues = tuple(binding.reference for binding in bindings)
         evidence: tuple[AssociationEvidence, ...] = ()
         matched_count = 0
@@ -319,13 +339,26 @@ class AssociationQuery:
                 torch.stack([binding.cue for binding in bindings])
             )
             matched_count = len(matches)
-            applicable = tuple(
-                match
-                for match in matches
-                if match.receipt.sequence < before_sequence
-                and match.experience.conversation_id == conversation_id
-                and match.experience.request_id != request_id
-                and match.experience.role == "graph_bound_annotation"
+            earlier_count = same_conversation_count = distinct_request_count = 0
+            applicable = []
+            for match in matches:
+                if match.receipt.sequence >= before_sequence:
+                    continue
+                earlier_count += 1
+                if match.experience.conversation_id != conversation_id:
+                    continue
+                same_conversation_count += 1
+                if match.experience.request_id == request_id:
+                    continue
+                distinct_request_count += 1
+                if match.experience.role == "graph_bound_annotation":
+                    applicable.append(match)
+            inspected.update(
+                matched_count=len(matches),
+                earlier_count=earlier_count,
+                same_conversation_count=same_conversation_count,
+                distinct_request_count=distinct_request_count,
+                eligible_count=len(applicable),
             )
             evidence = tuple(_evidence_reference(match) for match in applicable)
 
@@ -343,6 +376,7 @@ class AssociationQuery:
                     if earliest is None or candidate.sequence < earliest.sequence:
                         earliest = candidate
 
+            inspected["distinct_extra_count"] = len(additional)
             if not additional:
                 raise _Decline(
                     "miss",
@@ -372,7 +406,7 @@ class AssociationQuery:
                 f"associative query failed ({type(error).__name__})",
             )
 
-        return AssociationResult(
+        result = AssociationResult(
             status=status,
             cues=cues,
             associated=associated,
@@ -382,6 +416,17 @@ class AssociationQuery:
             contribution=contribution,
             reason=reason,
         )
+        if inspection is not None:
+            inspection(
+                AssociationQueryInspection.model_validate(
+                    {
+                        "before_sequence": before_sequence,
+                        "duration_ms": (perf_counter() - started) * 1000,
+                        **inspected,
+                    }
+                )
+            )
+        return result
 
     def _additional_bindings(
         self,

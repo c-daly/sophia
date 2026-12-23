@@ -4,15 +4,41 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from sophia.feedback.proposal_queue import ProposalQueue
+from logos_observability.cognition import (
+    Availability,
+    CognitiveCorrelation,
+    ContextDetail,
+    DeliveryDetail,
+    EvidenceReference,
+)
+
+from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
+from sophia.feedback.proposal_queue import Claim, ProposalQueue
 from sophia.ingestion.delivery_errors import InvalidDelivery
 
 if TYPE_CHECKING:
-    from sophia.ingestion.conversation_delivery import ConversationDeliveryCoordinator
+    from sophia.ingestion.conversation_delivery import (
+        ConversationDeliveryCoordinator,
+        DeliveryOutcome,
+    )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _DeliveryObservation:
+    correlation: CognitiveCorrelation
+    detail: DeliveryDetail
+    availability: Availability
+    references: tuple[EvidenceReference, ...] = ()
+
+
+def _identifier(value: object) -> str | None:
+    """Keep exact bounded identities and omit oversized or malformed metadata."""
+    return value if isinstance(value, str) and 0 < len(value) <= 512 else None
 
 
 class ProposalWorker:
@@ -24,6 +50,8 @@ class ProposalWorker:
         coordinator: ConversationDeliveryCoordinator,
         context_ttl: int = 3600,
         error_backoff: float = 1.0,
+        *,
+        inspection: OperationalInspectionRecorder | None = None,
     ) -> None:
         if error_backoff <= 0:
             raise ValueError("error backoff must be positive")
@@ -36,6 +64,128 @@ class ProposalWorker:
         self._stopping = asyncio.Event()
         self._recovered = False
         self._active_event_id: str | None = None
+        self._inspection = inspection
+        self._observation: _DeliveryObservation | None = None
+
+    def _observe_claim(self, claim: Claim) -> None:
+        if self._inspection is None:
+            return
+        try:
+            message = claim.message or {}
+            # Claim metadata is pre-validation. Raw messages never enter the recorder.
+            self._observation = _DeliveryObservation(
+                correlation=CognitiveCorrelation(
+                    event_id=_identifier(message.get("event_id")),
+                    conversation_id=_identifier(message.get("conversation_id")),
+                    request_id=_identifier(message.get("request_id")),
+                ),
+                detail=DeliveryDetail(
+                    status="claimed", queue_event_id=_identifier(message.get("id"))
+                ),
+                availability="partial",
+            )
+            self._observe_delivery("claimed")
+        except Exception:
+            self._inspection.note_drop()
+
+    def _observe_processed(self, outcome: DeliveryOutcome) -> None:
+        if self._inspection is None:
+            return
+        try:
+            delivery, receipt = outcome.delivery, outcome.receipt
+            event_id = _identifier(delivery.event_id)
+            conversation_id = _identifier(delivery.conversation_id)
+            request_id = _identifier(delivery.request_id)
+            self._observation = _DeliveryObservation(
+                correlation=CognitiveCorrelation(
+                    life_id=receipt.life_id,
+                    event_id=event_id,
+                    conversation_id=conversation_id,
+                    request_id=request_id,
+                    sequence=receipt.sequence,
+                    occurred_at=delivery.occurred_at,
+                    produced_at=delivery.produced_at,
+                ),
+                detail=DeliveryDetail(
+                    status="processed",
+                    queue_event_id=_identifier(delivery.id),
+                    source=_identifier(delivery.source),
+                    role=_identifier(delivery.role),
+                    payload_kind=delivery.experience_kind,
+                    context_generation=delivery.generation,
+                ),
+                availability=(
+                    "available"
+                    if event_id and conversation_id and request_id
+                    else "partial"
+                ),
+                references=(
+                    (
+                        EvidenceReference(
+                            kind="occurrence",
+                            id=receipt.event_id,
+                            life_id=receipt.life_id,
+                            digest=receipt.whole_digest,
+                            relation="admitted",
+                        ),
+                    )
+                    if event_id
+                    else ()
+                ),
+            )
+            self._observe_delivery("processed")
+        except Exception:
+            self._inspection.note_drop()
+
+    def _observe_delivery(self, status: str, reason: str | None = None) -> None:
+        if self._inspection is None:
+            return
+        try:
+            observation = self._observation
+            self._inspection.record(
+                (
+                    observation.detail.model_copy(update={"status": status})
+                    if observation
+                    else DeliveryDetail(status=status)
+                ),
+                status,
+                observation.correlation if observation else None,
+                reason=reason,
+                references=observation.references if observation else (),
+                availability=observation.availability if observation else "partial",
+            )
+        except Exception:
+            self._inspection.note_drop()
+
+    def _observe_context(self, status: str, reason: str | None = None) -> None:
+        if self._inspection is None:
+            return
+        try:
+            observation = self._observation
+            self._inspection.record(
+                ContextDetail(
+                    disposition=status,
+                    generation=(
+                        observation.detail.context_generation if observation else None
+                    ),
+                ),
+                status,
+                observation.correlation if observation else None,
+                reason=reason,
+                references=observation.references if observation else (),
+                availability=observation.availability if observation else "partial",
+            )
+        except Exception:
+            self._inspection.note_drop()
+
+    def _reject_claim(self, claim: Claim, reason: str) -> bool:
+        try:
+            rejected = self.queue.reject(claim, reason)
+        except Exception:
+            self._observe_delivery("rejection_uncertain")
+            raise
+        self._observe_delivery("dead_lettered" if rejected else "rejection_failed")
+        return rejected
 
     async def start(self) -> None:
         if self._stopping.is_set():
@@ -75,15 +225,20 @@ class ProposalWorker:
                 delay,
             )
             if self._running:
+                self._observe_delivery("retry_scheduled", type(error).__name__)
                 try:
                     await asyncio.wait_for(self._stopping.wait(), timeout=delay)
                 except TimeoutError:
                     pass
+            else:
+                self._observe_delivery("interrupted", type(error).__name__)
         else:
             self._failures = 0
             self._active_event_id = None
+            self._observation = None
 
     def _process_claim(self) -> None:
+        self._observation = None
         # The durable continuing-memory owner is the exclusive consumer. Do not
         # move a claim if that ownership is unavailable or has been fenced out.
         self.coordinator.ensure_ready()
@@ -93,9 +248,10 @@ class ProposalWorker:
         claim = self.queue.claim(timeout=1)
         if claim is None:
             return
+        self._observe_claim(claim)
         if claim.message is None:
             self.coordinator.ensure_ready()
-            if not self.queue.reject(claim, claim.error or "invalid delivery message"):
+            if not self._reject_claim(claim, claim.error or "invalid delivery message"):
                 raise RuntimeError("malformed delivery claim could not be rejected")
             logger.warning("Rejected malformed conversation delivery")
             return
@@ -106,29 +262,49 @@ class ProposalWorker:
             outcome = self.coordinator.process_message(claim.message)
         except InvalidDelivery as error:
             self.coordinator.ensure_ready()
-            if not self.queue.reject(claim, str(error)):
+            if not self._reject_claim(claim, str(error)):
                 raise RuntimeError(
                     "invalid delivery claim could not be rejected"
                 ) from error
             logger.warning("Rejected invalid conversation delivery: %s", error)
             return
 
+        self._observe_processed(outcome)
         self.coordinator.ensure_ready()
         if outcome.context is not None:
-            published = self.queue.store_context(
-                outcome.delivery.conversation_id,
-                outcome.context,
-                self.context_ttl,
-                generation=outcome.delivery.generation,
-            )
+            try:
+                published = self.queue.store_context(
+                    outcome.delivery.conversation_id,
+                    outcome.context,
+                    self.context_ttl,
+                    generation=outcome.delivery.generation,
+                )
+            except Exception:
+                self._observe_context("store_uncertain")
+                raise
+            if published:
+                # A successful return can also describe an exact idempotent retry.
+                self._observe_context("store_applied_or_idempotent")
             if not published:
+                self._observe_context(
+                    "store_refused", "generation or retained context conflict"
+                )
                 logger.info(
                     "Context generation not applied for delivery %s; cached generation is newer or conflicting",
                     outcome.delivery.event_id,
                 )
+        else:
+            self._observe_context("no_context")
         self.coordinator.ensure_ready()
-        if not self.queue.ack(claim):
+        try:
+            acknowledged = self.queue.ack(claim)
+        except Exception:
+            self._observe_delivery("ack_uncertain")
+            raise
+        if not acknowledged:
+            self._observe_delivery("ack_failed")
             raise RuntimeError(
                 "durably processed delivery claim could not be acknowledged"
             )
+        self._observe_delivery("acked")
         logger.info("Committed conversation delivery %s", outcome.delivery.event_id)

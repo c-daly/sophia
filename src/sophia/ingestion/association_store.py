@@ -9,6 +9,7 @@ from neo4j import Driver, ManagedTransaction
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from sophia.cognition.associative_enrichment import (
+    AssociationQueryInspection,
     AssociationResult,
     GraphAnnotation,
     LegacyAssociationResult,
@@ -33,6 +34,7 @@ class AssociationDeliveryPlan(_StoredPlan):
 
     version: Literal[2] = 2
     result: AssociationResult
+    inspection: AssociationQueryInspection | None = None
 
 
 class LegacyAssociationDeliveryPlan(_StoredPlan):
@@ -86,11 +88,12 @@ class Neo4jAssociationPlanStore:
                 ).consume()
             self._schema_ready = True
 
+    @staticmethod
     def _decode(
-        self, tx: ManagedTransaction, proposal_id: str, manifest: dict[str, Any]
+        tx: ManagedTransaction, life_id: str, proposal_id: str, manifest: dict[str, Any]
     ) -> StoredAssociationPlan:
         payload = read_chunks(
-            tx, self._life_id, f"association:{proposal_id}", "payload", manifest
+            tx, life_id, f"association:{proposal_id}", "payload", manifest
         )
         data = json.loads(payload)
         if not isinstance(data, dict) or not isinstance(data.get("result"), dict):
@@ -131,9 +134,29 @@ class Neo4jAssociationPlanStore:
             ).single()
             if record is None:
                 return None
-            return self._decode(tx, proposal_id, record["manifest"])
+            return self._decode(tx, self._life_id, proposal_id, record["manifest"])
 
         return self._run(read)
+
+    @classmethod
+    def inspect_plan(
+        cls, driver: Driver, database: str, life_id: str, proposal_id: str
+    ) -> StoredAssociationPlan | None:
+        """Read a prepared decision without a writer claim or schema mutation."""
+
+        def read(tx: ManagedTransaction) -> StoredAssociationPlan | None:
+            record = tx.run(
+                "MATCH (p:SophiaAssociationDelivery {life_id:$life,proposal_id:$id}) "
+                "RETURN properties(p) AS manifest",
+                life=life_id,
+                id=proposal_id,
+            ).single()
+            if record is None:
+                return None
+            return cls._decode(tx, life_id, proposal_id, record["manifest"])
+
+        with driver.session(database=database) as session:
+            return session.execute_read(read)
 
     def save(
         self, proposal_id: str, plan: AssociationDeliveryPlan
@@ -152,7 +175,7 @@ class Neo4jAssociationPlanStore:
                 id=proposal_id,
             ).single()
             if record is not None:
-                prior = self._decode(tx, proposal_id, record["manifest"])
+                prior = self._decode(tx, self._life_id, proposal_id, record["manifest"])
                 if not isinstance(prior, AssociationDeliveryPlan) or prior != plan:
                     raise AssociationStoreError(
                         "associative delivery decision already committed"

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.emergence_handler import ONTOLOGY_CHANGED_CHANNEL
 from sophia.maintenance.job_queue import MaintenanceJob, MaintenanceQueue
@@ -293,6 +294,45 @@ class TestStartStop:
         await scheduler.stop()
         assert not scheduler._running
         self.mock_event_bus.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_dispatch_inspection_only_reports_observed_handler_and_queue_results(
+    failed,
+):
+    recorder = OperationalInspectionRecorder("life")
+    queue = MagicMock(spec=MaintenanceQueue)
+    handler = MagicMock(
+        side_effect=RuntimeError("private-parameter") if failed else None
+    )
+    scheduler = MaintenanceScheduler(
+        queue,
+        MagicMock(),
+        MaintenanceConfig(enabled=False),
+        {"consolidation": handler},
+        inspection=recorder,
+    )
+    job = _make_job("consolidation", params={"secret": "private-parameter"}, attempts=1)
+    await scheduler._dispatch_job(job)
+    records = recorder.snapshot().records
+    assert [r.outcome for r in records] == (
+        ["dispatched", "handler_failed", "requeue_returned"]
+        if failed
+        else ["dispatched", "handler_returned"]
+    )
+    for record in records:
+        assert record.detail.kind == "maintenance"
+        assert record.detail.job_id == job.id
+        assert record.correlation.attempt == 2
+        assert record.detail.duration_ms >= 0
+        assert record.detail.node_ids == () and record.detail.edge_ids == ()
+        assert "private-parameter" not in record.model_dump_json()
+    handler.assert_called_once_with(**job.params)
+    if failed:
+        queue.requeue.assert_called_once_with(job)
+    else:
+        queue.requeue.assert_not_called()
 
 
 class TestTypeSnapshotSync:

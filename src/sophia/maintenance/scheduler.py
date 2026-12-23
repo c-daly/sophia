@@ -6,8 +6,12 @@ import asyncio
 import inspect
 import logging
 import threading
+from time import monotonic
 from typing import Any, Callable
 
+from logos_observability.cognition import CognitiveCorrelation, MaintenanceDetail
+
+from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.emergence_handler import ONTOLOGY_CHANGED_CHANNEL
 from sophia.maintenance.job_queue import MaintenanceJob, MaintenanceQueue
@@ -37,6 +41,8 @@ class MaintenanceScheduler:
         handlers: dict[str, Callable],
         hcg_client: Any | None = None,
         redis_client: Any | None = None,
+        *,
+        inspection: OperationalInspectionRecorder | None = None,
     ) -> None:
         """Initialize the scheduler.
 
@@ -56,6 +62,7 @@ class MaintenanceScheduler:
         self._handlers = handlers
         self._hcg = hcg_client
         self._redis = redis_client
+        self._inspection = inspection
         self._running = False
         self._semaphore: asyncio.Semaphore | None = None
         self._listener_thread: threading.Thread | None = None
@@ -358,6 +365,8 @@ class MaintenanceScheduler:
         Args:
             job: The maintenance job to dispatch.
         """
+        started = monotonic()
+        prior_attempts = job.attempts
         handler = self._handlers.get(job.job_type)
         if handler is None:
             logger.warning(
@@ -365,15 +374,61 @@ class MaintenanceScheduler:
                 job.job_type,
                 job.id,
             )
+            self._observe_job(job, "no_handler", started, prior_attempts)
             return
 
         logger.info("Dispatching maintenance job %s: %s", job.id, job.job_type)
+        self._observe_job(job, "dispatched", started, prior_attempts)
         try:
             if inspect.iscoroutinefunction(handler):
                 await handler(**job.params)
             else:
                 await asyncio.to_thread(handler, **job.params)
             logger.info("Maintenance job %s completed", job.id)
-        except Exception:
+            self._observe_job(job, "handler_returned", started, prior_attempts)
+        except Exception as error:
             logger.exception("Maintenance job %s failed", job.id)
-            self._queue.requeue(job)
+            self._observe_job(
+                job, "handler_failed", started, prior_attempts, type(error).__name__
+            )
+            try:
+                self._queue.requeue(job)
+            except Exception as requeue_error:
+                self._observe_job(
+                    job,
+                    "requeue_uncertain",
+                    started,
+                    prior_attempts,
+                    type(requeue_error).__name__,
+                )
+                raise
+            self._observe_job(job, "requeue_returned", started, prior_attempts)
+
+    def _observe_job(
+        self,
+        job: MaintenanceJob,
+        status: str,
+        started: float,
+        prior_attempts: int,
+        reason: str | None = None,
+    ) -> None:
+        if self._inspection is None:
+            return
+        try:
+            # The handler return establishes completion of dispatch, but its
+            # graph effects must be measured by the handler or durable store.
+            self._inspection.record(
+                MaintenanceDetail(
+                    job_type=(
+                        job.job_type if 0 < len(job.job_type) <= 512 else "unknown"
+                    ),
+                    status=status,
+                    job_id=job.id if 0 < len(job.id) <= 512 else None,
+                    duration_ms=(monotonic() - started) * 1000,
+                ),
+                status,
+                CognitiveCorrelation(attempt=prior_attempts + 1),
+                reason=reason,
+            )
+        except Exception:
+            self._inspection.note_drop()

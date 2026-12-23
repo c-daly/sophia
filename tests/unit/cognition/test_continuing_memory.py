@@ -25,6 +25,7 @@ from sophia.cognition.experience_store import (
     OwnershipError,
     StoreState,
 )
+from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
 
 pytestmark = pytest.mark.unit
 
@@ -70,7 +71,7 @@ class JournalDouble:
             recovered=previous or genesis,
         )
 
-    def append(self, life_id, writer_id, event_id, payload):
+    def append(self, life_id, writer_id, event_id, payload, metadata=None):
         self.renew(life_id, writer_id)
         for entry in self.entries:
             if entry.event_id == event_id:
@@ -120,6 +121,38 @@ def experience(event_id: str, text: str = "  Owl 🦉\n café\t ") -> Experience
 
 def coordinator(memory):
     return ExperienceCoordinator(memory, ExperienceEncoder(), ExperienceDecoder())
+
+
+def test_inspection_readback_uses_exact_occurrence_without_admitting_or_recalling(
+    monkeypatch,
+):
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    service = coordinator(memory)
+    try:
+        first = service.admit(experience("first", "same"))
+        second = service.admit(experience("second", "same"))
+        assert memory.sequence == 2
+        assert len(journal.entries) == 2
+
+        def forbidden_renew(*args):
+            pytest.fail("readback attempted to renew the writer lease")
+
+        with monkeypatch.context() as context:
+            context.setattr(journal, "renew", forbidden_renew)
+            assert service.readback(first).experience.event_id == "first"
+            assert service.readback(second).experience.event_id == "second"
+            with pytest.raises(ValueError, match="absent"):
+                service.readback(first.model_copy(update={"event_id": "wrong"}))
+            memory._dirty = True
+            try:
+                with pytest.raises(OwnershipError, match="unavailable"):
+                    service.readback(first)
+            finally:
+                memory._dirty = False
+        assert len(journal.entries) == 2
+    finally:
+        memory.close()
 
 
 class BodyDouble:
@@ -485,3 +518,37 @@ async def test_service_waits_for_crashed_writer_lease(monkeypatch):
         assert service.coordinator.admit(experience("turn")).sequence == 1
     finally:
         await service.close()
+
+
+def test_checkpoint_inspection_reports_observed_write_and_restore():
+    store = JournalDouble()
+    recorder = OperationalInspectionRecorder("test-life")
+    memory = ContinuingMemory(
+        store, "test-life", checkpoint_interval=1, inspection=recorder
+    )
+    try:
+        service = coordinator(memory)
+        store.fail = "after_checkpoint"
+        with pytest.raises(ConnectionError, match="after_checkpoint"):
+            service.admit(experience("interrupted"))
+        records = recorder.snapshot().records
+        assert [r.outcome for r in records] == ["restored", "commit_uncertain"]
+        assert records[-1].detail.kind == "checkpoint"
+        assert records[-1].detail.sequence == 1
+        assert records[-1].detail.size_bytes == len(store.snapshot.payload)
+        assert records[-1].detail.duration_ms >= 0
+    finally:
+        memory.close()
+    assert recorder.snapshot().records[-1].outcome == "committed"
+    restored = ContinuingMemory(store, "test-life", inspection=recorder)
+    try:
+        record = recorder.snapshot().records[-1]
+        assert record.outcome == "restored"
+        assert record.record_id.startswith("operation-stage:")
+        assert record.detail.kind == "checkpoint"
+        assert record.detail.sequence == 1
+        assert record.detail.replayed_count == 0
+        assert record.detail.recovered is False
+        assert record.correlation.event_id is None
+    finally:
+        restored.close()

@@ -19,6 +19,7 @@ from sophia.cognition.experience import (
     ExperienceEncoder,
 )
 from sophia.cognition.experience_store import Neo4jExperienceStore, OwnershipError
+from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -63,6 +64,10 @@ class ExperienceCoordinator:
             self._decoder.decode(occurrence) for occurrence in self._memory.recall(cues)
         )
 
+    def readback(self, receipt: AdmissionReceipt) -> DecodedExperience:
+        """Decode the actual retained occurrence addressed by a durable receipt."""
+        return self._decoder.decode(self._memory.readback(receipt))
+
 
 class ExperienceService:
     """Retain and shut down the continuing owner across the service lifespan."""
@@ -76,7 +81,13 @@ class ExperienceService:
 
     @classmethod
     async def start(
-        cls, driver: Any, database: str, life_id: str, *, checkpoint_interval: int = 64
+        cls,
+        driver: Any,
+        database: str,
+        life_id: str,
+        *,
+        checkpoint_interval: int = 64,
+        inspection: OperationalInspectionRecorder | None = None,
     ) -> ExperienceService:
         store = Neo4jExperienceStore(driver, database)
         # A crashed process leaves a lease until the database clock expires it.
@@ -89,6 +100,7 @@ class ExperienceService:
                     store,
                     life_id,
                     checkpoint_interval=checkpoint_interval,
+                    inspection=inspection,
                 )
             )
             try:
