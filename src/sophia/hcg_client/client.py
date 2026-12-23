@@ -348,12 +348,23 @@ class HCGClient(LogosHCGClient):
                 if written_id != state_id:
                     raise RuntimeError("Current state replacement changed its identity")
                 if execution_id is not None:
-                    self.add_edge(
+                    edge_id = self.add_edge(
                         edge_uuid=f"e_{execution_id}_results_in_state",
                         source_uuid=execution_id,
                         target_uuid=state_id,
                         relation="RESULTS_IN",
                     )
+                    # add_edge also returns the requested ID when either
+                    # endpoint is missing. Confirm the attachment actually
+                    # exists before accepting the state transaction.
+                    edge = self.get_edge(edge_id)
+                    if (
+                        edge is None
+                        or edge["source"] != execution_id
+                        or edge["target"] != state_id
+                        or edge["relation"] != "RESULTS_IN"
+                    ):
+                        raise RuntimeError("Execution state attachment was not written")
                 return before, state
 
         with self.driver.session(database=self.database) as session:

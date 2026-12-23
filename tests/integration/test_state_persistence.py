@@ -92,6 +92,19 @@ def test_rejected_state_preserves_node_and_edges(
         after_link_failure = readback(hcg_client, edge_id)
         assert after_link_failure == before
 
+        # add_edge's legacy return value alone cannot detect missing endpoints.
+        # An absent execution record must also roll back the state replacement.
+        with pytest.raises(
+            RuntimeError, match="Execution state attachment was not written"
+        ):
+            hcg_client.update_current_state(
+                lambda _: {"replacement": True},
+                source="executor",
+                execution_id=str(uuid4()),
+            )
+        after_missing_execution = readback(hcg_client, edge_id)
+        assert after_missing_execution == before
+
         replacement = {"red_block": {"location": "bin", "grasped": False}}
         valid = http_client.post(
             "/state", headers=auth_headers, json={"state": replacement}
@@ -113,6 +126,7 @@ def test_rejected_state_preserves_node_and_edges(
                     "after_validation": after_validation,
                     "after_failure": after_failure,
                     "after_link_failure": after_link_failure,
+                    "after_missing_execution": after_missing_execution,
                     "after_replacement": updated,
                     "accepted_api": before_api,
                     "rejected_api": after_api,
