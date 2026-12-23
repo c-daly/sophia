@@ -1,10 +1,10 @@
 # Sophia's Cliste dependency
 
 Sophia uses the installed `cliste-core` and `cliste-codecs` libraries behind its
-private cognition imports. Python 3.12, PyTorch and NumPy are normal runtime dependencies.
-The optional `ml` group adds Torchvision; the `otel` extra enables the SDK and
-OTLP exporter. The normal runtime can perform CPU operations even when the
-installed Linux PyTorch wheel also supports CUDA.
+internal cognition interface. Cliste uses PyTorch and NumPy for vector and memory
+operations. The ordinary installation and CI use the locked CPU tensor wheels.
+The optional `ml` group adds CPU Torchvision for model-backed development tests;
+the `otel` extra enables the SDK and OTLP exporter.
 
 ```bash
 poetry env use python3.12
@@ -14,7 +14,14 @@ poetry run python -m pip check
 poetry run python -c 'from sophia.cognition.learner import Learner; from cliste.core import Memory; assert Learner is Memory'
 ```
 
-The normal installation downloads the public [Cliste core and codecs 0.2.0 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.2.0)
+The GPU-capable ML deployment has its own dependency lock in `deployment/ml`.
+It resolves Sophia's package and the same Cliste and Foundry releases with CUDA
+Torch and Torchvision. Build that image with `SOPHIA_INSTALL_ML=1` or use a
+separate Poetry environment from `deployment/ml`. Pull request builds qualify
+the ordinary container. The ML container qualification is available through
+manual workflow dispatch.
+
+The normal installation downloads the public [Cliste core and codecs 0.3.0 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.3.0)
 and resolves [Foundry v0.7.5](https://github.com/c-daly/logos/releases/tag/v0.7.5)
 from its Git release tag. Poetry's lock records both wheel checksums and the
 resolved Foundry source commit. The Docker base is pinned to the corresponding

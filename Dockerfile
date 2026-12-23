@@ -10,19 +10,18 @@ WORKDIR /app/sophia
 # instead of the git-pinned version installed by poetry to site-packages.
 ENV PYTHONPATH=
 
-# Share the CUDA-capable runtime across both images and source-only rebuilds.
-COPY pyproject.toml poetry.lock ./
-RUN --mount=type=cache,target=/root/.cache/pypoetry,sharing=locked \
-    poetry install --only main --no-root --no-interaction --no-ansi
-
-# Only the ML image needs Torchvision.
+# Select the locked CPU runtime or the separately locked ML image dependencies.
 ARG SOPHIA_INSTALL_ML=0
+COPY pyproject.toml poetry.lock ./
+COPY README.md ./
+COPY deployment/ml/pyproject.toml deployment/ml/poetry.lock ./deployment/ml/
 RUN --mount=type=cache,target=/root/.cache/pypoetry,sharing=locked \
     if [ "$SOPHIA_INSTALL_ML" = "1" ]; then \
-      poetry install --only main,ml --no-root --no-interaction --no-ansi; \
+      poetry --directory deployment/ml install --only main --no-root --no-directory --no-interaction --no-ansi; \
+    else \
+      poetry install --only main --no-root --no-interaction --no-ansi; \
     fi
 
-COPY README.md ./
 COPY src/ ./src/
 RUN poetry install --only-root --no-interaction --no-ansi
 

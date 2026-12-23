@@ -12,6 +12,7 @@ on:
       - 'Dockerfile'
       - 'pyproject.toml'
       - 'poetry.lock'
+      - 'deployment/ml/**'
   release:
     types: [published]
   workflow_dispatch:

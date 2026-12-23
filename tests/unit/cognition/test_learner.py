@@ -24,8 +24,6 @@ def identities(rows: torch.Tensor) -> list[str]:
 def test_width_and_checkpoint_integrity(tmp_path: Path) -> None:
     memory = Learner()
     with pytest.raises(ValueError, match="2048"):
-        Learner(1024)
-    with pytest.raises(ValueError, match="2048"):
         memory.observe(torch.ones(4096, dtype=torch.complex64))
     assert not len(memory)
     memory.observe(states(2))

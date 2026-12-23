@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tomllib
 
+from packaging.markers import Marker
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 import pytest
@@ -53,16 +54,57 @@ def test_worker_and_api_requirements_do_not_depend_on_dev_tools() -> None:
 
 def test_runtime_dependencies_keep_vision_optional() -> None:
     lock = tomllib.loads((ROOT / "poetry.lock").read_text())
-    packages = {entry["name"]: entry for entry in lock["package"]}
-    for name in ("torch", "numpy", "nvidia-cuda-runtime-cu12"):
-        assert "main" in packages[name]["groups"]
-        assert not packages[name]["optional"]
-    assert "nvidia-cuda-runtime-cu12" in packages["torch"]["dependencies"]
-    assert packages["torchvision"]["groups"] == ["ml"]
+    packages = lock["package"]
     dependencies = _runtime_requirements()
-    for name in ("torch", "numpy"):
-        assert packages[name]["version"] in dependencies[name].specifier
+    for entry in packages:
+        name = entry["name"]
+        assert not name.startswith("nvidia-") and name != "triton"
+        if name in ("torch", "numpy"):
+            assert "main" in entry["groups"] and not entry["optional"]
+            assert entry["version"] in dependencies[name].specifier
+        if name == "torchvision":
+            assert entry["groups"] == ["ml"]
     assert "torchvision" not in dependencies
+
+    ml_lock = tomllib.loads((ROOT / "deployment/ml/poetry.lock").read_text())
+    ml_packages = {entry["name"]: entry for entry in ml_lock["package"]}
+    assert "nvidia-cuda-runtime-cu12" in ml_packages["torch"]["dependencies"]
+    assert "torchvision" in ml_packages
+    assert ml_packages["sophia"]["source"]["url"] == "../.."
+    for name in ("cliste-core", "cliste-codecs", "logos-foundry"):
+        (entry,) = [package for package in packages if package["name"] == name]
+        assert ml_packages[name]["version"] == entry["version"]
+        assert ml_packages[name]["source"] == entry["source"]
+
+
+@pytest.mark.parametrize(
+    ("platform_system", "wheel_platform"),
+    [
+        ("Linux", "manylinux_2_28_x86_64"),
+        ("Windows", "win_amd64"),
+        ("Darwin", "macosx_11_0_arm64"),
+    ],
+)
+def test_cpu_lock_selects_compatible_tensor_wheels(
+    platform_system: str, wheel_platform: str
+) -> None:
+    lock = tomllib.loads((ROOT / "poetry.lock").read_text())
+    for name in ("torch", "torchvision"):
+        (package,) = [
+            entry
+            for entry in lock["package"]
+            if entry["name"] == name
+            and Marker(entry["markers"]).evaluate({"platform_system": platform_system})
+        ]
+        assert any(
+            "cp312" in entry["file"] and entry["file"].endswith(f"{wheel_platform}.whl")
+            for entry in package["files"]
+        )
+        if platform_system == "Darwin":
+            assert package["source"]["type"] == "url"
+            assert package["source"]["url"].endswith(f"{wheel_platform}.whl")
+        else:
+            assert package["source"]["reference"] == "pytorch-cpu"
 
 
 def test_foundry_source_matches_package_metadata() -> None:
