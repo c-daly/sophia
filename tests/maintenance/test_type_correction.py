@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
 from uuid import NAMESPACE_DNS, uuid5
+
+import pytest
 
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.type_correction_handler import (
@@ -14,10 +17,14 @@ from sophia.maintenance.type_correction_handler import (
 _ENTITY_UUID = str(uuid5(NAMESPACE_DNS, "logos.hcg.type.entity"))
 
 
+def _parent_uuid(name):
+    return str(uuid5(NAMESPACE_DNS, f"logos.hcg.type.{name}"))
+
+
 class FakeHCG:
     """Minimal in-memory HCG: content nodes + reified edges, recording retypes."""
 
-    def __init__(self, nodes, edges):
+    def __init__(self, nodes, edges, memberships=None):
         # nodes: list of {uuid, type, ...}; edges: list of {id, source, target, relation}
         self.nodes = {n["uuid"]: dict(n) for n in nodes}
         self.edges = list(edges)
@@ -30,6 +37,22 @@ class FakeHCG:
             "type": "type_definition",
             "name": "entity",
         }
+        # Set graph membership independently of the content node's cache.
+        for member, parent_name in (memberships or {}).items():
+            parent = _parent_uuid(parent_name)
+            self.nodes[parent] = {
+                "uuid": parent,
+                "name": parent_name,
+                "type": "type_definition",
+            }
+            self.edges.append(
+                {
+                    "id": f"membership-{member}",
+                    "source": member,
+                    "target": parent,
+                    "relation": "IS_A",
+                }
+            )
 
     def list_all_nodes(self, node_type=None):
         return [
@@ -103,6 +126,14 @@ def _run(hcg):
     build_type_correction_handler(config=MaintenanceConfig(), hcg=hcg)()
 
 
+def _parents(hcg, member):
+    return [
+        edge["target"]
+        for edge in hcg.edges
+        if edge["source"] == member and edge["relation"] == "IS_A"
+    ]
+
+
 def test_evicts_part_from_its_same_type_whole():
     """tusk PART_OF narwhal, both in `marine_mammal` -> tusk is evicted, narwhal stays."""
     hcg = FakeHCG(
@@ -114,6 +145,11 @@ def test_evicts_part_from_its_same_type_whole():
         edges=[
             {"id": "r1", "source": "tusk", "target": "narwhal", "relation": "PART_OF"}
         ],
+        memberships={
+            "narwhal": "marine_mammal",
+            "tusk": "marine_mammal",
+            "dolphin": "marine_mammal",
+        },
     )
     _run(hcg)
     # the part (source of PART_OF) returns to the junk-drawer: its single upward
@@ -127,10 +163,8 @@ def test_evicts_part_from_its_same_type_whole():
     # the whole, and an unrelated peer, are untouched (no eviction edge)
     assert hcg.nodes["narwhal"]["type"] == "marine_mammal"
     assert hcg.nodes["dolphin"]["type"] == "marine_mammal"
-    assert not any(
-        e["source"] in {"narwhal", "dolphin"} and e["relation"] == "IS_A"
-        for e in hcg.edges
-    )
+    assert _parents(hcg, "narwhal") == [_parent_uuid("marine_mammal")]
+    assert _parents(hcg, "dolphin") == [_parent_uuid("marine_mammal")]
 
 
 def test_evicts_product_target_for_production_relation():
@@ -140,6 +174,7 @@ def test_evicts_product_target_for_production_relation():
         edges=[
             {"id": "r1", "source": "oak", "target": "acorn", "relation": "PRODUCES"}
         ],
+        memberships={"oak": "flora", "acorn": "flora"},
     )
     _run(hcg)
     # the product (target of PRODUCES) is evicted: its IS_A edge now points at the
@@ -151,7 +186,7 @@ def test_evicts_product_target_for_production_relation():
         for e in hcg.edges
     )
     assert hcg.nodes["oak"]["type"] == "flora"  # the producer stays
-    assert not any(e["source"] == "oak" and e["relation"] == "IS_A" for e in hcg.edges)
+    assert _parents(hcg, "oak") == [_parent_uuid("flora")]
 
 
 def test_no_eviction_across_different_types():
@@ -164,6 +199,7 @@ def test_no_eviction_across_different_types():
         edges=[
             {"id": "r1", "source": "tusk", "target": "narwhal", "relation": "PART_OF"}
         ],
+        memberships={"tusk": "animal_part", "narwhal": "marine_mammal"},
     )
     _run(hcg)
     assert hcg.writes == []  # no eviction edge written
@@ -175,6 +211,7 @@ def test_no_eviction_for_base_types():
     hcg = FakeHCG(
         nodes=[{"uuid": "a", "type": "entity"}, {"uuid": "b", "type": "entity"}],
         edges=[{"id": "r1", "source": "a", "target": "b", "relation": "PART_OF"}],
+        memberships={"a": "entity", "b": "entity"},
     )
     _run(hcg)
     assert hcg.writes == []  # no eviction edge written
@@ -189,6 +226,7 @@ def test_no_eviction_for_underscore_cognition_root():
             {"uuid": "b", "type": "_cognition"},
         ],
         edges=[{"id": "r1", "source": "a", "target": "b", "relation": "PART_OF"}],
+        memberships={"a": "_cognition", "b": "_cognition"},
     )
     _run(hcg)
     assert hcg.writes == []  # no eviction edge written
@@ -202,3 +240,126 @@ def test_taxonomic_isa_edge_is_not_a_correction():
     )
     _run(hcg)
     assert hcg.writes == []  # no eviction edge written
+
+
+@pytest.mark.parametrize(
+    ("cached_types", "actual_parents", "expected"),
+    [
+        (("alpha", "alpha"), ("beta", "alpha"), "beta"),
+        (("alpha", "beta"), ("alpha", "alpha"), "entity"),
+    ],
+)
+def test_actual_membership_controls_correction(cached_types, actual_parents, expected):
+    relation = {"id": "r1", "source": "part", "target": "whole", "relation": "PART_OF"}
+    hcg = FakeHCG(
+        nodes=[
+            {"uuid": "part", "type": cached_types[0]},
+            {"uuid": "whole", "type": cached_types[1]},
+        ],
+        edges=[relation],
+        memberships={"part": actual_parents[0], "whole": actual_parents[1]},
+    )
+    _run(hcg)
+    assert _parents(hcg, "part") == [_parent_uuid(expected)]
+    assert _parents(hcg, "whole") == [_parent_uuid(actual_parents[1])]
+    assert relation in hcg.edges
+
+
+def test_missing_or_ambiguous_membership_cannot_establish_co_membership():
+    hcg = FakeHCG(
+        nodes=[
+            {"uuid": "a", "type": "alpha"},
+            {"uuid": "b", "type": "alpha"},
+            {"uuid": "c", "type": "alpha"},
+        ],
+        edges=[
+            {"id": "r1", "source": "a", "target": "b", "relation": "PART_OF"},
+            {"id": "r2", "source": "c", "target": "b", "relation": "PART_OF"},
+        ],
+        memberships={"a": "alpha", "b": "alpha"},
+    )
+    hcg.edges.append(
+        {"id": "ambiguous", "source": "a", "target": _ENTITY_UUID, "relation": "IS_A"}
+    )
+    _run(hcg)
+    assert hcg.writes == []
+
+
+def test_unchanged_second_pass_does_not_report_eviction():
+    hcg = FakeHCG(
+        nodes=[{"uuid": "a", "type": "alpha"}, {"uuid": "b", "type": "alpha"}],
+        edges=[{"id": "r1", "source": "a", "target": "b", "relation": "PART_OF"}],
+        memberships={"a": "alpha", "b": "alpha"},
+    )
+    with patch("sophia.maintenance.type_correction_handler.logger.info") as log:
+        _run(hcg)
+        assert log.call_count == 2
+        log.reset_mock()
+        after = list(hcg.edges)
+        writes = list(hcg.writes)
+        _run(hcg)
+        log.assert_not_called()
+    assert hcg.edges == after
+    assert hcg.writes == writes
+
+
+def test_unobserved_placement_does_not_report_eviction():
+    hcg = FakeHCG(
+        nodes=[{"uuid": "a", "type": "alpha"}, {"uuid": "b", "type": "alpha"}],
+        edges=[{"id": "r1", "source": "a", "target": "b", "relation": "PART_OF"}],
+        memberships={"a": "alpha", "b": "alpha"},
+    )
+    with (
+        patch("sophia.maintenance.placement.reparent") as reparent,
+        patch("sophia.maintenance.type_correction_handler.logger.info") as log,
+    ):
+        _run(hcg)
+        reparent.assert_called_once()
+        log.assert_not_called()
+    assert _parents(hcg, "a") == [_parent_uuid("alpha")]
+
+
+def test_candidate_with_changed_peer_membership_is_revalidated():
+    hcg = FakeHCG(
+        nodes=[{"uuid": "a", "type": "alpha"}, {"uuid": "b", "type": "alpha"}],
+        edges=[{"id": "r1", "source": "a", "target": "b", "relation": "PART_OF"}],
+        memberships={"a": "alpha", "b": "alpha"},
+    )
+    get_nodes_batch = hcg.get_nodes_batch
+
+    def changed_membership(uuids):
+        for edge in hcg.edges:
+            if edge["id"] == "membership-b":
+                edge["target"] = _ENTITY_UUID
+        return get_nodes_batch(uuids)
+
+    with patch.object(hcg, "get_nodes_batch", side_effect=changed_membership):
+        _run(hcg)
+    assert _parents(hcg, "a") == [_parent_uuid("alpha")]
+    assert hcg.writes == []
+
+
+@pytest.mark.parametrize("remove", [True, False])
+def test_candidate_with_changed_structural_evidence_is_revalidated(remove):
+    relation = {"id": "r1", "source": "a", "target": "b", "relation": "PART_OF"}
+    hcg = FakeHCG(
+        nodes=[{"uuid": "a", "type": "alpha"}, {"uuid": "b", "type": "alpha"}],
+        edges=[relation],
+        memberships={"a": "alpha", "b": "alpha"},
+    )
+    get_nodes_batch = hcg.get_nodes_batch
+
+    def changed_relation(uuids):
+        if remove:
+            hcg.edges = [edge for edge in hcg.edges if edge["id"] != "r1"]
+        else:
+            hcg.edges = [
+                dict(edge, relation="RELATED_TO") if edge["id"] == "r1" else edge
+                for edge in hcg.edges
+            ]
+        return get_nodes_batch(uuids)
+
+    with patch.object(hcg, "get_nodes_batch", side_effect=changed_relation):
+        _run(hcg)
+    assert _parents(hcg, "a") == [_parent_uuid("alpha")]
+    assert hcg.writes == []
