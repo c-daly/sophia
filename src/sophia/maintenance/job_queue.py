@@ -22,6 +22,16 @@ PRIORITY_ORDER = [
     PRIORITY_KEYS["low"],
 ]
 
+# BRPOP with timeout 0 blocks indefinitely. An atomic ordered RPOP retains
+# priority and FIFO semantics without waiting for a producer on an empty list.
+_POP_NOWAIT = """
+for _, key in ipairs(KEYS) do
+    local value = redis.call('RPOP', key)
+    if value then return value end
+end
+return false
+"""
+
 
 @dataclass
 class MaintenanceJob:
@@ -110,14 +120,18 @@ class MaintenanceQueue:
         brpop returns from the first non-empty list.
 
         Args:
-            timeout: Seconds to wait for a job.
+            timeout: Seconds to wait for a job, or zero for a nonblocking pop.
 
         Returns:
             MaintenanceJob or None on timeout.
         """
-        result = self.redis.brpop(PRIORITY_ORDER, timeout=timeout)
-        if result:
-            data: dict = json.loads(result[1])
+        if timeout == 0:
+            value = self.redis.eval(_POP_NOWAIT, len(PRIORITY_ORDER), *PRIORITY_ORDER)
+        else:
+            result = self.redis.brpop(PRIORITY_ORDER, timeout=timeout)
+            value = result[1] if result else None
+        if value:
+            data: dict = json.loads(value)
             return MaintenanceJob(**data)
         return None
 

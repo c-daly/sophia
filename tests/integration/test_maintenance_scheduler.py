@@ -11,11 +11,19 @@ enqueue out from under them, making pending_count assertions flaky.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
 import redis as redis_lib
+from logos_config import RedisConfig
+from logos_events import EventBus
 
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.job_queue import MaintenanceQueue, PRIORITY_ORDER
@@ -326,3 +334,156 @@ class TestMaintenanceSchedulerIntegration:
         assert job3.priority == "low"
 
         assert queue.pending_count() == 0
+
+    @pytest.mark.parametrize("mode", ["idle", "delayed-listener", "pending"])
+    def test_shutdown_is_bounded_in_external_process(self, mode: str) -> None:
+        """A blocking Redis call can defeat any in-loop asyncio deadline."""
+        source = Path(__file__).resolve().parents[2] / "src"
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = os.pathsep.join(
+            (str(source), environment.get("PYTHONPATH", ""))
+        )
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), mode],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+async def _exercise_shutdown(mode: str) -> None:
+    """Actual Redis and EventBus, with controlled independent handler effects."""
+    redis = redis_lib.from_url(TEST_REDIS_URL, decode_responses=True)
+    connection = redis.connection_pool.connection_kwargs
+    config = RedisConfig(
+        host=connection["host"],
+        port=connection["port"],
+        db=connection.get("db", 0),
+        password=connection.get("password"),
+    )
+    queue = MaintenanceQueue(redis)
+    bus = EventBus(config)
+    invoked: list[str] = []
+    effects: list[str] = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    callback_entered = threading.Event()
+
+    async def handler(case: str) -> None:
+        invoked.append(case)
+        if case == "inflight":
+            entered.set()
+            await release.wait()
+        if case == "retry":
+            raise RuntimeError("controlled retry")
+        if case == "high-first":
+            queue.enqueue("work", "high", {"case": "late"})
+        effects.append(case)
+
+    def delayed_callback(event: dict) -> None:
+        callback_entered.set()
+        # The listener join outlasts the dispatch loop's one-second BRPOP.
+        time.sleep(2.5)
+
+    async def until(predicate, timeout=4):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            await asyncio.sleep(0.02)
+        raise AssertionError("shutdown probe never reached its expected state")
+
+    def blocked() -> bool:
+        return any(
+            client["cmd"] == "brpop"
+            and "b" in client["flags"]
+            and str(client["db"]) == str(config.db)
+            for client in redis.client_list()
+        )
+
+    scheduler = MaintenanceScheduler(
+        queue,
+        bus,
+        MaintenanceConfig(
+            periodic_enabled=False, rollup_enabled=False, max_concurrent_jobs=1
+        ),
+        {"work": handler},
+    )
+    if mode == "delayed-listener":
+        bus.subscribe("logos:test:maintenance-stop", delayed_callback)
+    queue.enqueue(
+        "work", params={"case": "inflight" if mode == "pending" else "before"}
+    )
+    start = asyncio.create_task(scheduler.start())
+    try:
+        if mode == "pending":
+            await asyncio.wait_for(entered.wait(), 4)
+        else:
+            await until(lambda: effects == ["before"])
+        await until(blocked)
+        if mode == "delayed-listener":
+            publisher = EventBus(config)
+            try:
+                publisher.publish("logos:test:maintenance-stop", {"source": "test"})
+                await until(callback_entered.is_set)
+            finally:
+                publisher.close()
+        stop = asyncio.create_task(scheduler.stop())
+        if mode == "pending":
+            # The acquired handler is still in progress. Admit a pending batch
+            # after the final normal pop, before permitting the handler to end.
+            await until(
+                lambda: scheduler._dispatch_task is not None
+                and scheduler._dispatch_task.done()
+            )
+            assert not stop.done()
+            for case, priority in (
+                ("low", "low"),
+                ("normal", "normal"),
+                ("high-first", "high"),
+                ("retry", "high"),
+            ):
+                queue.enqueue("work", priority, {"case": case})
+            release.set()
+        await stop
+        # The API cancels the scheduler task after draining, so retain that
+        # exact lifecycle ordering for both the idle and delayed cases.
+        start.cancel()
+        try:
+            await start
+        except asyncio.CancelledError:
+            pass
+        assert not scheduler._job_tasks
+        if mode == "pending":
+            assert invoked == ["inflight", "high-first", "retry", "normal", "low"]
+            assert effects == ["inflight", "high-first", "normal", "low"]
+            remaining = [
+                json.loads(value)
+                for value in redis.lrange(MaintenanceQueue.QUEUE_KEY_HIGH, 0, -1)
+            ]
+            assert {
+                value["params"]["case"]: value["attempts"] for value in remaining
+            } == {
+                "late": 0,
+                "retry": 1,
+            }
+            assert queue.pending_count() == 2
+            late = queue.dequeue(timeout=0)
+            retry = queue.dequeue(timeout=0)
+            assert late is not None and late.params == {"case": "late"}
+            assert retry is not None and retry.params == {"case": "retry"}
+        else:
+            assert invoked == effects == ["before"]
+        assert queue.pending_count() == 0
+        assert queue.dequeue(timeout=0) is None
+        assert redis.llen(MaintenanceQueue.FAILED_KEY) == 0
+    finally:
+        release.set()
+        bus.close(timeout=0.0)
+        redis.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(_exercise_shutdown(sys.argv[1]))
