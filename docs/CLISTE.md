@@ -14,7 +14,7 @@ poetry run python -m pip check
 poetry run python -c 'from sophia.cognition.learner import Learner; from cliste.core import Memory; assert Learner is Memory'
 ```
 
-The normal installation downloads the public [Cliste core and codecs 0.2.0 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.2.0)
+The normal installation downloads the public [Cliste core and codecs 0.3.0 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.3.0)
 and resolves [Foundry v0.7.5](https://github.com/c-daly/logos/releases/tag/v0.7.5)
 from its Git release tag. Poetry's lock records both wheel checksums and the
 resolved Foundry source commit. The Docker base is pinned to the corresponding
