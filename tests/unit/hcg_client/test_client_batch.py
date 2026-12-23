@@ -96,6 +96,31 @@ def test_get_nodes_batch_empty_input(client: HCGClient) -> None:
     assert result == []
 
 
+def test_unique_membership_lookup_is_complete_for_requested_nodes(
+    monkeypatch: pytest.MonkeyPatch, client: HCGClient
+) -> None:
+    mock_read = MagicMock(
+        return_value=[
+            {"source": "unique", "target": "parent"},
+            {"source": "multiple", "target": "parent"},
+            {"source": "multiple", "target": "other"},
+            {"source": "inconsistent", "target": None},
+        ]
+    )
+    monkeypatch.setattr(client, "_execute_read", mock_read)
+    assert client.get_unique_is_a_parents([]) == {}
+    assert client.get_unique_is_a_parents(
+        ["unique", "multiple", "unique", "missing", "inconsistent"]
+    ) == {"unique": "parent"}
+    mock_read.assert_called_once()
+    query, params = mock_read.call_args.args
+    assert "UNWIND $uuids" in query
+    assert "[:FROM]" in query and "[:TO]" in query
+    assert "edge.relation = 'IS_A'" in query
+    assert "LIMIT" not in query
+    assert params["uuids"] == ["inconsistent", "missing", "multiple", "unique"]
+
+
 # --- find_nodes_by_names tests ---
 
 

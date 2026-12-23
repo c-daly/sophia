@@ -37,7 +37,7 @@ class FakeHCG:
             "type": "type_definition",
             "name": "entity",
         }
-        # Set graph membership independently of the content node's cache.
+        # Set graph membership independently of the content node's base type.
         for member, parent_name in (memberships or {}).items():
             parent = _parent_uuid(parent_name)
             self.nodes[parent] = {
@@ -77,6 +77,14 @@ class FakeHCG:
 
     def get_nodes_batch(self, uuids):
         return [self.nodes[u] for u in uuids if u in self.nodes]
+
+    def get_unique_is_a_parents(self, uuids):
+        result = {}
+        for child in uuids:
+            parents = _parents(self, child)
+            if len(parents) == 1:
+                result[child] = parents[0]
+        return result
 
     def update_node(self, uuid, properties=None):
         self.nodes.setdefault(uuid, {"uuid": uuid}).update(properties or {})
@@ -243,18 +251,18 @@ def test_taxonomic_isa_edge_is_not_a_correction():
 
 
 @pytest.mark.parametrize(
-    ("cached_types", "actual_parents", "expected"),
+    ("node_types", "actual_parents", "expected"),
     [
         (("alpha", "alpha"), ("beta", "alpha"), "beta"),
         (("alpha", "beta"), ("alpha", "alpha"), "entity"),
     ],
 )
-def test_actual_membership_controls_correction(cached_types, actual_parents, expected):
+def test_actual_membership_controls_correction(node_types, actual_parents, expected):
     relation = {"id": "r1", "source": "part", "target": "whole", "relation": "PART_OF"}
     hcg = FakeHCG(
         nodes=[
-            {"uuid": "part", "type": cached_types[0]},
-            {"uuid": "whole", "type": cached_types[1]},
+            {"uuid": "part", "type": node_types[0]},
+            {"uuid": "whole", "type": node_types[1]},
         ],
         edges=[relation],
         memberships={"part": actual_parents[0], "whole": actual_parents[1]},
@@ -262,6 +270,39 @@ def test_actual_membership_controls_correction(cached_types, actual_parents, exp
     _run(hcg)
     assert _parents(hcg, "part") == [_parent_uuid(expected)]
     assert _parents(hcg, "whole") == [_parent_uuid(actual_parents[1])]
+    assert relation in hcg.edges
+
+
+@pytest.mark.parametrize(
+    ("part_parent", "expected"),
+    [("alpha", "entity"), ("beta", "beta")],
+)
+def test_same_base_type_does_not_establish_same_refined_type(part_parent, expected):
+    hcg = FakeHCG(
+        nodes=[{"uuid": "part", "type": "entity"}, {"uuid": "whole", "type": "entity"}],
+        edges=[
+            {"id": "r1", "source": "part", "target": "whole", "relation": "PART_OF"}
+        ],
+        memberships={"part": part_parent, "whole": "alpha"},
+    )
+    _run(hcg)
+    assert _parents(hcg, "part") == [_parent_uuid(expected)]
+    assert _parents(hcg, "whole") == [_parent_uuid("alpha")]
+    assert hcg.nodes["part"]["type"] == hcg.nodes["whole"]["type"] == "entity"
+
+
+def test_membership_is_independent_of_bounded_relation_scan():
+    relation = {"id": "r1", "source": "a", "target": "b", "relation": "PART_OF"}
+    hcg = FakeHCG(
+        nodes=[{"uuid": "a", "type": "alpha"}, {"uuid": "b", "type": "alpha"}],
+        edges=[relation],
+        memberships={"a": "alpha", "b": "alpha"},
+    )
+    # A limited relation scan may contain neither of the two membership edges.
+    with patch.object(hcg, "list_all_edges", return_value=[relation]):
+        _run(hcg)
+    assert _parents(hcg, "a") == [_ENTITY_UUID]
+    assert _parents(hcg, "b") == [_parent_uuid("alpha")]
     assert relation in hcg.edges
 
 
