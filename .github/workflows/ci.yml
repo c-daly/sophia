@@ -69,7 +69,9 @@ jobs:
         export CUDA_VISIBLE_DEVICES=""
         sophia_experience_test_target
         poetry check --lock --strict
+        poetry --directory deployment/ml check --lock --strict
         poetry run python -m pip check
+        poetry run python -c 'from importlib.metadata import distributions; import torch; names = {d.metadata["Name"].lower() for d in distributions()}; assert torch.version.cuda is None; assert not ({"torchvision", "triton"} & names or any(n.startswith("nvidia-") for n in names))'
         poetry run pytest tests/unit/cognition tests/unit/test_distribution.py -v -r sS
       # Run the remaining baseline suite without optional ML-specific tests.
       pytest_command: 'pytest tests/ -v --cov=sophia --cov-report=term --cov-report=xml --cov-fail-under=50 -m "not requires_torch" -r sS'

@@ -7,7 +7,14 @@ on:
       - 'Dockerfile'
       - 'pyproject.toml'
       - 'poetry.lock'
+      - 'deployment/ml/**'
       - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      install_ml:
+        description: 'Also qualify the optional ML container'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        install_ml: ['0', '1']
+        install_ml: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.install_ml && '["0","1"]' || '["0"]') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -43,6 +50,9 @@ jobs:
         run: |
           docker run --rm --entrypoint python sophia-qualification:ml-${{ matrix.install_ml }} -m pip check
           docker run --rm -e CUDA_VISIBLE_DEVICES= --entrypoint python sophia-qualification:ml-${{ matrix.install_ml }} -c 'import sophia.api.app; import sophia.feedback.proposal_worker; import torch; from cliste.core import Memory; from sophia.cognition.learner import Learner; assert Learner is Memory; assert torch.ones(5).sum().item() == 5'
+      - name: Verify ordinary container excludes ML dependencies
+        if: matrix.install_ml == '0'
+        run: docker run --rm --entrypoint python sophia-qualification:ml-0 -c 'from importlib.metadata import distributions; import torch; names = {d.metadata["Name"].lower() for d in distributions()}; assert torch.version.cuda is None; assert not ({"torchvision", "triton"} & names or any(n.startswith("nvidia-") for n in names))'
       - name: Verify optional Torchvision runtime
         if: matrix.install_ml == '1'
         run: docker run --rm --entrypoint python sophia-qualification:ml-1 -c 'import torch; from torchvision.ops import nms; assert nms(torch.tensor([[0.,0.,1.,1.]]), torch.tensor([1.]), 0.5).tolist() == [0]'

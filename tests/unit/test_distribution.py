@@ -53,16 +53,29 @@ def test_worker_and_api_requirements_do_not_depend_on_dev_tools() -> None:
 
 def test_runtime_dependencies_keep_vision_optional() -> None:
     lock = tomllib.loads((ROOT / "poetry.lock").read_text())
-    packages = {entry["name"]: entry for entry in lock["package"]}
-    for name in ("torch", "numpy", "nvidia-cuda-runtime-cu12"):
-        assert "main" in packages[name]["groups"]
-        assert not packages[name]["optional"]
-    assert "nvidia-cuda-runtime-cu12" in packages["torch"]["dependencies"]
-    assert packages["torchvision"]["groups"] == ["ml"]
+    packages = lock["package"]
     dependencies = _runtime_requirements()
-    for name in ("torch", "numpy"):
-        assert packages[name]["version"] in dependencies[name].specifier
+    for entry in packages:
+        name = entry["name"]
+        assert not name.startswith("nvidia-") and name != "triton"
+        if name in ("torch", "numpy"):
+            assert "main" in entry["groups"] and not entry["optional"]
+            assert entry["version"] in dependencies[name].specifier
+        if name in ("torch", "torchvision"):
+            assert entry["source"]["reference"] == "pytorch-cpu"
+        if name == "torchvision":
+            assert entry["groups"] == ["ml"]
     assert "torchvision" not in dependencies
+
+    ml_lock = tomllib.loads((ROOT / "deployment/ml/poetry.lock").read_text())
+    ml_packages = {entry["name"]: entry for entry in ml_lock["package"]}
+    assert "nvidia-cuda-runtime-cu12" in ml_packages["torch"]["dependencies"]
+    assert "torchvision" in ml_packages
+    assert ml_packages["sophia"]["source"]["url"] == "../.."
+    for name in ("cliste-core", "cliste-codecs", "logos-foundry"):
+        (entry,) = [package for package in packages if package["name"] == name]
+        assert ml_packages[name]["version"] == entry["version"]
+        assert ml_packages[name]["source"] == entry["source"]
 
 
 def test_foundry_source_matches_package_metadata() -> None:
