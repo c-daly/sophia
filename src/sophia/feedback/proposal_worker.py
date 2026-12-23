@@ -15,7 +15,7 @@ from logos_observability.cognition import (
     EvidenceReference,
 )
 
-from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
+from sophia.operational_inspection import OperationalInspectionRecorder
 from sophia.feedback.proposal_queue import Claim, ProposalQueue
 from sophia.ingestion.delivery_errors import InvalidDelivery
 

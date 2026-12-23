@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from logos_observability.cognition import CognitiveCorrelation, MaintenanceDetail
 
-from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
+from sophia.operational_inspection import OperationalInspectionRecorder
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.emergence_handler import ONTOLOGY_CHANGED_CHANNEL
 from sophia.maintenance.job_queue import MaintenanceJob, MaintenanceQueue

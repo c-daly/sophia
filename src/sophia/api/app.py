@@ -439,7 +439,7 @@ async def _service_lifespan(
         )
         logger.info("CWM persistence service initialized")
 
-        from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
+        from sophia.operational_inspection import OperationalInspectionRecorder
 
         life_id = get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia") or "sophia"
         operational_recorder = OperationalInspectionRecorder(life_id)

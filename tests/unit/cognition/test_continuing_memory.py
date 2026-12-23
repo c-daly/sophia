@@ -25,7 +25,7 @@ from sophia.cognition.experience_store import (
     OwnershipError,
     StoreState,
 )
-from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
+from sophia.operational_inspection import OperationalInspectionRecorder
 
 pytestmark = pytest.mark.unit
 

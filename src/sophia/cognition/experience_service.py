@@ -19,7 +19,7 @@ from sophia.cognition.experience import (
     ExperienceEncoder,
 )
 from sophia.cognition.experience_store import Neo4jExperienceStore, OwnershipError
-from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
+from sophia.operational_inspection import OperationalInspectionRecorder
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")

@@ -9,7 +9,7 @@ import pytest
 from sophia.api.app import create_app
 from sophia.cognition.experience_store import JournalReadPage, JournalScopePage
 from sophia.cognition.inspection import CognitiveInspector
-from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
+from sophia.operational_inspection import OperationalInspectionRecorder
 
 
 pytestmark = pytest.mark.unit

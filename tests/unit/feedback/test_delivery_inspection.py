@@ -7,7 +7,7 @@ import pytest
 from logos_observability.cognition import CognitiveCorrelation, DeliveryDetail
 
 from sophia.cognition.experience import AdmissionReceipt, ExperienceKind
-from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
+from sophia.operational_inspection import OperationalInspectionRecorder
 from sophia.feedback.proposal_queue import Claim, ProposalQueue
 from sophia.feedback.proposal_worker import ProposalWorker
 from sophia.ingestion.conversation_delivery import ConversationDelivery, DeliveryOutcome

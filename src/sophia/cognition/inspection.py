@@ -34,7 +34,7 @@ from sophia.cognition.experience_store import (
     Neo4jExperienceStore,
     OwnershipError,
 )
-from sophia.feedback.delivery_inspection import OperationalInspectionRecorder
+from sophia.operational_inspection import OperationalInspectionRecorder
 from sophia.ingestion.association_store import (
     AssociationDeliveryPlan,
     StoredAssociationPlan,
