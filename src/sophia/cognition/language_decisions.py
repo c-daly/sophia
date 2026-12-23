@@ -212,6 +212,41 @@ class LanguageDecisionPublisher:
             raise CorruptExperienceStore("retained experience disagrees with journal")
         return decoded.experience, receipt
 
+    def read_occurrence(
+        self, event_id: str
+    ) -> tuple[Experience, AdmissionReceipt] | None:
+        """Read an actual committed occurrence in this publisher's continuing life."""
+        life_id = self._experiences.life_id
+        entry = self._journal.inspect_entry(life_id, event_id)
+        return None if entry is None else self._readback(life_id, entry)
+
+    def read_decision(self, decision_id: str) -> LanguageDecision | None:
+        """Recover the exact previously selected meaning before attempting a retry."""
+        retained = self.read_occurrence(decision_id)
+        if retained is None:
+            return None
+        experience, _ = retained
+        content = experience.content
+        if (
+            experience.kind != ExperienceKind.INFERENCE
+            or experience.source != "sophia"
+            or experience.role != "language_decision"
+            or not isinstance(content, dict)
+            or content.get("kind") != "language_decision"
+        ):
+            raise LanguageDecisionConflict(
+                "retained identity is not a language decision"
+            )
+        decision = LanguageDecision.model_validate_json(
+            canonical_json(content.get("decision"))
+        )
+        if (
+            content.get("decision_digest") != decision.digest()
+            or self._decision_experience(decision) != experience
+        ):
+            raise CorruptExperienceStore("retained language decision is inconsistent")
+        return decision
+
     def _verify_origin_and_support(self, decision: LanguageDecision) -> None:
         # The basis must be a real, completed journal sequence, not a supplied
         # future watermark that could make subsequent evidence look eligible.

@@ -62,6 +62,11 @@ def _event_id(stage: str, proposal_id: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"sophia:{stage}:{proposal_id}"))
 
 
+def association_query_event_id(proposal_id: str) -> str:
+    """Identity of the retained query outcome associated with a proposal."""
+    return _event_id("association-query", proposal_id)
+
+
 class AssociationDelivery:
     """Prepare one immutable decision and commit its separate occurrences.
 
@@ -234,7 +239,7 @@ class AssociationDelivery:
         self._experiences.admit(
             Experience(
                 life_id=graph_annotation.life_id,
-                event_id=_event_id("association-query", proposal_id),
+                event_id=association_query_event_id(proposal_id),
                 conversation_id=graph_annotation.conversation_id,
                 request_id=graph_annotation.request_id,
                 kind=(

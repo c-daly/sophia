@@ -607,10 +607,45 @@ async def _service_lifespan(
             _hcg_client.database,
             owned_transaction=experiences.run_owned_transaction,
         )
+        language_selection = None
+        if (
+            get_env_value("SOPHIA_LANGUAGE_DECISIONS_ENABLED", default="false")
+            or "false"
+        ).strip().lower() in {"1", "true", "yes", "on"}:
+            from redis import Redis
+
+            from sophia.cognition.directed_relation_selection import (
+                DirectedRelationSelector,
+            )
+            from sophia.cognition.language_decisions import LanguageDecisionPublisher
+            from sophia.ingestion.language_selection import LanguageSelection
+
+            decision_journal = Neo4jExperienceStore(
+                _hcg_client.driver, _hcg_client.database
+            )
+            decision_cache = Redis.from_url(
+                feedback_config.redis.url,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
+            resources.callback(decision_cache.close)
+            relation_selector = DirectedRelationSelector(
+                _hcg_client.driver, _hcg_client.database, experiences, decision_journal
+            )
+            language_selection = LanguageSelection(
+                LanguageDecisionPublisher(
+                    experiences,
+                    decision_journal,
+                    decision_cache,
+                    graph_verifier=relation_selector.verify_graph_evidence,
+                ),
+                relation_selector,
+            )
         app.state.delivery_coordinator = ConversationDeliveryCoordinator(
             experiences,
             _proposal_processor,
             AssociationDelivery(experiences, binding_registry, association_plans),
+            language_selection,
         )
 
     # Raw experience admission remains possible when graph processing is unavailable.

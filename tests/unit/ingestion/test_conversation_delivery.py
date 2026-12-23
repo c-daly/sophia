@@ -11,6 +11,7 @@ from sophia.api.models import HermesProposalRequest, ProposedEdge
 from sophia.cognition.experience import AdmissionReceipt, ExperienceKind
 from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.experience_store import JournalConflictError
+from sophia.cognition.language_decisions import InvalidLanguageDecision
 from sophia.feedback.proposal_queue import Claim, ProposalQueue
 from sophia.feedback.proposal_worker import ProposalWorker
 from sophia.ingestion.conversation_delivery import (
@@ -84,6 +85,57 @@ def proposal_message():
         key: message[key] for key in origin_keys
     }
     return message
+
+
+def test_explicit_user_query_cannot_propose_assertion_edges():
+    message = proposal_message()
+    message["payload"]["metadata"]["language_intent"] = {
+        "version": 1,
+        "query": {
+            "kind": "relation_lookup",
+            "anchor_name": "owl",
+            "relation": "FOLLOWS",
+        },
+    }
+    message["payload"]["proposed_edges"] = [
+        {"source_name": "owl", "target_name": "other", "relation": "FOLLOWS"}
+    ]
+    with pytest.raises(
+        InvalidDelivery, match="explicit query proposal contains assertion edges"
+    ):
+        ConversationDelivery.from_message(message)
+
+
+def test_explicit_query_requires_typed_hermes_user_origin():
+    payload = proposal_message()["payload"]
+    payload["metadata"]["language_intent"] = {
+        "version": 1,
+        "query": {"kind": "shared_mention", "cue_names": ["owl"]},
+    }
+    del payload["metadata"]["experience_delivery"]
+    with pytest.raises(InvalidDelivery, match="requires a typed origin"):
+        ConversationDelivery.from_proposal(
+            HermesProposalRequest.model_validate(payload)
+        )
+
+
+def test_terminal_language_selection_failure_does_not_block_graph_delivery(intake):
+    coordinator, retained, processor = intake
+    selection = MagicMock()
+    selection.process.side_effect = InvalidLanguageDecision("unsupported meaning")
+    coordinator._language_selection = selection
+    outcome = coordinator.process_message(proposal_message())
+    assert outcome.graph_result is not None
+    assert outcome.language_decision is None
+    processor.process.assert_called_once()
+    failure = [
+        event for event, _ in retained.values() if event.role == "language_selection"
+    ]
+    assert len(failure) == 1
+    assert failure[0].content == {
+        "status": "failed",
+        "error_type": "InvalidLanguageDecision",
+    }
 
 
 @pytest.fixture

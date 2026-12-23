@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import RLock
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import (
@@ -32,10 +32,21 @@ from sophia.cognition.experience import (
 )
 from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.experience_store import JournalConflictError
-from sophia.ingestion.association_delivery import AssociationDelivery
+from sophia.cognition.language_decisions import (
+    InvalidLanguageDecision,
+    LanguageDecisionConflict,
+)
+from sophia.ingestion.association_delivery import (
+    AssociationDelivery,
+    GraphProcessingResult,
+)
 from sophia.ingestion.delivery_errors import ConflictingDelivery, InvalidDelivery
 from sophia.ingestion.proposal_processing_store import ProposalProcessingConflict
 from sophia.ingestion.proposal_processor import ProposalProcessor
+
+if TYPE_CHECKING:
+    from sophia.cognition.language_decisions import LanguageDecisionPublication
+    from sophia.ingestion.language_selection import LanguageSelection
 
 logger = logging.getLogger(__name__)
 GENERATION_PATTERN = r"^[0-9]{20}:[0-9a-f]{64}:[0-9]{2}$"
@@ -232,6 +243,8 @@ class ConversationDelivery(BaseModel):
         try:
             payload = proposal.model_dump(mode="json", exclude_none=True)
             _validate_graph_payload(payload)
+            if "language_intent" in metadata and "experience_delivery" not in metadata:
+                raise InvalidDelivery("explicit query proposal requires a typed origin")
             if "experience_delivery" in metadata:
                 origin = ProposalOrigin.model_validate(metadata["experience_delivery"])
                 if (
@@ -239,6 +252,15 @@ class ConversationDelivery(BaseModel):
                     or origin.request_id != proposal.correlation_id
                 ):
                     raise InvalidDelivery("proposal identity disagrees with its origin")
+                if "language_intent" in metadata:
+                    if proposal.source_service != "hermes" or origin.role != "user":
+                        raise InvalidDelivery(
+                            "explicit query proposal requires a Hermes user origin"
+                        )
+                    if proposal.proposed_edges:
+                        raise InvalidDelivery(
+                            "explicit query proposal contains assertion edges"
+                        )
                 return cls(
                     id=transport_id or f"direct-{proposal.proposal_id}",
                     kind="proposal",
@@ -318,6 +340,7 @@ class DeliveryOutcome:
     receipt: AdmissionReceipt
     context: list[dict[str, Any]] | None = None
     graph_result: dict[str, Any] | None = None
+    language_decision: LanguageDecisionPublication | None = None
 
 
 class ConversationDeliveryCoordinator:
@@ -328,10 +351,12 @@ class ConversationDeliveryCoordinator:
         experiences: ExperienceCoordinator,
         processor: ProposalProcessor | None,
         associations: AssociationDelivery | None = None,
+        language_selection: LanguageSelection | None = None,
     ) -> None:
         self._experiences = experiences
         self._processor = processor
         self._associations = associations
+        self._language_selection = language_selection
         self._lock = RLock()
 
     def ensure_ready(self) -> None:
@@ -435,17 +460,59 @@ class ConversationDeliveryCoordinator:
             if self._associations is not None
             else None
         )
-        self._admit(annotation)
+        annotation_receipt = self._admit(annotation)
         context = list(result.get("relevant_context", []))
+        additional_context = None
         if plan is not None and self._associations is not None:
             additional_context = self._associations.commit(plan, annotation)
             if additional_context is not None:
                 context.append(additional_context)
+        publication = None
+        if self._language_selection is not None and delivery.role == "user":
+            try:
+                publication = self._language_selection.process(
+                    delivery,
+                    GraphProcessingResult.model_validate(result),
+                    annotation_receipt,
+                    plan,
+                    additional_context is not None,
+                )
+            except (
+                InvalidLanguageDecision,
+                LanguageDecisionConflict,
+                ValidationError,
+            ) as error:
+                # The graph and associative processing have already committed.
+                # Retain the failure as an actual occurrence and complete the
+                # existing delivery instead of indefinitely retrying an invalid act.
+                now = datetime.now(timezone.utc)
+                self._admit(
+                    Experience(
+                        life_id=self._experiences.life_id,
+                        event_id=str(uuid4()),
+                        conversation_id=delivery.conversation_id,
+                        request_id=delivery.request_id,
+                        kind=ExperienceKind.PROCESSING_RESULT,
+                        source="sophia",
+                        role="language_selection",
+                        occurred_at=now,
+                        produced_at=now,
+                        related_event_ids=(delivery.event_id, annotation_id),
+                        content_json=canonical_json(
+                            {
+                                "status": "failed",
+                                "error_type": type(error).__name__,
+                            }
+                        ),
+                    )
+                )
+                logger.warning("Language selection failed (%s)", type(error).__name__)
         return DeliveryOutcome(
             delivery,
             receipt,
             context=context,
             graph_result=result,
+            language_decision=publication,
         )
 
     def _record_graph_failure(

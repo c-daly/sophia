@@ -145,6 +145,34 @@ class ProposalWorker:
                 ),
             )
             self._observe_delivery("processed")
+            publication = outcome.language_decision
+            if publication is not None:
+                decision_receipt = publication.receipt
+                self._inspection.record(
+                    ContextDetail(
+                        disposition="language_decision_projection",
+                        generation=delivery.generation,
+                        status=publication.status,
+                    ),
+                    "language_decision_" + publication.status,
+                    CognitiveCorrelation(
+                        life_id=decision_receipt.life_id,
+                        event_id=decision_receipt.event_id,
+                        conversation_id=conversation_id,
+                        request_id=request_id,
+                        sequence=decision_receipt.sequence,
+                        occurred_at=decision_receipt.occurred_at,
+                    ),
+                    references=(
+                        EvidenceReference(
+                            kind="occurrence",
+                            id=decision_receipt.event_id,
+                            life_id=decision_receipt.life_id,
+                            digest=decision_receipt.whole_digest,
+                            relation="retained_language_decision",
+                        ),
+                    ),
+                )
         except Exception:
             self._inspection.note_drop()
 
