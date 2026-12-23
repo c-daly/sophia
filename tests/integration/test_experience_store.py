@@ -65,7 +65,8 @@ def isolated_life():
                 session.run(
                     "MATCH (n {life_id:$life_id}) WHERE any(label IN labels(n) WHERE "
                     "label IN ['SophiaMemoryLife','SophiaExperienceJournal',"
-                    "'SophiaMemoryCheckpoint','SophiaMemoryChunk']) DETACH DELETE n",
+                    "'SophiaMemoryCheckpoint','SophiaMemoryChunk','SophiaProposalProcessing',"
+                    "'SophiaProposalStep']) DETACH DELETE n",
                     life_id=life_id,
                 ).consume()
 
@@ -128,8 +129,11 @@ def test_journal_checkpoint_suffix_and_retry(isolated_life):
 
 
 def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated_life):
+    from functools import partial
+
     from sophia.cognition.experience_service import ExperienceCoordinator
     from sophia.cognition.inspection import CognitiveInspector
+    from sophia.ingestion.proposal_processing_store import Neo4jProposalProcessingStore
 
     driver, life = isolated_life
 
@@ -161,14 +165,29 @@ def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated
     coordinator = ExperienceCoordinator(
         memory, ExperienceEncoder(), ExperienceDecoder()
     )
-    inspector = CognitiveInspector(store, coordinator)
+    graph_store = Neo4jProposalProcessingStore(
+        driver, life, owned_transaction=coordinator.run_owned_transaction
+    )
+    inspector = CognitiveInspector(
+        store,
+        coordinator,
+        graph_steps=partial(
+            Neo4jProposalProcessingStore.inspect_steps, driver, "neo4j"
+        ),
+        graph_step=partial(Neo4jProposalProcessingStore.inspect_step, driver, "neo4j"),
+    )
     try:
+        graph_store.begin("graph-proposal", {"proposal_id": "graph-proposal"})
+        graph_store.remember(
+            "graph-proposal", "node:0:park", {"edge_uuid": "recorded-placement-edge"}
+        )
         graph = event(
             "graph",
             "conversation",
             "graph_annotation",
             {
                 "status": "completed",
+                "proposal_id": "graph-proposal",
                 "result": {
                     "stored_node_ids": ["actual-node"],
                     "stored_edge_ids": [],
@@ -198,6 +217,10 @@ def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated
         detail = inspector.event(life, "graph")
         assert detail is not None and detail.detail.kind == "graph"
         assert detail.detail.node_ids == ("actual-node",)
+        (placement,) = [ref for ref in detail.references if ref.kind == "graph_step"]
+        placement_detail = inspector.event(life, placement.id)
+        assert placement_detail is not None and placement_detail.detail.kind == "graph"
+        assert placement_detail.detail.edge_ids == ("recorded-placement-edge",)
         readback = inspector.readback(life, "graph")
         assert readback is not None and readback.source == "verified_retained"
         assert readback.content == graph.content
@@ -206,6 +229,21 @@ def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated
         assert scopes.availability == "partial"
         assert [scope.id for scope in scopes.scopes] == ["conversation"]
         assert memory.sequence == 4
+        prefixed_ids = (
+            "delivery-stage:import-1",
+            "operation-stage:import-2",
+            "graph-step:import-3",
+        )
+        for identity in prefixed_ids:
+            coordinator.admit(event(identity, "conversation"))
+        prefixed = inspector.timeline(life, "conversation", None, None, 4, 10)
+        assert tuple(record.record_id for record in prefixed.records) == prefixed_ids
+        for identity in prefixed_ids:
+            record = inspector.event(life, identity)
+            assert record is not None and record.record_id == identity
+            assert record.detail.kind == "receipt"
+            material = inspector.readback(life, identity)
+            assert material is not None and material.content == {"text": identity}
     finally:
         memory.close()
 

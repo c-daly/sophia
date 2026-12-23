@@ -535,14 +535,13 @@ class CognitiveInspector:
         )
 
     def event(self, life_id: str, event_id: str) -> InspectionRecord | None:
-        if event_id.startswith(("delivery-stage:", "operation-stage:")):
-            if self._operations is not None and self._operations.life_id == life_id:
-                return self._operations.get(event_id)
-            return None
-        if event_id.startswith("graph-step:"):
-            return self._read_graph_step(life_id, event_id)
         entry = self._store.inspect_entry(life_id, event_id)
         if entry is None:
+            if event_id.startswith(("delivery-stage:", "operation-stage:")):
+                if self._operations is not None and self._operations.life_id == life_id:
+                    return self._operations.get(event_id)
+            elif event_id.startswith("graph-step:"):
+                return self._read_graph_step(life_id, event_id)
             return None
         record, _ = _record(life_id, entry, include_detail=True)
         if self._operations is not None and self._operations.life_id == life_id:
@@ -649,6 +648,11 @@ class CognitiveInspector:
                 )
             )
         uuid = step.get("uuid")
+        edge_uuid = None
+        if position.step.startswith("edge:"):
+            edge_uuid = uuid
+        elif position.step.endswith(":park"):
+            edge_uuid = step.get("edge_uuid")
         graph_nodes = tuple(
             value["node_uuid"] for value in step.get("relevant_context", [])
         )
@@ -663,7 +667,7 @@ class CognitiveInspector:
             detail=GraphDetail(
                 operation=position.step,
                 node_ids=graph_nodes,
-                edge_ids=(uuid,) if uuid and position.step.startswith("edge:") else (),
+                edge_ids=(edge_uuid,) if edge_uuid else (),
                 selected=selected_ref,
                 candidate_count=inspection.get("candidate_count"),
                 distance=inspection.get("distance"),

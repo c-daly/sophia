@@ -70,6 +70,7 @@ def test_cognitive_inspection_routes_validate_auth_scope_and_availability(monkey
 def test_operational_paging_is_scoped_and_preserves_journal_watermark():
     store = Mock()
     store.inspect_page.return_value = JournalReadPage((), 12, None)
+    store.inspect_entry.return_value = None
     operations = OperationalInspectionRecorder("life", capacity=5)
 
     def observed(status: str, request: str = "request") -> None:
