@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from sophia.cognition.associative_enrichment import (
     AssociationQuery,
+    AssociationQueryInspection,
     AssociationResult,
     GraphAnnotation,
     context_item,
@@ -170,6 +171,7 @@ class AssociationDelivery:
             bindings=references,
             bindings_complete=complete,
         )
+        inspection: list[AssociationQueryInspection] = []
         if failure is not None:
             result = AssociationResult(
                 status="unavailable",
@@ -186,6 +188,7 @@ class AssociationDelivery:
                 conversation_id=graph_annotation.conversation_id,
                 request_id=graph_annotation.request_id,
                 before_sequence=receipt.sequence,
+                inspection=inspection.append,
             )
         return self._plans.save(
             proposal_id,
@@ -194,6 +197,7 @@ class AssociationDelivery:
                 prepared_at=datetime.now(timezone.utc),
                 annotation=annotation,
                 result=result,
+                inspection=inspection[0] if inspection else None,
             ),
         )
 

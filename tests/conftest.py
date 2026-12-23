@@ -36,6 +36,7 @@ def setup_test_environment():
     # Note: NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD should be set by CI or test runner
     # Do not set defaults here - let the neo4j_uri fixtures handle defaults
     os.environ.setdefault("SOPHIA_API_TOKEN", "test-token-12345")
+    os.environ.setdefault("OTEL_SDK_DISABLED", "true")
 
     yield
 

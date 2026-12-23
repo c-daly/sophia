@@ -178,6 +178,17 @@ def test_resume_partial_graph_and_vector_effects_without_reresolving(delivery_gr
     second = retained.steps["node:2"]["uuid"]
     edge = retained.steps["edge:0"]["uuid"]
     assert retained.steps["node:1"]["uuid"] == first
+    inspected = Neo4jProposalProcessingStore.inspect_step(
+        hcg.driver, hcg.database, life, event, "node:1"
+    )
+    assert inspected == retained.steps["node:1"]
+    assert inspected["inspection"]["selected_uuid"] == first
+    assert inspected["inspection"]["candidate_count"] == 1
+    assert inspected["inspection"]["distance"] == pytest.approx(0.0002)
+    step_ids, truncated = Neo4jProposalProcessingStore.inspect_steps(
+        hcg.driver, hcg.database, life, event, limit=100
+    )
+    assert "node:1" in step_ids and not truncated
     assert retained.steps["edge:1"]["action"] == "unresolved"
     assert first != "untrusted-override"
     assert hcg.get_node(first)["properties"]["derivation"] == "imagined"

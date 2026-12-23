@@ -5,6 +5,7 @@ import os
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
+from functools import partial
 from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
@@ -12,7 +13,7 @@ from dotenv import load_dotenv
 # Load .env file before any pydantic-settings models are instantiated
 load_dotenv()
 
-from logos_observability import setup_telemetry
+from logos_observability import flush_telemetry, setup_service_telemetry
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.trace import StatusCode, get_current_span
 
@@ -288,12 +289,15 @@ _redis_direct: Optional[Any] = None
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan context manager."""
     try:
+        setup_service_telemetry("sophia")
         async with AsyncExitStack() as resources:
             async with _service_lifespan(app, resources):
                 yield
     finally:
         app.state.experience_coordinator = None
         app.state.delivery_coordinator = None
+        app.state.cognitive_inspector = None
+        await asyncio.to_thread(flush_telemetry)
 
 
 async def _stop_proposal_delivery(worker: Any, task: asyncio.Task[Any]) -> None:
@@ -322,22 +326,9 @@ async def _service_lifespan(
     logger.info("Starting Sophia API service...")
     app.state.experience_coordinator = None
     app.state.delivery_coordinator = None
+    app.state.cognitive_inspector = None
     experience_service = None
-
-    # Initialize OpenTelemetry
-    otlp_endpoint = get_env_value("OTEL_EXPORTER_OTLP_ENDPOINT")
-    setup_telemetry(
-        service_name=get_env_value("OTEL_SERVICE_NAME", default="sophia") or "sophia",
-        export_to_console=(
-            get_env_value("OTEL_CONSOLE_EXPORT", default="false") or "false"
-        ).lower()
-        == "true",
-        otlp_endpoint=otlp_endpoint,
-    )
-    logger.info(
-        "OpenTelemetry initialized",
-        extra={"otlp_endpoint": otlp_endpoint or "none"},
-    )
+    operational_recorder = None
 
     # Initialize feedback system (non-critical, graceful degradation)
     feedback_config = FeedbackConfig()
@@ -435,13 +426,14 @@ async def _service_lifespan(
         )
         logger.info("CWM persistence service initialized")
 
+        from sophia.operational_inspection import OperationalInspectionRecorder
+
+        life_id = get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia") or "sophia"
+        operational_recorder = OperationalInspectionRecorder(life_id)
         # Restore the continuing life before starting any proposal consumers.
         try:
             from sophia.cognition.experience_service import ExperienceService
 
-            life_id = (
-                get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia") or "sophia"
-            )
             interval = int(
                 get_env_value("SOPHIA_MEMORY_CHECKPOINT_INTERVAL", default="64") or "64"
             )
@@ -450,6 +442,7 @@ async def _service_lifespan(
                 _hcg_client.database,
                 life_id,
                 checkpoint_interval=interval,
+                inspection=operational_recorder,
             )
             resources.push_async_callback(experience_service.close)
             app.state.experience_coordinator = experience_service.coordinator
@@ -458,6 +451,34 @@ async def _service_lifespan(
             )
         except Exception:
             logger.exception("Continuing experiential memory unavailable")
+
+        from sophia.cognition.experience_store import Neo4jExperienceStore
+        from sophia.cognition.inspection import CognitiveInspector
+        from sophia.ingestion.association_store import Neo4jAssociationPlanStore
+        from sophia.ingestion.proposal_processing_store import (
+            Neo4jProposalProcessingStore,
+        )
+
+        app.state.cognitive_inspector = CognitiveInspector(
+            Neo4jExperienceStore(_hcg_client.driver, _hcg_client.database),
+            experience_service.coordinator if experience_service is not None else None,
+            association_reader=partial(
+                Neo4jAssociationPlanStore.inspect_plan,
+                _hcg_client.driver,
+                _hcg_client.database,
+            ),
+            graph_steps=partial(
+                Neo4jProposalProcessingStore.inspect_steps,
+                _hcg_client.driver,
+                _hcg_client.database,
+            ),
+            graph_step=partial(
+                Neo4jProposalProcessingStore.inspect_step,
+                _hcg_client.driver,
+                _hcg_client.database,
+            ),
+            operations=operational_recorder,
+        )
 
     # Initialize media ingestion services
     storage_root = (
@@ -588,6 +609,7 @@ async def _service_lifespan(
             _proposal_worker = ProposalWorker(
                 queue=proposal_queue,
                 coordinator=app.state.delivery_coordinator,
+                inspection=operational_recorder,
             )
             _proposal_worker_task = asyncio.create_task(_proposal_worker.start())
             resources.push_async_callback(
@@ -720,6 +742,7 @@ async def _service_lifespan(
                 handlers=_handlers,
                 hcg_client=_hcg_client,
                 redis_client=_maint_redis,
+                inspection=operational_recorder,
             )
             _maintenance_task = asyncio.create_task(_maintenance_scheduler.start())
             logger.info("Maintenance scheduler started")
@@ -746,6 +769,7 @@ async def _service_lifespan(
         finally:
             app.state.experience_coordinator = None
             app.state.delivery_coordinator = None
+            app.state.cognitive_inspector = None
 
     # Stop feedback worker
     if _feedback_worker:
@@ -805,6 +829,10 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    from sophia.api.cognitive_inspection import router as cognitive_inspection_router
+
+    app.include_router(cognitive_inspection_router)
+
     FastAPIInstrumentor.instrument_app(app)
 
     # CORS middleware
@@ -812,7 +840,8 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=(
             get_env_value(
-                "CORS_ORIGINS", default="http://localhost:3000,http://localhost:3001"
+                "CORS_ORIGINS",
+                default="http://localhost:3000,http://localhost:3001,http://localhost:3010",
             )
             or ""
         ).split(","),
@@ -1258,7 +1287,7 @@ def create_app() -> FastAPI:
         """
         span = get_current_span()
         span.update_name("sophia.plan")
-        span.set_attribute("plan.goal", str(request.goal)[:200])
+        span.set_attribute("plan.goal_length", len(str(request.goal)))
         if not _planner:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

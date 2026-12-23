@@ -10,6 +10,7 @@ import logging
 import random
 
 import httpx
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from sophia.maintenance.emergence_types import (
     EmergentCluster,
@@ -63,11 +64,13 @@ def name_cluster(
         "candidates": candidates,
     }
     url = f"{hermes_url.rstrip('/')}/name-cluster"
+    headers = {"Authorization": f"Bearer {token}"}
+    TraceContextTextMapPropagator().inject(headers)
     try:
         resp = httpx.post(
             url,
             json=payload,
-            headers={"Authorization": f"Bearer {token}"},
+            headers=headers,
             timeout=httpx.Timeout(timeout),
         )
         resp.raise_for_status()
@@ -119,11 +122,13 @@ def type_cluster(
     }
     base = hermes_url.rstrip("/")
     url = f"{base}/type-cluster"
+    headers = {"Authorization": f"Bearer {token}"}
+    TraceContextTextMapPropagator().inject(headers)
     try:
         resp = httpx.post(
             url,
             json=payload,
-            headers={"Authorization": f"Bearer {token}"},
+            headers=headers,
             timeout=httpx.Timeout(timeout),
         )
         resp.raise_for_status()

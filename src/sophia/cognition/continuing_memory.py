@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import torch
 from cliste.core import Memory
+from logos_observability.cognition import CheckpointDetail, CognitiveCorrelation
 from neo4j import ManagedTransaction
 
 from sophia.cognition.experience import (
@@ -28,9 +29,12 @@ from sophia.cognition.experience_store import (
     CorruptExperienceStore,
     ExperienceStore,
     JournalEntry,
+    JournalMetadata,
+    OwnershipError,
     StoreState,
 )
 from sophia.cognition.tensors import byte_equal, content_digest
+from sophia.operational_inspection import OperationalInspectionRecorder
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -40,7 +44,12 @@ class ContinuingMemory:
     """Serialize live memory mutation with durable journal receipts and recovery."""
 
     def __init__(
-        self, store: ExperienceStore, life_id: str, *, checkpoint_interval: int = 64
+        self,
+        store: ExperienceStore,
+        life_id: str,
+        *,
+        checkpoint_interval: int = 64,
+        inspection: OperationalInspectionRecorder | None = None,
     ) -> None:
         if not life_id or checkpoint_interval < 1:
             raise ValueError("invalid continuing memory configuration")
@@ -48,6 +57,7 @@ class ContinuingMemory:
         self._life_id = life_id
         self._writer_id = str(uuid4())
         self._checkpoint_interval = checkpoint_interval
+        self._inspection = inspection
         self._lock = RLock()
         self._heartbeat_stop = Event()
         self._heartbeat: Thread | None = None
@@ -242,27 +252,52 @@ class ContinuingMemory:
     def _restore(self) -> None:
         """Rebuild from a verified checkpoint and every ordered journal suffix entry."""
         self._dirty = True
-        state, memory, receipts = self._restore_base()
-        checkpoint_sequence = state.checkpoint.sequence if state.checkpoint else 0
+        started = monotonic()
+        replayed_count = 0
+        size_bytes: int | None = None
+        try:
+            state, memory, receipts = self._restore_base()
+            checkpoint_sequence = state.checkpoint.sequence if state.checkpoint else 0
+            size_bytes = len(state.checkpoint.payload) if state.checkpoint else None
 
-        sequence = checkpoint_sequence
-        for entry in state.entries:
-            sequence += 1
-            if entry.sequence != sequence:
-                raise ValueError("journal sequence is incomplete")
-            receipt = self._replay(memory, entry)
-            if receipt.whole_digest in receipts:
-                raise ValueError("duplicate durable whole identity")
-            receipts[receipt.whole_digest] = receipt
+            sequence = checkpoint_sequence
+            for entry in state.entries:
+                sequence += 1
+                if entry.sequence != sequence:
+                    raise ValueError("journal sequence is incomplete")
+                receipt = self._replay(memory, entry)
+                if receipt.whole_digest in receipts:
+                    raise ValueError("duplicate durable whole identity")
+                receipts[receipt.whole_digest] = receipt
+                replayed_count += 1
 
-        self._memory = memory
-        self._receipts = receipts
-        self._sequence = sequence
-        self._checkpoint_sequence = checkpoint_sequence
-        if state.recovered:
-            self._checkpoint(force=True)
-        self._renew_lease()
-        self._dirty = False
+            self._memory = memory
+            self._receipts = receipts
+            self._sequence = sequence
+            self._checkpoint_sequence = checkpoint_sequence
+            if state.recovered:
+                self._checkpoint(force=True)
+            self._renew_lease()
+            self._dirty = False
+        except Exception as error:
+            self._observe_checkpoint(
+                "restore",
+                "failed",
+                started,
+                size_bytes=size_bytes,
+                replayed_count=replayed_count,
+                reason=type(error).__name__,
+            )
+            raise
+        self._observe_checkpoint(
+            "restore",
+            "restored",
+            started,
+            sequence=sequence,
+            size_bytes=size_bytes,
+            replayed_count=replayed_count,
+            recovered=state.recovered,
+        )
 
     def _replay(self, memory: Memory, entry: JournalEntry) -> AdmissionReceipt:
         encoded = EncodedExperience.from_bytes(entry.payload)
@@ -311,6 +346,20 @@ class ContinuingMemory:
                 self._writer_id,
                 encoded.experience.event_id,
                 encoded.to_bytes(),
+                JournalMetadata(
+                    conversation_id=encoded.experience.conversation_id,
+                    request_id=encoded.experience.request_id,
+                    experience_kind=encoded.experience.kind.value,
+                    source=encoded.experience.source,
+                    role=encoded.experience.role,
+                    occurred_at=encoded.experience.occurred_at.isoformat(),
+                    produced_at=(
+                        encoded.experience.produced_at.isoformat()
+                        if encoded.experience.produced_at is not None
+                        else None
+                    ),
+                    related_event_ids=encoded.experience.related_event_ids,
+                ),
             )
             if entry.receipt is not None:
                 receipt = self._read_receipt(
@@ -332,6 +381,35 @@ class ContinuingMemory:
             if self._sequence - self._checkpoint_sequence >= self._checkpoint_interval:
                 self._checkpoint()
             return receipt
+
+    def readback(self, receipt: AdmissionReceipt) -> RecalledOccurrence:
+        """Read one committed occurrence by its verified receipt without recall."""
+        with self._lock:
+            if not self.available:
+                raise OwnershipError("active occurrence unavailable for readback")
+            if (
+                receipt.life_id != self._life_id
+                or self._receipts.get(receipt.whole_digest) != receipt
+            ):
+                raise ValueError("receipt is absent from the active life")
+            outer_index = receipt.sequence * 2 - 1
+            whole = self._memory.whole_at(outer_index)
+            inner = self._memory.whole_at(outer_index - 1)
+            members = self._memory.parts(whole)
+            material = self._memory.parts(inner)
+            if (
+                content_digest(whole) != receipt.whole_digest
+                or content_digest(inner) != receipt.material_digest
+                or not byte_equal(members[0], inner)
+                or content_digest(material) != receipt.material_members_digest
+                or content_digest(members[1:]) != receipt.cue_members_digest
+                or content_digest(self._memory.time_at(outer_index))
+                != receipt.time_digest
+            ):
+                raise ValueError("retained occurrence disagrees with its receipt")
+            if not self.available:
+                raise OwnershipError("active occurrence unavailable for readback")
+            return RecalledOccurrence(receipt, material, members[1:])
 
     def recall(
         self, cues: torch.Tensor, *, minimum: float = 1 - 1e-6
@@ -359,15 +437,71 @@ class ContinuingMemory:
             self._renew_lease()
             return tuple(results)
 
+    def _observe_checkpoint(
+        self,
+        operation: str,
+        status: str,
+        started: float,
+        *,
+        sequence: int | None = None,
+        size_bytes: int | None = None,
+        replayed_count: int | None = None,
+        recovered: bool | None = None,
+        reason: str | None = None,
+    ) -> None:
+        if self._inspection is None:
+            return
+        try:
+            verified_sequence = sequence if sequence and sequence > 0 else None
+            self._inspection.record(
+                CheckpointDetail(
+                    operation=operation,
+                    status=status,
+                    sequence=verified_sequence,
+                    size_bytes=size_bytes,
+                    replayed_count=replayed_count,
+                    recovered=recovered,
+                    duration_ms=(monotonic() - started) * 1000,
+                ),
+                status,
+                CognitiveCorrelation(life_id=self._life_id, sequence=verified_sequence),
+                reason=reason,
+            )
+        except Exception:
+            self._inspection.note_drop()
+
     def _checkpoint(self, *, force: bool = False) -> None:
         if self._sequence == self._checkpoint_sequence and not force:
             return
-        with TemporaryDirectory(prefix="sophia-memory-") as directory:
-            path = Path(directory) / "memory.pt"
-            self._memory.save(path)
-            checkpoint = Checkpoint(sequence=self._sequence, payload=path.read_bytes())
-        self._store.checkpoint(self._life_id, self._writer_id, checkpoint)
+        started = monotonic()
+        size_bytes: int | None = None
+        try:
+            with TemporaryDirectory(prefix="sophia-memory-") as directory:
+                path = Path(directory) / "memory.pt"
+                self._memory.save(path)
+                checkpoint = Checkpoint(
+                    sequence=self._sequence, payload=path.read_bytes()
+                )
+            size_bytes = len(checkpoint.payload)
+            self._store.checkpoint(self._life_id, self._writer_id, checkpoint)
+        except Exception as error:
+            self._observe_checkpoint(
+                "write",
+                "serialization_failed" if size_bytes is None else "commit_uncertain",
+                started,
+                sequence=self._sequence,
+                size_bytes=size_bytes,
+                reason=type(error).__name__,
+            )
+            raise
         self._checkpoint_sequence = self._sequence
+        self._observe_checkpoint(
+            "write",
+            "committed",
+            started,
+            sequence=self._sequence,
+            size_bytes=size_bytes,
+        )
 
     def close(self) -> None:
         with self._lock:

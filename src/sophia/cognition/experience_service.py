@@ -9,6 +9,8 @@ from typing import Any, TypeVar
 
 import torch
 from neo4j import ManagedTransaction
+from opentelemetry import trace
+from opentelemetry.trace import StatusCode
 
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.experience import (
@@ -19,8 +21,10 @@ from sophia.cognition.experience import (
     ExperienceEncoder,
 )
 from sophia.cognition.experience_store import Neo4jExperienceStore, OwnershipError
+from sophia.operational_inspection import OperationalInspectionRecorder
 
 logger = logging.getLogger(__name__)
+tracer = trace.get_tracer(__name__)
 _T = TypeVar("_T")
 
 
@@ -56,12 +60,45 @@ class ExperienceCoordinator:
     def admit(
         self, experience: Experience, cues: torch.Tensor | None = None
     ) -> AdmissionReceipt:
-        return self._memory.admit(self._encoder.encode(experience, cues))
+        with tracer.start_as_current_span(
+            "sophia.memory.admit",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            span.set_attribute("logos.event_id", experience.event_id)
+            span.set_attribute("logos.request_id", experience.request_id[:128])
+            try:
+                return self._memory.admit(self._encoder.encode(experience, cues))
+            except Exception as error:
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                raise
 
     def recall(self, cues: torch.Tensor) -> tuple[DecodedExperience, ...]:
-        return tuple(
-            self._decoder.decode(occurrence) for occurrence in self._memory.recall(cues)
-        )
+        with tracer.start_as_current_span(
+            "sophia.memory.recall",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            try:
+                occurrences = self._memory.recall(cues)
+            except Exception as error:
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                raise
+            span.set_attribute("memory.recalled_count", len(occurrences))
+        with tracer.start_as_current_span(
+            "sophia.memory.decode",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            try:
+                return tuple(self._decoder.decode(item) for item in occurrences)
+            except Exception as error:
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                raise
+
+    def readback(self, receipt: AdmissionReceipt) -> DecodedExperience:
+        """Decode the actual retained occurrence addressed by a durable receipt."""
+        return self._decoder.decode(self._memory.readback(receipt))
 
 
 class ExperienceService:
@@ -76,7 +113,13 @@ class ExperienceService:
 
     @classmethod
     async def start(
-        cls, driver: Any, database: str, life_id: str, *, checkpoint_interval: int = 64
+        cls,
+        driver: Any,
+        database: str,
+        life_id: str,
+        *,
+        checkpoint_interval: int = 64,
+        inspection: OperationalInspectionRecorder | None = None,
     ) -> ExperienceService:
         store = Neo4jExperienceStore(driver, database)
         # A crashed process leaves a lease until the database clock expires it.
@@ -89,6 +132,7 @@ class ExperienceService:
                     store,
                     life_id,
                     checkpoint_interval=checkpoint_interval,
+                    inspection=inspection,
                 )
             )
             try:

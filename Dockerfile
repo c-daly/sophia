@@ -1,5 +1,5 @@
 # Use the published Foundry release matching the locked source revision.
-ARG FOUNDRY_BASE=ghcr.io/c-daly/logos-foundry:0.7.5@sha256:058141eab48f4af0239381f6950c0909f2b6af0eeb149fba741d84abcd77858e
+ARG FOUNDRY_BASE=ghcr.io/c-daly/logos-foundry:0.7.6@sha256:53fada96828f1846880867f42e5030e85154e39050e170478e4360fc364d08a4
 FROM ${FOUNDRY_BASE}
 
 # Set working directory

@@ -171,12 +171,30 @@ def test_actual_recall_changed_cues_exclusions_and_no_extra_tie(setup):
 
     recall = Mock(wraps=service.recall)
     service.recall = recall
-    result = ask(query, memory, b, a, before=before)
+    inspections = []
+    result = query.query(
+        (b, a),
+        bindings_complete=True,
+        conversation_id="chat",
+        request_id="current",
+        before_sequence=before,
+        inspection=inspections.append,
+    )
     assert recall.call_count == 1
     assert byte_equal(recall.call_args.args[0], torch.stack([b.cue, a.cue]))
     assert result.status == "accepted"
     assert result.associated == x.reference
     assert result.matched_count == 5
+    assert len(inspections) == 1
+    measured = inspections[0]
+    assert measured.before_sequence == before
+    assert measured.matched_count == 5
+    assert measured.earlier_count == 4
+    assert measured.same_conversation_count == 3
+    assert measured.distinct_request_count == 2
+    assert measured.eligible_count == 2
+    assert measured.distinct_extra_count == 1
+    assert measured.duration_ms is not None and measured.duration_ms >= 0
     assert {member.event_id for member in result.evidence} == {
         "support",
         "cue-only",

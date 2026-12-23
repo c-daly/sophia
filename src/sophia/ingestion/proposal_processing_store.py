@@ -152,6 +152,56 @@ class Neo4jProposalProcessingStore:
             return None
         return _decode(record.get("result"), record.get("result_digest"))
 
+    @classmethod
+    def inspect_steps(
+        cls,
+        driver: Driver,
+        database: str,
+        life_id: str,
+        processing_id: str,
+        *,
+        limit: int = 100,
+    ) -> tuple[tuple[str, ...], bool]:
+        """List recorded step identities without acquiring the proposal writer lock."""
+
+        def read(tx: ManagedTransaction) -> tuple[tuple[str, ...], bool]:
+            rows = tx.run(
+                "MATCH (s:SophiaProposalStep {life_id:$life,processing_id:$id}) "
+                "RETURN s.step AS step ORDER BY s.step LIMIT $limit",
+                life=life_id,
+                id=processing_id,
+                limit=limit + 1,
+            )
+            steps = tuple(row["step"] for row in rows)
+            return steps[:limit], len(steps) > limit
+
+        with driver.session(database=database) as session:
+            return session.execute_read(read)
+
+    @classmethod
+    def inspect_step(
+        cls,
+        driver: Driver,
+        database: str,
+        life_id: str,
+        processing_id: str,
+        step: str,
+    ) -> dict[str, Any] | None:
+        """Read and verify an actual persisted processing decision."""
+
+        def read(tx: ManagedTransaction) -> dict[str, Any] | None:
+            row = tx.run(
+                "MATCH (s:SophiaProposalStep {life_id:$life,processing_id:$id,step:$step}) "
+                "RETURN s.value AS value,s.digest AS digest",
+                life=life_id,
+                id=processing_id,
+                step=step,
+            ).single()
+            return _decode(row["value"], row["digest"]) if row is not None else None
+
+        with driver.session(database=database) as session:
+            return session.execute_read(read)
+
     def begin(self, processing_id: str, proposal: dict[str, Any]) -> ProcessingState:
         if not isinstance(processing_id, str) or not processing_id:
             raise ValueError("proposal processing requires a logical ID")

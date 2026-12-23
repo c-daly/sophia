@@ -389,7 +389,11 @@ class ProposalProcessor:
         names: dict[str, str] = {}
         doc_emb = proposal.get("document_embedding")
         if not doc_emb or not doc_emb.get("embedding"):
-            return {"relevant_context": relevant_context, "names": names}
+            return {
+                "relevant_context": relevant_context,
+                "names": names,
+                "inspection": {"searched": False},
+            }
 
         def search(collection: str) -> list[dict]:
             try:
@@ -437,7 +441,17 @@ class ProposalProcessor:
                             )
                         names[node["name"]] = match["uuid"]
             relevant_context.sort(key=lambda item: item.get("score", float("inf")))
-        return {"relevant_context": relevant_context[:10], "names": names}
+        return {
+            "relevant_context": relevant_context[:10],
+            "names": names,
+            "inspection": {
+                "searched": True,
+                "candidate_count": len(all_matches),
+                "distinct_candidate_count": len(set(match_uuids)),
+                "resolved_candidate_count": len(nodes),
+                "returned_count": len(relevant_context[:10]),
+            },
+        }
 
     @staticmethod
     def _context_entry(node: dict, match: dict) -> dict:
@@ -482,13 +496,23 @@ class ProposalProcessor:
         node_type = _realm_for(proposed.get("type"))
         collection = _collection_for(node_type)
         embedding = proposed.get("embedding")
+        inspection: dict[str, Any] = {
+            "collection": collection,
+            "embedding_present": bool(embedding),
+        }
 
         # Before Milvus flush, semantic siblings can only be found in this
         # proposal's pending embeddings. Embedding-less names remain distinct.
         if embedding:
             best_uuid = None
             best_dist = ENTITY_MATCH_THRESHOLD
-            for sibling in pending.get(collection, []):
+            siblings = pending.get(collection, [])
+            inspection.update(
+                pending_count=len(siblings),
+                cutoff=ENTITY_MATCH_THRESHOLD,
+                distance_measure="squared_l2",
+            )
+            for sibling in siblings:
                 distance = _squared_l2_distance(embedding, sibling["embedding"])
                 if distance < best_dist:
                     best_dist = distance
@@ -499,11 +523,25 @@ class ProposalProcessor:
                     "uuid": best_uuid,
                     "name": name,
                     "context": None,
+                    "inspection": {
+                        **inspection,
+                        "selected_uuid": best_uuid,
+                        "distance": best_dist,
+                        "candidate_count": len(siblings),
+                    },
                 }
             try:
                 existing = self._milvus.search_similar(
                     node_type=collection, query_embedding=embedding, top_k=1
                 )
+                inspection.update(
+                    stored_count=len(existing),
+                    candidate_count=len(siblings) + len(existing),
+                )
+                if existing:
+                    inspection.update(
+                        nearest_uuid=existing[0]["uuid"], distance=existing[0]["score"]
+                    )
                 if existing and existing[0]["score"] < ENTITY_MATCH_THRESHOLD:
                     node = self._hcg.get_node(existing[0]["uuid"])
                     if node:
@@ -512,6 +550,10 @@ class ProposalProcessor:
                             "uuid": existing[0]["uuid"],
                             "name": name,
                             "context": self._context_entry(node, existing[0]),
+                            "inspection": {
+                                **inspection,
+                                "selected_uuid": existing[0]["uuid"],
+                            },
                         }
             except Exception:
                 if strict:
@@ -525,6 +567,7 @@ class ProposalProcessor:
             "uuid": str(uuid4()) if strict else None,
             "root": roots.get(node_type),
             "root_edge_uuid": str(uuid4()) if strict else None,
+            "inspection": inspection,
         }
 
     def _create_node(

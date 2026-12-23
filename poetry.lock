@@ -902,7 +902,7 @@ i18n = ["Babel (>=2.7)"]
 
 [[package]]
 name = "logos-foundry"
-version = "0.7.5"
+version = "0.7.6"
 description = "LOGOS Foundry - Canonical source of truth for Project LOGOS specifications, ontology, and infrastructure"
 optional = false
 python-versions = "^3.12"
@@ -920,13 +920,14 @@ opentelemetry-sdk = "^1.20.0"
 pydantic = "^2.0.0"
 pydantic-settings = "^2.0.0"
 redis = ">=5.0.0"
+setuptools = "<82"
 uvicorn = {version = "^0.32.0", extras = ["standard"]}
 
 [package.source]
 type = "git"
 url = "https://github.com/c-daly/logos.git"
-reference = "v0.7.5"
-resolved_reference = "5ec785a47b91923395297dd0290eba5aba2374c7"
+reference = "v0.7.6"
+resolved_reference = "e08f22b48162f918b97014e3876add3557828222"
 
 [[package]]
 name = "markupsafe"
@@ -3351,4 +3352,4 @@ otel = ["opentelemetry-exporter-otlp", "opentelemetry-sdk"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "c7b5548a3ca52f10f3398ad30c01917171b04c983e2e02db8d1b0d4ae357067e"
+content-hash = "eb4b766cababc2481063d6abe90d5796c448f90d5d0df8d42fe9bb1fad6c13a7"

@@ -65,7 +65,8 @@ def isolated_life():
                 session.run(
                     "MATCH (n {life_id:$life_id}) WHERE any(label IN labels(n) WHERE "
                     "label IN ['SophiaMemoryLife','SophiaExperienceJournal',"
-                    "'SophiaMemoryCheckpoint','SophiaMemoryChunk']) DETACH DELETE n",
+                    "'SophiaMemoryCheckpoint','SophiaMemoryChunk','SophiaProposalProcessing',"
+                    "'SophiaProposalStep']) DETACH DELETE n",
                     life_id=life_id,
                 ).consume()
 
@@ -125,6 +126,126 @@ def test_journal_checkpoint_suffix_and_retry(isolated_life):
             ).single(strict=True)["count"]
             == 0
         )
+
+
+def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated_life):
+    from functools import partial
+
+    from sophia.cognition.experience_service import ExperienceCoordinator
+    from sophia.cognition.inspection import CognitiveInspector
+    from sophia.ingestion.proposal_processing_store import Neo4jProposalProcessingStore
+
+    driver, life = isolated_life
+
+    class LegacyStore(Neo4jExperienceStore):
+        def append(self, life_id, writer_id, event_id, payload, metadata=None):
+            return super().append(life_id, writer_id, event_id, payload)
+
+    def event(identity, conversation, role="assistant", content=None):
+        return Experience(
+            life_id=life,
+            event_id=identity,
+            conversation_id=conversation,
+            request_id="request-" + identity,
+            kind=ExperienceKind.PROCESSING_RESULT,
+            source="sophia",
+            role=role,
+            occurred_at=datetime(2026, 12, 23, tzinfo=timezone.utc),
+            content_json=canonical_json(
+                content if content is not None else {"text": identity}
+            ),
+        )
+
+    previous = ContinuingMemory(LegacyStore(driver), life)
+    previous.admit(ExperienceEncoder().encode(event("legacy", "other")))
+    previous.close()
+
+    store = Neo4jExperienceStore(driver)
+    memory = ContinuingMemory(store, life)
+    coordinator = ExperienceCoordinator(
+        memory, ExperienceEncoder(), ExperienceDecoder()
+    )
+    graph_store = Neo4jProposalProcessingStore(
+        driver, life, owned_transaction=coordinator.run_owned_transaction
+    )
+    inspector = CognitiveInspector(
+        store,
+        coordinator,
+        graph_steps=partial(
+            Neo4jProposalProcessingStore.inspect_steps, driver, "neo4j"
+        ),
+        graph_step=partial(Neo4jProposalProcessingStore.inspect_step, driver, "neo4j"),
+    )
+    try:
+        graph_store.begin("graph-proposal", {"proposal_id": "graph-proposal"})
+        graph_store.remember(
+            "graph-proposal", "node:0:park", {"edge_uuid": "recorded-placement-edge"}
+        )
+        graph = event(
+            "graph",
+            "conversation",
+            "graph_annotation",
+            {
+                "status": "completed",
+                "proposal_id": "graph-proposal",
+                "result": {
+                    "stored_node_ids": ["actual-node"],
+                    "stored_edge_ids": [],
+                    "resolved_mentions": [],
+                },
+            },
+        )
+        coordinator.admit(graph)
+        coordinator.admit(event("third", "conversation"))
+        filtered = inspector.timeline(life, "conversation", None, None, None, 1)
+        assert not filtered.records and filtered.next_cursor
+        assert filtered.high_watermark == 3
+        coordinator.admit(event("fourth", "conversation"))
+        page = inspector.timeline(
+            life, "conversation", None, filtered.next_cursor, None, 1
+        )
+        assert [record.record_id for record in page.records] == ["graph"]
+        assert page.high_watermark == 3 and page.next_cursor
+        with pytest.raises(ValueError, match="scope"):
+            inspector.timeline(life, "other", None, page.next_cursor, None, 1)
+        last = inspector.timeline(life, "conversation", None, page.next_cursor, None, 1)
+        assert [record.record_id for record in last.records] == ["third"]
+        assert last.next_cursor is None
+        following = inspector.timeline(life, "conversation", None, None, 3, 2)
+        assert [record.record_id for record in following.records] == ["fourth"]
+
+        detail = inspector.event(life, "graph")
+        assert detail is not None and detail.detail.kind == "graph"
+        assert detail.detail.node_ids == ("actual-node",)
+        (placement,) = [ref for ref in detail.references if ref.kind == "graph_step"]
+        placement_detail = inspector.event(life, placement.id)
+        assert placement_detail is not None and placement_detail.detail.kind == "graph"
+        assert placement_detail.detail.edge_ids == ("recorded-placement-edge",)
+        readback = inspector.readback(life, "graph")
+        assert readback is not None and readback.source == "verified_retained"
+        assert readback.content == graph.content
+        assert inspector.event(life, "legacy") is not None
+        scopes = inspector.scopes("conversation", life, None, None, 10)
+        assert scopes.availability == "partial"
+        assert [scope.id for scope in scopes.scopes] == ["conversation"]
+        assert memory.sequence == 4
+        prefixed_ids = (
+            "delivery-stage:import-1",
+            "operation-stage:import-2",
+            "graph-step:import-3",
+        )
+        for identity in prefixed_ids:
+            coordinator.admit(event(identity, "conversation"))
+        prefixed = inspector.timeline(life, "conversation", None, None, 4, 10)
+        assert tuple(record.record_id for record in prefixed.records) == prefixed_ids
+        for identity in prefixed_ids:
+            record = inspector.event(life, identity)
+            assert record is not None and record.record_id == identity
+            assert record.detail.kind == "receipt"
+            material = inspector.readback(life, identity)
+            assert material is not None and material.content == {"text": identity}
+    finally:
+        memory.close()
 
 
 def test_one_writer_and_database_clock_fencing(isolated_life):
@@ -868,7 +989,8 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
 
     monkeypatch.setattr(api, "HCGClient", BorrowedHCG)
     monkeypatch.setattr(api, "load_kg_from_hcg", lambda _client: api.KnowledgeGraph())
-    monkeypatch.setattr(api, "setup_telemetry", no_op)
+    monkeypatch.setattr(api, "setup_service_telemetry", no_op)
+    monkeypatch.setattr(api, "flush_telemetry", no_op)
     monkeypatch.setattr(api, "FeedbackQueue", queue)
     monkeypatch.setattr(api, "FeedbackDispatcher", no_op)
     monkeypatch.setattr(api, "FeedbackWorker", IdleWorker)

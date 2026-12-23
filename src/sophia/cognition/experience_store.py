@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 import hashlib
 import logging
-from typing import Any, Protocol, TypeVar, cast
+from typing import Any, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from neo4j import Driver, ManagedTransaction
@@ -20,6 +20,57 @@ class JournalEntry:
     event_id: str
     payload: bytes
     receipt: bytes | None
+
+
+@dataclass(frozen=True)
+class JournalMetadata:
+    """Small, immutable index of the actual admitted experience for inspection."""
+
+    conversation_id: str
+    request_id: str
+    experience_kind: str
+    source: str
+    role: str
+    occurred_at: str
+    produced_at: str | None
+    related_event_ids: tuple[str, ...]
+
+    def properties(self) -> dict[str, Any]:
+        return {
+            "conversation_id": self.conversation_id,
+            "request_id": self.request_id,
+            "experience_kind": self.experience_kind,
+            "source": self.source,
+            "role": self.role,
+            "occurred_at": self.occurred_at,
+            "produced_at": self.produced_at,
+            "related_event_ids": list(self.related_event_ids),
+        }
+
+
+@dataclass(frozen=True)
+class JournalReadRecord:
+    """Read-only journal metadata and the verified receipt, if completed."""
+
+    sequence: int
+    event_id: str
+    properties: Mapping[str, Any]
+    receipt: bytes | None
+    payload: bytes | None = None
+
+
+@dataclass(frozen=True)
+class JournalReadPage:
+    records: tuple[JournalReadRecord, ...]
+    high_watermark: int
+    next_sequence: int | None
+
+
+@dataclass(frozen=True)
+class JournalScopePage:
+    scopes: tuple[tuple[str, int], ...]
+    next_id: str | None
+    has_unindexed_records: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,7 +110,12 @@ class ExperienceStore(Protocol):
         genesis: bool = False,
     ) -> StoreState: ...
     def append(
-        self, life_id: str, writer_id: str, event_id: str, payload: bytes
+        self,
+        life_id: str,
+        writer_id: str,
+        event_id: str,
+        payload: bytes,
+        metadata: JournalMetadata | None = None,
     ) -> JournalEntry: ...
     def complete(
         self, life_id: str, writer_id: str, sequence: int, receipt: bytes
@@ -485,6 +541,184 @@ class Neo4jExperienceStore:
             self._receipt(tx, life_id, record, completed),
         )
 
+    @staticmethod
+    def _read_life(tx: ManagedTransaction, life_id: str) -> dict[str, Any] | None:
+        row = tx.run(
+            "MATCH (l:SophiaMemoryLife {life_id:$life_id}) "
+            "RETURN properties(l) AS state",
+            life_id=life_id,
+        ).single()
+        return cast(dict[str, Any], row["state"]) if row is not None else None
+
+    def _inspection_record(
+        self,
+        tx: ManagedTransaction,
+        life_id: str,
+        record: Mapping[str, Any],
+        admitted: int,
+        completed: int,
+        *,
+        include_payload: bool,
+    ) -> JournalReadRecord:
+        sequence, event_id = self._validate_record(record, admitted)
+        # Earlier journals lack the compact metadata projection. Read their
+        # checked payload only when scanning a bounded page or selected record.
+        if include_payload or "conversation_id" not in record:
+            payload = read_chunks(
+                tx, life_id, _journal_key(sequence), "payload", record
+            )
+        else:
+            payload = None
+        return JournalReadRecord(
+            sequence,
+            event_id,
+            record,
+            self._receipt(tx, life_id, record, completed),
+            payload,
+        )
+
+    def inspect_page(
+        self,
+        life_id: str,
+        *,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
+        after_sequence: int = 0,
+        high_watermark: int | None = None,
+        limit: int = 50,
+    ) -> JournalReadPage | None:
+        """Read a bounded life-ordered page without claiming or renewing a writer."""
+        _validate_id(life_id, "life ID")
+        if not 1 <= limit <= 200 or after_sequence < 0:
+            raise ValueError("invalid journal page")
+
+        def read(tx: ManagedTransaction) -> JournalReadPage | None:
+            state = self._read_life(tx, life_id)
+            if state is None:
+                return None
+            admitted, completed = self._watermarks(state)
+            upper = admitted if high_watermark is None else high_watermark
+            if not after_sequence <= upper <= admitted:
+                raise ValueError("journal cursor does not match the retained life")
+            records = [
+                cast(dict[str, Any], row["state"])
+                for row in tx.run(
+                    "MATCH (j:SophiaExperienceJournal {life_id:$life_id}) "
+                    "WHERE j.sequence > $after AND j.sequence <= $upper "
+                    "AND ($conversation_id IS NULL OR "
+                    "j.conversation_id IS NULL OR j.conversation_id=$conversation_id) "
+                    "AND ($request_id IS NULL OR "
+                    "j.request_id IS NULL OR j.request_id=$request_id) "
+                    "RETURN properties(j) AS state ORDER BY j.sequence LIMIT $limit",
+                    life_id=life_id,
+                    after=after_sequence,
+                    upper=upper,
+                    conversation_id=conversation_id,
+                    request_id=request_id,
+                    limit=limit + 1,
+                )
+            ]
+            next_sequence = (
+                records[limit - 1]["sequence"] if len(records) > limit else None
+            )
+            return JournalReadPage(
+                tuple(
+                    self._inspection_record(
+                        tx, life_id, record, admitted, completed, include_payload=False
+                    )
+                    for record in records[:limit]
+                ),
+                upper,
+                next_sequence,
+            )
+
+        with self._driver.session(database=self._database) as session:
+            return session.execute_read(read)
+
+    def inspect_entry(self, life_id: str, event_id: str) -> JournalReadRecord | None:
+        """Retrieve the one requested immutable journal record and checked payload."""
+        _validate_id(life_id, "life ID")
+        _validate_id(event_id, "event ID")
+
+        def read(tx: ManagedTransaction) -> JournalReadRecord | None:
+            state = self._read_life(tx, life_id)
+            if state is None:
+                return None
+            admitted, completed = self._watermarks(state)
+            record = self._journal_record(tx, life_id, event_id=event_id)
+            if record is None:
+                return None
+            return self._inspection_record(
+                tx, life_id, record, admitted, completed, include_payload=True
+            )
+
+        with self._driver.session(database=self._database) as session:
+            return session.execute_read(read)
+
+    def inspect_scopes(
+        self,
+        kind: Literal["life", "conversation", "request"],
+        *,
+        life_id: str | None = None,
+        conversation_id: str | None = None,
+        after_id: str | None = None,
+        limit: int = 50,
+    ) -> JournalScopePage:
+        """List indexed scopes, explicitly indicating legacy coverage gaps."""
+        if not 1 <= limit <= 200:
+            raise ValueError("invalid scope page limit")
+        if kind != "life" and not life_id:
+            raise ValueError("life ID is required for journal scopes")
+        if kind == "request" and not conversation_id:
+            raise ValueError("conversation ID is required for request scopes")
+
+        def read(tx: ManagedTransaction) -> JournalScopePage:
+            params: dict[str, Any] = {
+                "life_id": life_id,
+                "conversation_id": conversation_id,
+                "after_id": after_id,
+                "limit": limit + 1,
+            }
+            has_unindexed = False
+            if kind == "life":
+                rows = tx.run(
+                    "MATCH (l:SophiaMemoryLife) "
+                    "WHERE ($life_id IS NULL OR l.life_id=$life_id) "
+                    "AND ($after_id IS NULL OR l.life_id>$after_id) "
+                    "RETURN l.life_id AS identity, l.admitted_sequence AS watermark "
+                    "ORDER BY identity LIMIT $limit",
+                    **params,
+                )
+            else:
+                field = "conversation_id" if kind == "conversation" else "request_id"
+                has_unindexed = (
+                    tx.run(
+                        "MATCH (j:SophiaExperienceJournal {life_id:$life_id}) "
+                        "WHERE j.conversation_id IS NULL OR j.request_id IS NULL "
+                        "RETURN 1 AS present LIMIT 1",
+                        life_id=life_id,
+                    ).single()
+                    is not None
+                )
+                rows = tx.run(
+                    "MATCH (j:SophiaExperienceJournal {life_id:$life_id}) "
+                    f"WHERE j.{field} IS NOT NULL "
+                    "AND ($conversation_id IS NULL OR j.conversation_id=$conversation_id) "
+                    f"AND ($after_id IS NULL OR j.{field}>$after_id) "
+                    f"RETURN j.{field} AS identity, max(j.sequence) AS watermark "
+                    "ORDER BY identity LIMIT $limit",
+                    **params,
+                )
+            scopes = tuple((row["identity"], row["watermark"] or 0) for row in rows)
+            return JournalScopePage(
+                scopes[:limit],
+                scopes[limit - 1][0] if len(scopes) > limit else None,
+                has_unindexed,
+            )
+
+        with self._driver.session(database=self._database) as session:
+            return session.execute_read(read)
+
     def _ordered_journal(
         self, tx: ManagedTransaction, life_id: str, admitted: int
     ) -> Iterator[tuple[int, str, dict[str, Any]]]:
@@ -517,7 +751,12 @@ class Neo4jExperienceStore:
             self._receipt(tx, life_id, record, completed)
 
     def append(
-        self, life_id: str, writer_id: str, event_id: str, payload: bytes
+        self,
+        life_id: str,
+        writer_id: str,
+        event_id: str,
+        payload: bytes,
+        metadata: JournalMetadata | None = None,
     ) -> JournalEntry:
         _validate_id(event_id, "event ID")
         _validate_bytes(payload)
@@ -539,11 +778,12 @@ class Neo4jExperienceStore:
             sequence = admitted + 1
             tx.run(
                 "CREATE (j:SophiaExperienceJournal {life_id:$life_id, event_id:$event_id, sequence:$sequence}) "
-                "SET j += $manifest",
+                "SET j += $manifest, j += $metadata",
                 life_id=life_id,
                 event_id=event_id,
                 sequence=sequence,
                 manifest=chunk_manifest(payload, "payload"),
+                metadata=metadata.properties() if metadata is not None else {},
             ).consume()
             write_chunks(tx, life_id, _journal_key(sequence), "payload", payload)
             tx.run(
