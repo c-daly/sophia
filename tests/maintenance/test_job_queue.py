@@ -93,6 +93,30 @@ class TestMaintenanceQueue:
 
         assert job is None
 
+    def test_dequeue_zero_timeout_is_nonblocking(self) -> None:
+        """Redis BRPOP zero blocks; use the atomic ordered RPOP instead."""
+        self.mock_redis.eval.return_value = None
+
+        assert self.queue.dequeue(timeout=0) is None
+        self.mock_redis.brpop.assert_not_called()
+        args = self.mock_redis.eval.call_args.args
+        assert "RPOP" in args[0]
+        assert args[1:] == (len(PRIORITY_ORDER), *PRIORITY_ORDER)
+
+    def test_dequeue_zero_timeout_decodes_same_job(self) -> None:
+        data = {
+            "id": "maint-nowait",
+            "job_type": "consolidation",
+            "priority": "high",
+            "params": {"key": "value"},
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "attempts": 1,
+        }
+        self.mock_redis.eval.return_value = json.dumps(data).encode()
+
+        assert self.queue.dequeue(timeout=0) == MaintenanceJob(**data)
+        self.mock_redis.brpop.assert_not_called()
+
     def test_pending_count(self) -> None:
         """pending_count should return the sum of all priority queue lengths."""
         self.mock_redis.llen.side_effect = [2, 3, 1]

@@ -66,6 +66,7 @@ class MaintenanceScheduler:
         self._running = False
         self._semaphore: asyncio.Semaphore | None = None
         self._listener_thread: threading.Thread | None = None
+        self._dispatch_task: asyncio.Task[None] | None = None
         self._job_tasks: set[asyncio.Task] = set()
 
         if config.enabled:
@@ -222,7 +223,8 @@ class MaintenanceScheduler:
         logger.info("Maintenance scheduler started")
 
         # Run dispatch loop and periodic timer concurrently
-        tasks = [asyncio.create_task(self._dispatch_loop())]
+        self._dispatch_task = asyncio.create_task(self._dispatch_loop())
+        tasks = [self._dispatch_task]
         if self._config.periodic_enabled:
             tasks.append(asyncio.create_task(self._periodic_loop()))
         if self._config.rollup_enabled:
@@ -231,19 +233,57 @@ class MaintenanceScheduler:
         await asyncio.gather(*tasks)
 
     async def stop(self) -> None:
-        """Signal the scheduler to stop and drain in-flight jobs."""
+        """Stop taking work, finish acquired jobs, and drain one pending batch.
+
+        A bounded pass over pending work lets shutdown finish even if a handler
+        requeues a job or another producer continues enqueuing. Work remaining
+        in Redis is available to the next scheduler.
+        """
+        was_running = self._running
         self._running = False
         if self._event_bus is not None:
             self._event_bus.stop()
         if self._listener_thread is not None:
             await asyncio.to_thread(self._listener_thread.join, 5)
-        # Drain in-flight job tasks before closing Redis
+        # The normal dequeuer may still be awaiting its final one-second pop.
+        # Join it before snapshotting the tasks so it cannot add later work.
+        if self._dispatch_task is not None:
+            await asyncio.gather(self._dispatch_task, return_exceptions=True)
         if self._job_tasks:
             logger.info(
                 "Waiting for %d in-flight jobs to complete", len(self._job_tasks)
             )
             await asyncio.gather(*self._job_tasks, return_exceptions=True)
+        if was_running and self._semaphore is not None:
+            await self._drain_pending()
         logger.info("Maintenance scheduler stopped")
+
+    async def _drain_pending(self) -> None:
+        """Attempt the number of jobs already pending, without blocking pops."""
+        assert self._semaphore is not None
+        jobs: list[MaintenanceJob] = []
+        try:
+            count = await asyncio.to_thread(self._queue.pending_count)
+            for _ in range(count):
+                job = await asyncio.to_thread(self._queue.dequeue, 0)
+                if job is None:
+                    break
+                jobs.append(job)
+        except Exception:
+            logger.exception("Error draining dispatch queue")
+        finally:
+            # Select the batch before running its handlers. Retries from the
+            # batch stay in Redis rather than consuming this pass. Schedule
+            # acquired jobs even if drain selection was interrupted.
+            for job in jobs:
+                self._schedule_job(job)
+        if self._job_tasks:
+            await asyncio.gather(*self._job_tasks, return_exceptions=True)
+
+    def _schedule_job(self, job: MaintenanceJob) -> None:
+        task = asyncio.create_task(self._run_job_with_semaphore(job))
+        self._job_tasks.add(task)
+        task.add_done_callback(self._job_tasks.discard)
 
     async def _dispatch_loop(self) -> None:
         """Continuously dequeue and dispatch jobs."""
@@ -252,27 +292,11 @@ class MaintenanceScheduler:
                 job = await asyncio.to_thread(self._queue.dequeue, 1)
                 if job is None:
                     continue
-                assert self._semaphore is not None
-                task = asyncio.create_task(self._run_job_with_semaphore(job))
-                self._job_tasks.add(task)
-                task.add_done_callback(self._job_tasks.discard)
+                self._schedule_job(job)
             except Exception:
                 if self._running:
                     logger.exception("Error in dispatch loop")
                     await asyncio.sleep(1)
-        # Drain: process any remaining jobs after stop signal
-        while True:
-            try:
-                job = self._queue.dequeue(timeout=0)
-                if job is None:
-                    break
-                assert self._semaphore is not None
-                task = asyncio.create_task(self._run_job_with_semaphore(job))
-                self._job_tasks.add(task)
-                task.add_done_callback(self._job_tasks.discard)
-            except Exception:
-                logger.exception("Error draining dispatch queue")
-                break
 
     async def _run_job_with_semaphore(self, job: MaintenanceJob) -> None:
         """Run a job bounded by the concurrency semaphore."""
@@ -304,6 +328,8 @@ class MaintenanceScheduler:
                     except Exception:
                         logger.exception("Failed to fetch types for periodic scan")
                         all_types = []
+                    if not self._running:
+                        break
                     for td in all_types:
                         type_uuid = td.get("uuid", "")
                         if type_uuid:
@@ -392,7 +418,7 @@ class MaintenanceScheduler:
                 job, "handler_failed", started, prior_attempts, type(error).__name__
             )
             try:
-                self._queue.requeue(job)
+                await asyncio.to_thread(self._queue.requeue, job)
             except Exception as requeue_error:
                 self._observe_job(
                     job,
