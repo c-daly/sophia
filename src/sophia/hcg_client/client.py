@@ -608,6 +608,34 @@ class HCGClient(LogosHCGClient):
             )
         return results
 
+    def get_unique_is_a_parents(self, uuids: list[str]) -> dict[str, str]:
+        """Read unique upward memberships for the requested graph nodes.
+
+        Missing, ambiguous or inconsistent reified edges do not establish a
+        parent. This lookup is independent of any bounded general edge scan.
+        """
+        if not uuids:
+            return {}
+
+        query = """
+        UNWIND $uuids AS uuid
+        MATCH (edge:Node)-[:FROM]->(src:Node {uuid: uuid})
+        WHERE edge.relation = 'IS_A'
+        OPTIONAL MATCH (edge)-[:TO]->(tgt:Node)
+        RETURN src.uuid AS source,
+               CASE WHEN edge.source = src.uuid AND edge.target = tgt.uuid
+                    THEN tgt.uuid ELSE null END AS target
+        """
+        records = self._execute_read(query, {"uuids": sorted(set(uuids))})
+        parents: dict[str, list[str | None]] = {}
+        for record in records:
+            parents.setdefault(record["source"], []).append(record["target"])
+        return {
+            child: values[0]
+            for child, values in parents.items()
+            if len(values) == 1 and values[0] is not None
+        }
+
     def get_members_of_type(self, type_uuid: str) -> list[dict]:
         """Fetch content nodes that are members of *type_uuid* via an IS_A edge.
 
