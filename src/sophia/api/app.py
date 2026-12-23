@@ -311,6 +311,22 @@ async def _stop_proposal_delivery(worker: Any, task: asyncio.Task[Any]) -> None:
         logger.exception("Proposal delivery worker stopped with an error")
 
 
+async def _stop_feedback_delivery(
+    worker: FeedbackWorker | None, task: asyncio.Task[Any] | None
+) -> None:
+    if worker is not None:
+        worker.stop()
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.exception("Feedback worker stopped with an error")
+
+
 @asynccontextmanager
 async def _service_lifespan(
     app: FastAPI, resources: AsyncExitStack
@@ -772,14 +788,8 @@ async def _service_lifespan(
             app.state.cognitive_inspector = None
 
     # Stop feedback worker
-    if _feedback_worker:
-        _feedback_worker.stop()
-    if _feedback_worker_task:
-        _feedback_worker_task.cancel()
-        try:
-            await _feedback_worker_task
-        except asyncio.CancelledError:
-            pass
+    await _stop_feedback_delivery(_feedback_worker, _feedback_worker_task)
+    if _feedback_worker_task is not None:
         logger.info("Feedback worker stopped")
 
     # Stop Maintenance Scheduler
