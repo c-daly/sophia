@@ -192,25 +192,9 @@ class LanguageDecisionPublisher:
     ) -> tuple[Experience, AdmissionReceipt]:
         if entry.receipt is None or entry.payload is None:
             raise InvalidLanguageDecision("required experience is not committed")
-        try:
-            receipt = AdmissionReceipt.model_validate_json(entry.receipt)
-            journal_experience = Experience.from_wire_text(
-                json.loads(entry.payload)["experience"]
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise CorruptExperienceStore(
-                "invalid retained experience record"
-            ) from error
-        if (receipt.life_id, receipt.event_id, receipt.sequence) != (
-            life_id,
-            entry.event_id,
-            entry.sequence,
-        ):
-            raise CorruptExperienceStore("retained receipt identity disagrees")
-        decoded = self._experiences.readback(receipt)
-        if decoded.experience != journal_experience:
-            raise CorruptExperienceStore("retained experience disagrees with journal")
-        return decoded.experience, receipt
+        if life_id != self._experiences.life_id:
+            raise CorruptExperienceStore("retained receipt belongs to another life")
+        return self._experiences.read_committed_occurrence(entry)
 
     def read_occurrence(
         self, event_id: str

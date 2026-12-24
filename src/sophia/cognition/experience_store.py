@@ -157,6 +157,10 @@ _CONSTRAINTS = (
     "CREATE CONSTRAINT sophia_memory_chunk IF NOT EXISTS "
     "FOR (n:SophiaMemoryChunk) "
     "REQUIRE (n.life_id, n.record_key, n.kind, n.position) IS UNIQUE",
+    "CREATE INDEX sophia_experience_role_sequence IF NOT EXISTS "
+    "FOR (n:SophiaExperienceJournal) ON (n.life_id, n.role, n.sequence)",
+    "CREATE INDEX sophia_experience_conversation_sequence IF NOT EXISTS "
+    "FOR (n:SophiaExperienceJournal) ON (n.life_id, n.conversation_id, n.sequence)",
 )
 
 
@@ -650,6 +654,107 @@ class Neo4jExperienceStore:
                 return None
             return self._inspection_record(
                 tx, life_id, record, admitted, completed, include_payload=True
+            )
+
+        with self._driver.session(database=self._database) as session:
+            return session.execute_read(read)
+
+    def inspect_pending_followups(
+        self, life_id: str, *, after_sequence: int = 0, limit: int = 16
+    ) -> JournalReadPage | None:
+        """Find committed actions lacking a committed output in a bounded page."""
+        _validate_id(life_id, "life ID")
+        if not 1 <= limit <= 100 or after_sequence < 0:
+            raise ValueError("invalid pending action page")
+
+        def read(tx: ManagedTransaction) -> JournalReadPage | None:
+            state = self._read_life(tx, life_id)
+            if state is None:
+                return None
+            admitted, completed = self._watermarks(state)
+            records = [
+                cast(dict[str, Any], row["state"])
+                for row in tx.run(
+                    "MATCH (a:SophiaExperienceJournal {life_id:$life_id, role:'followup_communication'}) "
+                    "WHERE a.source = 'sophia' AND a.experience_kind = 'inference' "
+                    "AND a.sequence > $after AND a.sequence <= $completed "
+                    "AND NOT EXISTS { MATCH (o:SophiaExperienceJournal {life_id:$life_id}) "
+                    "WHERE o.event_id = 'followup-output:' + a.event_id AND o.sequence <= $completed "
+                    "AND o.source = 'hermes' AND o.role = 'assistant' AND o.experience_kind = 'output' "
+                    "AND a.event_id IN o.related_event_ids } "
+                    "RETURN properties(a) AS state ORDER BY a.sequence LIMIT $limit",
+                    life_id=life_id,
+                    after=after_sequence,
+                    completed=completed,
+                    limit=limit + 1,
+                )
+            ]
+            return JournalReadPage(
+                tuple(
+                    self._inspection_record(
+                        tx, life_id, record, admitted, completed, include_payload=False
+                    )
+                    for record in records[:limit]
+                ),
+                completed,
+                records[limit - 1]["sequence"] if len(records) > limit else None,
+            )
+
+        with self._driver.session(database=self._database) as session:
+            return session.execute_read(read)
+
+    def inspect_conversation_messages(
+        self,
+        life_id: str,
+        conversation_id: str,
+        *,
+        after_sequence: int = 0,
+        limit: int = 50,
+    ) -> JournalReadPage | None:
+        """Read completed message candidates through a fixed completion watermark.
+
+        Older entries with missing scope or role metadata are included as
+        bounded candidates for verification and scope filtering by readback.
+        """
+        _validate_id(life_id, "life ID")
+        _validate_id(conversation_id, "conversation ID")
+        if not 1 <= limit <= 100 or after_sequence < 0:
+            raise ValueError("invalid conversation page")
+
+        def read(tx: ManagedTransaction) -> JournalReadPage | None:
+            state = self._read_life(tx, life_id)
+            if state is None:
+                return None
+            admitted, completed = self._watermarks(state)
+            if after_sequence > completed:
+                raise ValueError("conversation cursor exceeds completed history")
+            records = [
+                cast(dict[str, Any], row["state"])
+                for row in tx.run(
+                    "MATCH (j:SophiaExperienceJournal {life_id:$life_id}) "
+                    "WHERE j.sequence > $after AND j.sequence <= $completed "
+                    "AND (j.conversation_id IS NULL OR j.conversation_id = $conversation_id) "
+                    "AND (j.source IS NULL OR j.source = 'hermes') "
+                    "AND (j.role IS NULL OR j.experience_kind IS NULL "
+                    "OR (j.role = 'user' AND j.experience_kind = 'observation') "
+                    "OR (j.role = 'assistant' AND j.experience_kind = 'output')) "
+                    "RETURN properties(j) AS state ORDER BY j.sequence LIMIT $limit",
+                    life_id=life_id,
+                    conversation_id=conversation_id,
+                    after=after_sequence,
+                    completed=completed,
+                    limit=limit + 1,
+                )
+            ]
+            return JournalReadPage(
+                tuple(
+                    self._inspection_record(
+                        tx, life_id, record, admitted, completed, include_payload=False
+                    )
+                    for record in records[:limit]
+                ),
+                completed,
+                records[limit - 1]["sequence"] if len(records) > limit else None,
             )
 
         with self._driver.session(database=self._database) as session:

@@ -29,6 +29,7 @@ from sophia.cognition.experience_store import (
     CorruptExperienceStore,
     JournalConflictError,
     JournalEntry,
+    JournalMetadata,
     Neo4jExperienceStore,
     OwnershipError,
     StoreState,
@@ -69,6 +70,79 @@ def isolated_life():
                     "'SophiaProposalStep']) DETACH DELETE n",
                     life_id=life_id,
                 ).consume()
+
+
+def test_conversation_and_pending_action_pages_use_completion_watermark(isolated_life):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "owner")
+    now = datetime.now(timezone.utc).isoformat()
+
+    def metadata(conversation, role, kind, source="hermes", related=()):
+        return JournalMetadata(
+            conversation_id=conversation,
+            request_id="fixture-request",
+            experience_kind=kind,
+            source=source,
+            role=role,
+            occurred_at=now,
+            produced_at=None,
+            related_event_ids=related,
+        )
+
+    def append(event_id, index, *, complete=True):
+        entry = store.append(life, "owner", event_id, event_id.encode(), index)
+        if complete:
+            store.complete(life, "owner", entry.sequence, b"fixture-receipt")
+        return entry.sequence
+
+    other = append("other", metadata("elsewhere", "user", "observation"))
+    first = append(
+        "action-one",
+        metadata("fixture", "followup_communication", "inference", "sophia"),
+    )
+    legacy = append("legacy", None)
+    second = append(
+        "action-two",
+        metadata("fixture", "followup_communication", "inference", "sophia"),
+    )
+    foreground = append("foreground", metadata("fixture", "assistant", "output"))
+    pending = append(
+        "followup-output:action-one",
+        metadata("fixture", "assistant", "output", related=("action-one",)),
+        complete=False,
+    )
+    assert (other, first, legacy, second, foreground, pending) == (1, 2, 3, 4, 5, 6)
+    page = store.inspect_pending_followups(life, limit=1)
+    assert page.high_watermark == foreground and page.next_sequence == first
+    assert [record.event_id for record in page.records] == ["action-one"]
+    page = store.inspect_pending_followups(life, after_sequence=first, limit=1)
+    assert page.next_sequence is None
+    assert [record.event_id for record in page.records] == ["action-two"]
+
+    page = store.inspect_conversation_messages(life, "fixture", limit=1)
+    assert page.high_watermark == foreground and page.next_sequence == legacy
+    assert [record.event_id for record in page.records] == ["legacy"]
+    page = store.inspect_conversation_messages(
+        life, "fixture", after_sequence=legacy, limit=1
+    )
+    assert page.high_watermark == foreground and page.next_sequence is None
+    assert [record.event_id for record in page.records] == ["foreground"]
+    with pytest.raises(ValueError, match="completed history"):
+        store.inspect_conversation_messages(life, "fixture", after_sequence=pending)
+
+    store.complete(life, "owner", pending, b"fixture-receipt")
+    page = store.inspect_pending_followups(life)
+    assert page.high_watermark == pending and page.next_sequence is None
+    assert [record.event_id for record in page.records] == ["action-two"]
+    page = store.inspect_conversation_messages(
+        life, "fixture", after_sequence=foreground
+    )
+    assert page.high_watermark == pending and page.next_sequence is None
+    assert [record.event_id for record in page.records] == [
+        "followup-output:action-one"
+    ]
+    store.release(life, "owner")
 
 
 def test_journal_checkpoint_suffix_and_retry(isolated_life):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -20,7 +21,12 @@ from sophia.cognition.experience import (
     ExperienceDecoder,
     ExperienceEncoder,
 )
-from sophia.cognition.experience_store import Neo4jExperienceStore, OwnershipError
+from sophia.cognition.experience_store import (
+    CorruptExperienceStore,
+    JournalReadRecord,
+    Neo4jExperienceStore,
+    OwnershipError,
+)
 from sophia.operational_inspection import OperationalInspectionRecorder
 
 logger = logging.getLogger(__name__)
@@ -99,6 +105,32 @@ class ExperienceCoordinator:
     def readback(self, receipt: AdmissionReceipt) -> DecodedExperience:
         """Decode the actual retained occurrence addressed by a durable receipt."""
         return self._decoder.decode(self._memory.readback(receipt))
+
+    def read_committed_occurrence(
+        self, entry: JournalReadRecord
+    ) -> tuple[Experience, AdmissionReceipt]:
+        """Verify journal identity and actual retained material in the active life."""
+        if entry.receipt is None or entry.payload is None:
+            raise CorruptExperienceStore("required occurrence is not committed")
+        try:
+            receipt = AdmissionReceipt.model_validate_json(entry.receipt)
+            journal_experience = Experience.from_wire_text(
+                json.loads(entry.payload)["experience"]
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise CorruptExperienceStore(
+                "invalid retained experience record"
+            ) from error
+        if (receipt.life_id, receipt.event_id, receipt.sequence) != (
+            self.life_id,
+            entry.event_id,
+            entry.sequence,
+        ):
+            raise CorruptExperienceStore("retained receipt identity disagrees")
+        decoded = self.readback(receipt)
+        if decoded.experience != journal_experience:
+            raise CorruptExperienceStore("retained experience disagrees with journal")
+        return decoded.experience, receipt
 
 
 class ExperienceService:

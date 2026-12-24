@@ -114,6 +114,13 @@ class FollowupCommunicationSelector:
         if retained is None:
             return None
         occurrence, receipt = retained
+        return self.verify_action(occurrence, receipt), receipt
+
+    @classmethod
+    def verify_action(
+        cls, occurrence: Experience, receipt: AdmissionReceipt
+    ) -> FollowupCommunication:
+        """Validate an already verified occurrence's selected-action material."""
         content = occurrence.content
         if (
             occurrence.kind != ExperienceKind.INFERENCE
@@ -131,11 +138,11 @@ class FollowupCommunicationSelector:
             raise CorruptExperienceStore("invalid retained follow-up action") from error
         if (
             content.get("action_digest") != action.digest()
-            or self._action_experience(action) != occurrence
+            or cls._action_experience(action) != occurrence
             or receipt.sequence <= action.based_on_sequence
         ):
             raise CorruptExperienceStore("retained follow-up action is inconsistent")
-        return action, receipt
+        return action
 
     def consider_turn(
         self, conversation_id: str, request_id: str

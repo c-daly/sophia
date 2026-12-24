@@ -297,10 +297,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.experience_coordinator = None
         app.state.delivery_coordinator = None
         app.state.cognitive_inspector = None
+        app.state.conversation_transcript = None
         await asyncio.to_thread(flush_telemetry)
 
 
-async def _stop_proposal_delivery(worker: Any, task: asyncio.Task[Any]) -> None:
+async def _stop_owner_delivery(
+    worker: Any, task: asyncio.Task[Any], label: str = "Proposal delivery"
+) -> None:
     if not task.done():
         worker.stop()
     try:
@@ -308,7 +311,7 @@ async def _stop_proposal_delivery(worker: Any, task: asyncio.Task[Any]) -> None:
     except asyncio.CancelledError:
         pass
     except Exception:
-        logger.exception("Proposal delivery worker stopped with an error")
+        logger.exception("%s worker stopped with an error", label)
 
 
 async def _stop_feedback_delivery(
@@ -343,8 +346,11 @@ async def _service_lifespan(
     app.state.experience_coordinator = None
     app.state.delivery_coordinator = None
     app.state.cognitive_inspector = None
+    app.state.conversation_transcript = None
     experience_service = None
     operational_recorder = None
+    followup_worker = None
+    followup_worker_task = None
 
     # Initialize feedback system (non-critical, graceful degradation)
     feedback_config = FeedbackConfig()
@@ -588,6 +594,7 @@ async def _service_lifespan(
             _proposal_processor = None
 
     if experience_service is not None and _hcg_client is not None:
+        from sophia.cognition.conversation_transcript import ConversationTranscript
         from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
         from sophia.ingestion.association_delivery import AssociationDelivery
         from sophia.ingestion.association_store import Neo4jAssociationPlanStore
@@ -596,6 +603,12 @@ async def _service_lifespan(
         )
 
         experiences = experience_service.coordinator
+        decision_journal = Neo4jExperienceStore(
+            _hcg_client.driver, _hcg_client.database
+        )
+        app.state.conversation_transcript = ConversationTranscript(
+            experiences, decision_journal
+        )
         binding_registry = Neo4jGraphBindingRegistry(
             _hcg_client,
             experiences.life_id,
@@ -621,12 +634,12 @@ async def _service_lifespan(
             from sophia.cognition.followup_communication import (
                 FollowupCommunicationSelector,
             )
+            from sophia.cognition.followup_realization import (
+                FollowupCommunicationWorker,
+            )
             from sophia.cognition.language_decisions import LanguageDecisionPublisher
             from sophia.ingestion.language_selection import LanguageSelection
 
-            decision_journal = Neo4jExperienceStore(
-                _hcg_client.driver, _hcg_client.database
-            )
             decision_cache = Redis.from_url(
                 feedback_config.redis.url,
                 socket_connect_timeout=0.5,
@@ -648,6 +661,32 @@ async def _service_lifespan(
             followup_selector = FollowupCommunicationSelector(
                 experiences, decision_publisher
             )
+            hermes_token = get_env_value("HERMES_API_KEY") or get_env_value(
+                "HERMES_API_TOKEN"
+            )
+            if hermes_token:
+                try:
+                    followup_worker = FollowupCommunicationWorker(
+                        experiences,
+                        decision_journal,
+                        followup_selector,
+                        hermes_url=feedback_config.hermes_url,
+                        hermes_token=hermes_token,
+                        timeout=feedback_config.worker_timeout,
+                    )
+                    followup_worker_task = asyncio.create_task(followup_worker.start())
+                    resources.push_async_callback(
+                        _stop_owner_delivery,
+                        followup_worker,
+                        followup_worker_task,
+                        "Follow-up realization",
+                    )
+                except ValueError:
+                    logger.warning("Follow-up realization configuration unavailable")
+            else:
+                logger.info(
+                    "Follow-up actions remain retained until Hermes authorization is configured"
+                )
         app.state.delivery_coordinator = ConversationDeliveryCoordinator(
             experiences,
             _proposal_processor,
@@ -672,7 +711,7 @@ async def _service_lifespan(
             )
             _proposal_worker_task = asyncio.create_task(_proposal_worker.start())
             resources.push_async_callback(
-                _stop_proposal_delivery, _proposal_worker, _proposal_worker_task
+                _stop_owner_delivery, _proposal_worker, _proposal_worker_task
             )
             logger.info("Proposal processing worker initialized")
         except Exception as e:
@@ -817,8 +856,13 @@ async def _service_lifespan(
 
     # Stop proposal worker
     if _proposal_worker and _proposal_worker_task:
-        await _stop_proposal_delivery(_proposal_worker, _proposal_worker_task)
+        await _stop_owner_delivery(_proposal_worker, _proposal_worker_task)
         logger.info("Proposal worker stopped")
+
+    if followup_worker is not None and followup_worker_task is not None:
+        await _stop_owner_delivery(
+            followup_worker, followup_worker_task, "Follow-up realization"
+        )
 
     if experience_service is not None:
         try:
@@ -829,6 +873,7 @@ async def _service_lifespan(
             app.state.experience_coordinator = None
             app.state.delivery_coordinator = None
             app.state.cognitive_inspector = None
+            app.state.conversation_transcript = None
 
     # Stop feedback worker
     await _stop_feedback_delivery(_feedback_worker, _feedback_worker_task)
@@ -883,8 +928,10 @@ def create_app() -> FastAPI:
     )
 
     from sophia.api.cognitive_inspection import router as cognitive_inspection_router
+    from sophia.api.conversations import router as conversations_router
 
     app.include_router(cognitive_inspection_router)
+    app.include_router(conversations_router)
 
     FastAPIInstrumentor.instrument_app(app)
 
