@@ -1,7 +1,9 @@
 """Real decision readback and Redis projection on explicitly disposable stores."""
 
 from datetime import datetime, timedelta, timezone
+import json
 import os
+from pathlib import Path
 from uuid import uuid4
 
 from logos_events.language import (
@@ -11,6 +13,7 @@ from logos_events.language import (
     InformAct,
     LanguageDecision,
     OccurrenceEvidence,
+    assistant_output_id,
     decision_key,
     first_decision_id,
     user_generation,
@@ -32,10 +35,12 @@ from sophia.cognition.experience import (
 )
 from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.experience_store import Neo4jExperienceStore
+from sophia.cognition.followup_communication import FollowupCommunicationSelector
 from sophia.cognition.language_decisions import (
     LanguageDecisionConflict,
     LanguageDecisionPublisher,
 )
+from sophia.ingestion.conversation_delivery import ConversationDeliveryCoordinator
 
 pytestmark = pytest.mark.integration
 
@@ -218,3 +223,200 @@ def test_real_decision_retention_timeout_restart_and_exact_retry(
     finally:
         restored.close()
         control.delete(key)
+
+
+@pytest.mark.parametrize("first", ["output", "decision"])
+def test_real_followup_reconciles_both_inputs_and_reopens_action(
+    disposable_stores, first
+):
+    driver, cache, _, life_id = disposable_stores
+    journal = Neo4jExperienceStore(driver)
+    received_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+    conversation_id = f"late-conversation-{uuid4()}"
+    request_id = "question"
+    origin_id = user_observation_id(conversation_id, request_id)
+    output_id = assistant_output_id(conversation_id, request_id)
+    generation = user_generation(conversation_id, request_id, received_at)
+    decision_id = first_decision_id(life_id, conversation_id, request_id, generation)
+    key = decision_key(life_id, conversation_id, request_id, generation)
+    output_payload = {
+        "text": "I am considering the available material.",
+        "provider": "controlled",
+    }
+    output_time = (received_at + timedelta(seconds=1)).isoformat()
+    output = {
+        "version": 1,
+        "id": "output-transport",
+        "event_id": output_id,
+        "kind": "experience",
+        "experience_kind": "output",
+        "conversation_id": conversation_id,
+        "request_id": request_id,
+        "source": "hermes",
+        "role": "assistant",
+        "occurred_at": output_time,
+        "created_at": output_time,
+        "generation": None,
+        "payload": output_payload,
+        "related_event_ids": [origin_id],
+    }
+
+    memory = ContinuingMemory(journal, life_id)
+    try:
+        service = ExperienceCoordinator(
+            memory, ExperienceEncoder(), ExperienceDecoder()
+        )
+        publisher = LanguageDecisionPublisher(service, journal, cache)
+        support = service.admit(
+            Experience(
+                life_id=life_id,
+                event_id="prior-fact",
+                conversation_id=conversation_id,
+                request_id="prior-request",
+                kind=ExperienceKind.OBSERVATION,
+                source="hermes",
+                role="user",
+                occurred_at=received_at - timedelta(seconds=30),
+                content_json=canonical_json({"text": "Pavo follows Tero."}),
+            )
+        )
+        origin = service.admit(
+            Experience(
+                life_id=life_id,
+                event_id=origin_id,
+                conversation_id=conversation_id,
+                request_id=request_id,
+                kind=ExperienceKind.OBSERVATION,
+                source="hermes",
+                role="user",
+                occurred_at=received_at,
+                content_json=canonical_json({"text": "Whom does Pavo follow?"}),
+            )
+        )
+        decision = LanguageDecision(
+            decision_id=decision_id,
+            life_id=life_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            user_event_id=origin_id,
+            user_generation=generation,
+            based_on_sequence=origin.sequence,
+            decided_at=received_at + timedelta(milliseconds=500),
+            act=InformAct(
+                claims=(
+                    DirectedClaim(
+                        claim_id="follows",
+                        subject=EntityTerm(ref="pavo", label="Pavo"),
+                        predicate=EntityTerm(ref="follows", label="follows"),
+                        object=EntityTerm(ref="tero", label="Tero"),
+                        support_refs=("prior",),
+                    ),
+                )
+            ),
+            evidence=(
+                OccurrenceEvidence(
+                    ref="prior",
+                    life_id=life_id,
+                    event_id=support.event_id,
+                    sequence=support.sequence,
+                    whole_digest=support.whole_digest,
+                    material_members_digest=support.material_members_digest,
+                ),
+            ),
+        )
+
+        # Leave both inputs permanently committed without performing the action
+        # step, modeling interruption before intake acknowledges completion.
+        intake = ConversationDeliveryCoordinator(service, None)
+        if first == "output":
+            output_receipt = intake.process_message(output).receipt
+            decision_receipt = publisher.publish(decision).receipt
+        else:
+            decision_receipt = publisher.publish(decision).receipt
+            output_receipt = intake.process_message(output).receipt
+        assert memory.sequence == 4
+        assert cache.delete(key) == 1
+    finally:
+        memory.close()
+
+    restored = ContinuingMemory(Neo4jExperienceStore(driver), life_id)
+    try:
+        service = ExperienceCoordinator(
+            restored, ExperienceEncoder(), ExperienceDecoder()
+        )
+        publisher = LanguageDecisionPublisher(service, journal, cache)
+        selector = FollowupCommunicationSelector(service, publisher)
+        intake = ConversationDeliveryCoordinator(
+            service, None, followup_selector=selector
+        )
+        outcome = intake.process_message(output)
+        selected = outcome.followup_communication
+        assert outcome.receipt == output_receipt
+        assert selected.status == "selected"
+        action, action_receipt = selected.action, selected.receipt
+        assert action.decision == decision
+        assert action.decision_sequence == decision_receipt.sequence
+        assert action.foreground_output_sequence == output_receipt.sequence
+        assert action_receipt.sequence == restored.sequence == 5
+        assert (
+            service.readback(output_receipt).experience.content["payload"]
+            == output_payload
+        )
+        assert cache.get(key) is None
+    finally:
+        restored.close()
+
+    reopened = ContinuingMemory(Neo4jExperienceStore(driver), life_id)
+    try:
+        service = ExperienceCoordinator(
+            reopened, ExperienceEncoder(), ExperienceDecoder()
+        )
+        publisher = LanguageDecisionPublisher(service, journal, cache)
+        selector = FollowupCommunicationSelector(service, publisher)
+        assert selector.read_action(action.action_id) == (action, action_receipt)
+        retry = selector.consider_turn(conversation_id, request_id)
+        assert retry.status == "already_selected"
+        assert retry.action == action and retry.receipt == action_receipt
+        assert reopened.sequence == 5
+        assert cache.get(key) is None
+
+        # Optional evidence export for an independent downstream realization
+        # qualification. Ordinary test runs write no external artifacts.
+        artifact_dir = os.getenv("SOPHIA_FOLLOWUP_QUALIFICATION_DIR")
+        if artifact_dir:
+            evidence = {
+                "profile": "controlled supplied decision; actual Neo4j, Cliste and Redis",
+                "first_arrival": first,
+                "action": json.loads(action.canonical_json()),
+                "canonical_action": action.canonical_json(),
+                "action_digest": action.digest(),
+                "action_receipt": action_receipt.model_dump(mode="json"),
+                "readbacks": {
+                    name: {
+                        "receipt": item.model_dump(mode="json"),
+                        "experience": json.loads(
+                            service.readback(item).experience.wire_text()
+                        ),
+                    }
+                    for name, item in (
+                        ("support", support),
+                        ("observation", origin),
+                        ("foreground_output", output_receipt),
+                        ("decision", decision_receipt),
+                        ("action", action_receipt),
+                    )
+                },
+                "observed": {
+                    "interruption_before_action_committed": True,
+                    "inputs_retained_after_interruption": 4,
+                    "selector_on_retry": selected.status,
+                    "reopened_retry": retry.status,
+                    "projection_after_expiry": None,
+                    "final_sequence": reopened.sequence,
+                    "output_preserved": True,
+                },
+            }
+            path = Path(artifact_dir) / f"followup-owner-qualification-{first}.json"
+            path.write_text(json.dumps(evidence, indent=2, ensure_ascii=False) + "\n")
+    finally:
+        reopened.close()

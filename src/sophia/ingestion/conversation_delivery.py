@@ -12,6 +12,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from logos_events.language import assistant_output_id
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -45,6 +46,10 @@ from sophia.ingestion.proposal_processing_store import ProposalProcessingConflic
 from sophia.ingestion.proposal_processor import ProposalProcessor
 
 if TYPE_CHECKING:
+    from sophia.cognition.followup_communication import (
+        FollowupCommunicationSelector,
+        FollowupSelectionResult,
+    )
     from sophia.cognition.language_decisions import LanguageDecisionPublication
     from sophia.ingestion.language_selection import LanguageSelection
 
@@ -341,6 +346,7 @@ class DeliveryOutcome:
     context: list[dict[str, Any]] | None = None
     graph_result: dict[str, Any] | None = None
     language_decision: LanguageDecisionPublication | None = None
+    followup_communication: FollowupSelectionResult | None = None
 
 
 class ConversationDeliveryCoordinator:
@@ -352,11 +358,13 @@ class ConversationDeliveryCoordinator:
         processor: ProposalProcessor | None,
         associations: AssociationDelivery | None = None,
         language_selection: LanguageSelection | None = None,
+        followup_selector: FollowupCommunicationSelector | None = None,
     ) -> None:
         self._experiences = experiences
         self._processor = processor
         self._associations = associations
         self._language_selection = language_selection
+        self._followup_selector = followup_selector
         self._lock = RLock()
 
     def ensure_ready(self) -> None:
@@ -403,10 +411,25 @@ class ConversationDeliveryCoordinator:
             if delivery.kind == "experience":
                 # A failed extraction has no new graph result; its known outcome
                 # supersedes the earlier generation without asserting absence of facts.
+                followup = None
+                if (
+                    self._followup_selector is not None
+                    and delivery.source == "hermes"
+                    and delivery.role == "assistant"
+                    and delivery.experience_kind == ExperienceKind.OUTPUT
+                    and delivery.event_id
+                    == assistant_output_id(
+                        delivery.conversation_id, delivery.request_id
+                    )
+                ):
+                    followup = self._followup_selector.consider_turn(
+                        delivery.conversation_id, delivery.request_id
+                    )
                 return DeliveryOutcome(
                     delivery,
                     receipt,
                     context=[] if delivery.generation is not None else None,
+                    followup_communication=followup,
                 )
             return self._process_graph(delivery, receipt, material)
 
@@ -507,12 +530,21 @@ class ConversationDeliveryCoordinator:
                     )
                 )
                 logger.warning("Language selection failed (%s)", type(error).__name__)
+        followup = None
+        if publication is not None and self._followup_selector is not None:
+            # The decision is already committed, even if its Redis projection
+            # is unavailable. If the corresponding output is committed too,
+            # assess the evidence-backed follow-up before acknowledging intake.
+            followup = self._followup_selector.consider_turn(
+                delivery.conversation_id, delivery.request_id
+            )
         return DeliveryOutcome(
             delivery,
             receipt,
             context=context,
             graph_result=result,
             language_decision=publication,
+            followup_communication=followup,
         )
 
     def _record_graph_failure(

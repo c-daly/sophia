@@ -608,6 +608,7 @@ async def _service_lifespan(
             owned_transaction=experiences.run_owned_transaction,
         )
         language_selection = None
+        followup_selector = None
         if (
             get_env_value("SOPHIA_LANGUAGE_DECISIONS_ENABLED", default="false")
             or "false"
@@ -616,6 +617,9 @@ async def _service_lifespan(
 
             from sophia.cognition.directed_relation_selection import (
                 DirectedRelationSelector,
+            )
+            from sophia.cognition.followup_communication import (
+                FollowupCommunicationSelector,
             )
             from sophia.cognition.language_decisions import LanguageDecisionPublisher
             from sophia.ingestion.language_selection import LanguageSelection
@@ -632,20 +636,24 @@ async def _service_lifespan(
             relation_selector = DirectedRelationSelector(
                 _hcg_client.driver, _hcg_client.database, experiences, decision_journal
             )
+            decision_publisher = LanguageDecisionPublisher(
+                experiences,
+                decision_journal,
+                decision_cache,
+                graph_verifier=relation_selector.verify_graph_evidence,
+            )
             language_selection = LanguageSelection(
-                LanguageDecisionPublisher(
-                    experiences,
-                    decision_journal,
-                    decision_cache,
-                    graph_verifier=relation_selector.verify_graph_evidence,
-                ),
-                relation_selector,
+                decision_publisher, relation_selector
+            )
+            followup_selector = FollowupCommunicationSelector(
+                experiences, decision_publisher
             )
         app.state.delivery_coordinator = ConversationDeliveryCoordinator(
             experiences,
             _proposal_processor,
             AssociationDelivery(experiences, binding_registry, association_plans),
             language_selection,
+            followup_selector,
         )
 
     # Raw experience admission remains possible when graph processing is unavailable.

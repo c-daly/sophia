@@ -222,10 +222,17 @@ class LanguageDecisionPublisher:
 
     def read_decision(self, decision_id: str) -> LanguageDecision | None:
         """Recover the exact previously selected meaning before attempting a retry."""
+        retained = self.read_decision_with_receipt(decision_id)
+        return None if retained is None else retained[0]
+
+    def read_decision_with_receipt(
+        self, decision_id: str
+    ) -> tuple[LanguageDecision, AdmissionReceipt] | None:
+        """Recover the actual selected meaning and its verified journal sequence."""
         retained = self.read_occurrence(decision_id)
         if retained is None:
             return None
-        experience, _ = retained
+        experience, receipt = retained
         content = experience.content
         if (
             experience.kind != ExperienceKind.INFERENCE
@@ -245,7 +252,11 @@ class LanguageDecisionPublisher:
             or self._decision_experience(decision) != experience
         ):
             raise CorruptExperienceStore("retained language decision is inconsistent")
-        return decision
+        if receipt.sequence <= decision.based_on_sequence:
+            raise CorruptExperienceStore(
+                "retained decision precedes its recorded basis"
+            )
+        return decision, receipt
 
     def _verify_origin_and_support(self, decision: LanguageDecision) -> None:
         # The basis must be a real, completed journal sequence, not a supplied

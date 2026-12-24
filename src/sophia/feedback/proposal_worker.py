@@ -173,6 +173,40 @@ class ProposalWorker:
                         ),
                     ),
                 )
+            followup = outcome.followup_communication
+            if followup is not None:
+                action_receipt = followup.receipt
+                reference = (
+                    (
+                        EvidenceReference(
+                            kind="occurrence",
+                            id=action_receipt.event_id,
+                            life_id=action_receipt.life_id,
+                            digest=action_receipt.whole_digest,
+                            relation="retained_followup_communication",
+                        ),
+                    )
+                    if action_receipt is not None
+                    else ()
+                )
+                observed = action_receipt or receipt
+                self._inspection.record(
+                    ContextDetail(
+                        disposition="followup_communication_selection",
+                        status=followup.status,
+                    ),
+                    "followup_communication_" + followup.status,
+                    CognitiveCorrelation(
+                        life_id=observed.life_id,
+                        event_id=observed.event_id,
+                        conversation_id=conversation_id,
+                        request_id=request_id,
+                        sequence=observed.sequence,
+                        occurred_at=observed.occurred_at,
+                    ),
+                    reason=followup.reason,
+                    references=reference,
+                )
         except Exception:
             self._inspection.note_drop()
 
