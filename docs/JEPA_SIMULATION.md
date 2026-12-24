@@ -34,8 +34,8 @@ The backend is selected via the `JEPA_BACKEND` environment variable:
 ### Using the PoC Backend
 
 ```bash
-# Install with ML dependencies
-poetry install --with ml
+# Install the separately locked GPU ML runtime
+poetry --directory deployment/ml install
 
 # Configure and run
 export JEPA_BACKEND=poc
@@ -43,8 +43,12 @@ export JEPA_WEIGHTS_PATH=/path/to/checkpoint.pth
 export JEPA_DEVICE=cuda:0
 
 # Start Sophia service
-poetry run uvicorn sophia.api.app:app --reload
+poetry --project deployment/ml run uvicorn sophia.api.app:app --reload
 ```
+
+For CPU execution, install the ordinary project's optional ML group with
+`poetry install --with ml`, set `JEPA_DEVICE=cpu`, and run the service from
+the ordinary environment.
 
 ### Health Status
 

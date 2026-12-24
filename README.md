@@ -50,6 +50,21 @@ Uses `logos_config` for ports/settings. Sophia API runs on port 47000; infrastru
 | Milvus | 19530 |
 | Redis | 6379 |
 
+### Observability
+
+The API initializes Foundry traces and metrics using the `OTEL_*` environment
+settings. Host launches default to `http://localhost:4317` and service identity
+`sophia`. Start the shared [logos-otel](https://github.com/c-daly/logos-otel)
+deployment independently. For containers, set `OTEL_EXPORTER_OTLP_ENDPOINT` to
+the collector's reachable gRPC address. Test containers disable telemetry by
+default. To opt in, set `OTEL_SDK_DISABLED=false` and the collector endpoint.
+An empty endpoint disables network export and `OTEL_SDK_DISABLED=true` disables
+SDK initialization.
+
+The proposal worker records delivery event and request identifiers, processing
+duration, context publication, and associative-memory admission, recall and
+decoding spans.
+
 ## Development
 
 See [AGENTS.md](AGENTS.md) for development guidelines.

@@ -1,91 +1,420 @@
-"""Background worker that processes proposals from the Redis queue."""
+"""Reliable FIFO delivery through the owned Sophia conversation coordinator."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from time import monotonic
 from typing import TYPE_CHECKING
 
-from sophia.feedback.proposal_queue import ProposalQueue
+from logos_observability.cognition import (
+    Availability,
+    CognitiveCorrelation,
+    ContextDetail,
+    DeliveryDetail,
+    EvidenceReference,
+)
+from opentelemetry import metrics, trace
+from opentelemetry.trace import StatusCode
+
+from sophia.operational_inspection import OperationalInspectionRecorder
+from sophia.feedback.proposal_queue import Claim, ProposalQueue
+from sophia.ingestion.delivery_errors import InvalidDelivery
 
 if TYPE_CHECKING:
-    from sophia.ingestion.proposal_processor import ProposalProcessor
+    from sophia.ingestion.conversation_delivery import (
+        ConversationDeliveryCoordinator,
+        DeliveryOutcome,
+    )
 
 logger = logging.getLogger(__name__)
+tracer = trace.get_tracer(__name__)
+meter = metrics.get_meter(__name__)
+_delivery_duration = meter.create_histogram(
+    "sophia.delivery.duration",
+    unit="ms",
+    description="Claim processing attempt duration",
+)
+
+
+@dataclass(frozen=True)
+class _DeliveryObservation:
+    correlation: CognitiveCorrelation
+    detail: DeliveryDetail
+    availability: Availability
+    references: tuple[EvidenceReference, ...] = ()
+
+
+def _identifier(value: object) -> str | None:
+    """Keep exact bounded identities and omit oversized or malformed metadata."""
+    return value if isinstance(value, str) and 0 < len(value) <= 512 else None
 
 
 class ProposalWorker:
-    """Background worker that dequeues proposals and runs ProposalProcessor."""
+    """Keep a claim recoverable until its durable experience and graph effects finish."""
 
     def __init__(
         self,
         queue: ProposalQueue,
-        processor: ProposalProcessor,
+        coordinator: ConversationDeliveryCoordinator,
         context_ttl: int = 3600,
         error_backoff: float = 1.0,
-    ):
+        *,
+        inspection: OperationalInspectionRecorder | None = None,
+    ) -> None:
+        if error_backoff <= 0:
+            raise ValueError("error backoff must be positive")
         self.queue = queue
-        self.processor = processor
+        self.coordinator = coordinator
         self.context_ttl = context_ttl
-        # Seconds to wait after a dequeue error before retrying, so a Redis
-        # outage throttles the loop instead of spinning hot.
         self._error_backoff = error_backoff
+        self._failures = 0
         self._running = False
+        self._stopping = asyncio.Event()
+        self._recovered = False
+        self._active_event_id: str | None = None
+        self._inspection = inspection
+        self._observation: _DeliveryObservation | None = None
+
+    def _observe_claim(self, claim: Claim) -> None:
+        if self._inspection is None:
+            return
+        try:
+            message = claim.message or {}
+            # Claim metadata is pre-validation. Raw messages never enter the recorder.
+            self._observation = _DeliveryObservation(
+                correlation=CognitiveCorrelation(
+                    event_id=_identifier(message.get("event_id")),
+                    conversation_id=_identifier(message.get("conversation_id")),
+                    request_id=_identifier(message.get("request_id")),
+                ),
+                detail=DeliveryDetail(
+                    status="claimed", queue_event_id=_identifier(message.get("id"))
+                ),
+                availability="partial",
+            )
+            self._observe_delivery("claimed")
+        except Exception:
+            self._inspection.note_drop()
+
+    def _observe_processed(self, outcome: DeliveryOutcome) -> None:
+        if self._inspection is None:
+            return
+        try:
+            delivery, receipt = outcome.delivery, outcome.receipt
+            event_id = _identifier(delivery.event_id)
+            conversation_id = _identifier(delivery.conversation_id)
+            request_id = _identifier(delivery.request_id)
+            self._observation = _DeliveryObservation(
+                correlation=CognitiveCorrelation(
+                    life_id=receipt.life_id,
+                    event_id=event_id,
+                    conversation_id=conversation_id,
+                    request_id=request_id,
+                    sequence=receipt.sequence,
+                    occurred_at=delivery.occurred_at,
+                    produced_at=delivery.produced_at,
+                ),
+                detail=DeliveryDetail(
+                    status="processed",
+                    queue_event_id=_identifier(delivery.id),
+                    source=_identifier(delivery.source),
+                    role=_identifier(delivery.role),
+                    payload_kind=delivery.experience_kind,
+                    context_generation=delivery.generation,
+                ),
+                availability=(
+                    "available"
+                    if event_id and conversation_id and request_id
+                    else "partial"
+                ),
+                references=(
+                    (
+                        EvidenceReference(
+                            kind="occurrence",
+                            id=receipt.event_id,
+                            life_id=receipt.life_id,
+                            digest=receipt.whole_digest,
+                            relation="admitted",
+                        ),
+                    )
+                    if event_id
+                    else ()
+                ),
+            )
+            self._observe_delivery("processed")
+            publication = outcome.language_decision
+            if publication is not None:
+                decision_receipt = publication.receipt
+                self._inspection.record(
+                    ContextDetail(
+                        disposition="language_decision_projection",
+                        generation=delivery.generation,
+                        status=publication.status,
+                    ),
+                    "language_decision_" + publication.status,
+                    CognitiveCorrelation(
+                        life_id=decision_receipt.life_id,
+                        event_id=decision_receipt.event_id,
+                        conversation_id=conversation_id,
+                        request_id=request_id,
+                        sequence=decision_receipt.sequence,
+                        occurred_at=decision_receipt.occurred_at,
+                    ),
+                    references=(
+                        EvidenceReference(
+                            kind="occurrence",
+                            id=decision_receipt.event_id,
+                            life_id=decision_receipt.life_id,
+                            digest=decision_receipt.whole_digest,
+                            relation="retained_language_decision",
+                        ),
+                    ),
+                )
+            followup = outcome.followup_communication
+            if followup is not None:
+                action_receipt = followup.receipt
+                reference = (
+                    (
+                        EvidenceReference(
+                            kind="occurrence",
+                            id=action_receipt.event_id,
+                            life_id=action_receipt.life_id,
+                            digest=action_receipt.whole_digest,
+                            relation="retained_followup_communication",
+                        ),
+                    )
+                    if action_receipt is not None
+                    else ()
+                )
+                observed = action_receipt or receipt
+                self._inspection.record(
+                    ContextDetail(
+                        disposition="followup_communication_selection",
+                        status=followup.status,
+                    ),
+                    "followup_communication_" + followup.status,
+                    CognitiveCorrelation(
+                        life_id=observed.life_id,
+                        event_id=observed.event_id,
+                        conversation_id=conversation_id,
+                        request_id=request_id,
+                        sequence=observed.sequence,
+                        occurred_at=observed.occurred_at,
+                    ),
+                    reason=followup.reason,
+                    references=reference,
+                )
+        except Exception:
+            self._inspection.note_drop()
+
+    def _observe_delivery(self, status: str, reason: str | None = None) -> None:
+        if self._inspection is None:
+            return
+        try:
+            observation = self._observation
+            self._inspection.record(
+                (
+                    observation.detail.model_copy(update={"status": status})
+                    if observation
+                    else DeliveryDetail(status=status)
+                ),
+                status,
+                observation.correlation if observation else None,
+                reason=reason,
+                references=observation.references if observation else (),
+                availability=observation.availability if observation else "partial",
+            )
+        except Exception:
+            self._inspection.note_drop()
+
+    def _observe_context(self, status: str, reason: str | None = None) -> None:
+        if self._inspection is None:
+            return
+        try:
+            observation = self._observation
+            self._inspection.record(
+                ContextDetail(
+                    disposition=status,
+                    generation=(
+                        observation.detail.context_generation if observation else None
+                    ),
+                ),
+                status,
+                observation.correlation if observation else None,
+                reason=reason,
+                references=observation.references if observation else (),
+                availability=observation.availability if observation else "partial",
+            )
+        except Exception:
+            self._inspection.note_drop()
+
+    def _reject_claim(self, claim: Claim, reason: str) -> bool:
+        try:
+            rejected = self.queue.reject(claim, reason)
+        except Exception:
+            self._observe_delivery("rejection_uncertain")
+            raise
+        self._observe_delivery("dead_lettered" if rejected else "rejection_failed")
+        return rejected
 
     async def start(self) -> None:
+        if self._stopping.is_set():
+            return
         self._running = True
-        logger.info("Proposal worker started")
-
-        while self._running:
-            await self._process_one()
+        self._recovered = False
+        logger.info("Proposal delivery worker started")
+        try:
+            while self._running:
+                await self._process_one()
+        finally:
+            self._running = False
 
     def stop(self) -> None:
         self._running = False
-        logger.info("Proposal worker stopping")
+        self._stopping.set()
+        logger.info("Proposal delivery worker stopping")
 
     async def _process_one(self) -> None:
+        # Thread cancellation cannot undo a Redis claim or a graph transaction.
+        # Finish the in-flight synchronous operation before lifespan teardown.
+        operation = asyncio.create_task(asyncio.to_thread(self._process_claim))
         try:
-            message = await asyncio.to_thread(self.queue.dequeue, timeout=1)
-        except Exception as e:
-            # Redis unavailable (e.g. a transient outage): log, back off, and
-            # keep the loop alive so the worker resumes when Redis recovers.
-            # The dequeue is a blocking brpop; previously this call sat outside
-            # any guard, so a dropped connection killed the worker task and
-            # silently stopped the cache pipeline until a sophia restart.
+            await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            try:
+                await operation
+            finally:
+                raise
+        except Exception as error:
+            self._failures += 1
+            delay = min(30.0, self._error_backoff * 2 ** min(self._failures - 1, 5))
             logger.warning(
-                "Proposal dequeue failed (Redis unavailable?); backing off %.1fs: %s",
-                self._error_backoff,
-                e,
-                exc_info=True,
+                "Proposal delivery %s interrupted (%s); retained claim will retry in %.1fs",
+                self._active_event_id or "queue",
+                type(error).__name__,
+                delay,
             )
-            # Don't burn the full backoff if we're shutting down mid-outage.
             if self._running:
-                await asyncio.sleep(self._error_backoff)
-            return
-        if not message:
-            return
+                self._observe_delivery("retry_scheduled", type(error).__name__)
+                try:
+                    await asyncio.wait_for(self._stopping.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+            else:
+                self._observe_delivery("interrupted", type(error).__name__)
+        else:
+            self._failures = 0
+            self._active_event_id = None
+            self._observation = None
 
-        proposal = message.get("payload", {})
-        conversation_id = message.get("conversation_id")
+    def _process_claim(self) -> None:
+        self._observation = None
+        # The durable continuing-memory owner is the exclusive consumer. Do not
+        # move a claim if that ownership is unavailable or has been fenced out.
+        self.coordinator.ensure_ready()
+        if not self._recovered:
+            self.queue.recover_abandoned()
+            self._recovered = True
+        claim = self.queue.claim(timeout=1)
+        if claim is None:
+            return
+        self._observe_claim(claim)
+        if claim.message is None:
+            self.coordinator.ensure_ready()
+            if not self._reject_claim(claim, claim.error or "invalid delivery message"):
+                raise RuntimeError("malformed delivery claim could not be rejected")
+            logger.warning("Rejected malformed conversation delivery")
+            return
+        self._active_event_id = str(
+            claim.message.get("event_id") or claim.message.get("id") or "unknown"
+        )[:128]
+        with tracer.start_as_current_span(
+            "sophia.delivery.process",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            started = monotonic()
+            span.set_attribute("logos.event_id", self._active_event_id)
+            for field in ("request_id", "conversation_id"):
+                value = claim.message.get(field)
+                if isinstance(value, str):
+                    span.set_attribute(f"logos.{field}", value[:128])
+            try:
+                self._process_delivery(claim)
+            except Exception as error:
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                raise
+            finally:
+                _delivery_duration.record((monotonic() - started) * 1000)
 
+    def _process_delivery(self, claim: Claim) -> None:
+        assert claim.message is not None
+        claimed_at = datetime.now(UTC)
         try:
-            result = await asyncio.to_thread(self.processor.process, proposal)
-            relevant_context = result.get("relevant_context", [])
+            outcome = self.coordinator.process_message(claim.message)
+        except InvalidDelivery as error:
+            self.coordinator.ensure_ready()
+            if not self._reject_claim(claim, str(error)):
+                raise RuntimeError(
+                    "invalid delivery claim could not be rejected"
+                ) from error
+            logger.warning("Rejected invalid conversation delivery: %s", error)
+            trace.get_current_span().set_status(StatusCode.ERROR, "InvalidDelivery")
+            return
 
-            if conversation_id and relevant_context:
-                await asyncio.to_thread(
-                    self.queue.store_context,
-                    conversation_id,
-                    relevant_context,
-                    self.context_ttl,
+        self._observe_processed(outcome)
+        trace.get_current_span().set_attribute(
+            "delivery.age_at_claim_ms",
+            (claimed_at - outcome.delivery.created_at).total_seconds() * 1000,
+        )
+        self.coordinator.ensure_ready()
+        if outcome.context is not None:
+            with tracer.start_as_current_span(
+                "sophia.delivery.publish_context",
+                record_exception=False,
+                set_status_on_exception=False,
+            ) as span:
+                try:
+                    published = self.queue.store_context(
+                        outcome.delivery.conversation_id,
+                        outcome.context,
+                        self.context_ttl,
+                        generation=outcome.delivery.generation,
+                    )
+                except Exception as error:
+                    self._observe_context("store_uncertain")
+                    span.set_status(StatusCode.ERROR, type(error).__name__)
+                    raise
+                span.set_attribute("delivery.context_published", published)
+                if outcome.delivery.generation is not None:
+                    span.set_attribute(
+                        "delivery.generation", outcome.delivery.generation
+                    )
+            if published:
+                self._observe_context("store_applied_or_idempotent")
+            if not published:
+                self._observe_context(
+                    "store_refused", "generation or retained context conflict"
                 )
-
-            logger.info(
-                "Processed proposal %s: %d nodes, %d edges, %d context items",
-                message.get("id", "?"),
-                len(result.get("stored_node_ids", [])),
-                len(result.get("stored_edge_ids", [])),
-                len(relevant_context),
+                logger.info(
+                    "Context generation not applied for delivery %s; cached generation is newer or conflicting",
+                    outcome.delivery.event_id,
+                )
+        else:
+            self._observe_context("no_context")
+        self.coordinator.ensure_ready()
+        try:
+            acknowledged = self.queue.ack(claim)
+        except Exception:
+            self._observe_delivery("ack_uncertain")
+            raise
+        if not acknowledged:
+            self._observe_delivery("ack_failed")
+            raise RuntimeError(
+                "durably processed delivery claim could not be acknowledged"
             )
-        except Exception as e:
-            logger.error("Proposal processing failed for %s: %s", message.get("id"), e)
+        self._observe_delivery("acked")
+        logger.info("Committed conversation delivery %s", outcome.delivery.event_id)

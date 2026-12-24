@@ -1,0 +1,248 @@
+"""Sophia's experience boundary and reversible Cliste representation."""
+
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Literal
+
+import numpy as np
+import torch
+from cliste.codecs.text import read_utf8, utf8_vectors
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+)
+
+from sophia.cognition.tensors import content_digest
+
+WIDTH = 2048
+CODEC_VERSION = "cliste-utf8-0.2.0"
+VECTOR_BYTES = WIDTH * np.dtype("<c8").itemsize
+
+
+def canonical_json(value: JsonValue) -> str:
+    """Preserve structured content and reject non-JSON numerical values."""
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+class ExperienceKind(StrEnum):
+    OBSERVATION = "observation"
+    PROPOSAL = "proposal"
+    INFERENCE = "inference"
+    RECOLLECTION = "recollection"
+    OUTPUT = "output"
+    PROCESSING_RESULT = "processing_result"
+    CORRECTION = "correction"
+    THOUGHT = "thought"
+    CONTEXT = "context"
+
+
+class Experience(BaseModel):
+    """Immutable received or produced material with its actual source and role."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    life_id: str = Field(min_length=1)
+    event_id: str = Field(min_length=1)
+    conversation_id: str = Field(min_length=1)
+    request_id: str = Field(min_length=1)
+    kind: ExperienceKind
+    source: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    occurred_at: AwareDatetime
+    produced_at: AwareDatetime | None = None
+    related_event_ids: tuple[str, ...] = ()
+    content_json: str
+
+    @field_validator("content_json")
+    @classmethod
+    def normalize_content(cls, value: str) -> str:
+        return canonical_json(json.loads(value))
+
+    @property
+    def content(self) -> JsonValue:
+        """Return a fresh value, independent of the retained experience."""
+        return json.loads(self.content_json)  # type: ignore[no-any-return]
+
+    def wire_text(self) -> str:
+        data = self.model_dump(mode="json", exclude={"content_json"})
+        data["content"] = self.content
+        return canonical_json(data)
+
+    @classmethod
+    def from_wire_text(cls, text: str) -> Experience:
+        data = json.loads(text)
+        if (
+            not isinstance(data, dict)
+            or "content" not in data
+            or "content_json" in data
+        ):
+            raise ValueError("invalid encoded experience")
+        data["content_json"] = canonical_json(data.pop("content"))
+        return cls.model_validate(data)
+
+
+def vector_bytes(vectors: torch.Tensor, *, allow_empty: bool = False) -> bytes:
+    """Serialize finite complex rows losslessly for the Sophia journal."""
+    if (
+        vectors.dtype != torch.complex64
+        or vectors.ndim != 2
+        or vectors.shape[1] != WIDTH
+        or (not allow_empty and not len(vectors))
+        or not torch.isfinite(vectors).all()
+    ):
+        raise ValueError(f"expected finite complex64 rows of width {WIDTH}")
+    return (
+        vectors.detach()
+        .cpu()
+        .resolve_conj()
+        .resolve_neg()
+        .numpy()
+        .astype("<c8", copy=False)
+        .tobytes()
+    )
+
+
+def vector_rows(data: bytes, *, allow_empty: bool = False) -> torch.Tensor:
+    if len(data) % VECTOR_BYTES or (not allow_empty and not data):
+        raise ValueError("invalid encoded vector length")
+    rows = (
+        np.frombuffer(data, dtype="<c8")
+        .astype(np.complex64, copy=True)
+        .reshape(-1, WIDTH)
+    )
+    result = torch.from_numpy(rows)
+    if not torch.isfinite(result).all():
+        raise ValueError("invalid encoded vector values")
+    return result
+
+
+@dataclass(frozen=True)
+class EncodedExperience:
+    """Exact ordered vectors for a nested material whole and independent cue members."""
+
+    experience: Experience
+    material: bytes
+    cues: bytes
+    codec_version: str = CODEC_VERSION
+
+    def to_bytes(self) -> bytes:
+        return canonical_json(
+            {
+                "codec_version": self.codec_version,
+                "experience": self.experience.wire_text(),
+                "material": base64.b64encode(self.material).decode("ascii"),
+                "cues": base64.b64encode(self.cues).decode("ascii"),
+            }
+        ).encode("utf-8")
+
+    @classmethod
+    def from_bytes(cls, payload: bytes) -> EncodedExperience:
+        data = json.loads(payload)
+        if (
+            set(data) != {"codec_version", "experience", "material", "cues"}
+            or data["codec_version"] != CODEC_VERSION
+        ):
+            raise ValueError("incompatible experience representation")
+        encoded = cls(
+            experience=Experience.from_wire_text(data["experience"]),
+            material=base64.b64decode(data["material"], validate=True),
+            cues=base64.b64decode(data["cues"], validate=True),
+        )
+        encoded.validate()
+        return encoded
+
+    def validate(self) -> None:
+        if self.codec_version != CODEC_VERSION:
+            raise ValueError("incompatible experience representation")
+        if read_utf8(vector_rows(self.material)) != self.experience.wire_text():
+            raise ValueError("encoded material does not recover its experience")
+        vector_rows(self.cues, allow_empty=True)
+
+
+class ExperienceEncoder:
+    """Translate the boundary content with the released generic text codec."""
+
+    def encode(
+        self, experience: Experience, cues: torch.Tensor | None = None
+    ) -> EncodedExperience:
+        encoded = EncodedExperience(
+            experience=experience,
+            material=vector_bytes(utf8_vectors(experience.wire_text(), dim=WIDTH)),
+            cues=vector_bytes(cues, allow_empty=True) if cues is not None else b"",
+        )
+        encoded.validate()
+        return encoded
+
+
+class AdmissionReceipt(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    life_id: str = Field(min_length=1)
+    event_id: str = Field(min_length=1)
+    sequence: int = Field(gt=0)
+    codec_version: str
+    whole_digest: str
+    material_digest: str
+    material_members_digest: str
+    cue_members_digest: str
+    time_digest: str
+    occurred_at: AwareDatetime
+    status: Literal["committed"] = "committed"
+
+    def to_bytes(self) -> bytes:
+        return self.model_dump_json().encode("utf-8")
+
+
+@dataclass(frozen=True)
+class RecalledOccurrence:
+    """Detached vector members of an exact recalled outer whole."""
+
+    receipt: AdmissionReceipt
+    material: torch.Tensor
+    cues: torch.Tensor
+    whole: torch.Tensor | None = None
+    material_whole: torch.Tensor | None = None
+    time_vector: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class DecodedExperience:
+    receipt: AdmissionReceipt
+    experience: Experience
+    cues: torch.Tensor
+
+
+class ExperienceDecoder:
+    """Read the actual retained material; the journal is never a readback source."""
+
+    def decode(self, recalled: RecalledOccurrence) -> DecodedExperience:
+        receipt = recalled.receipt
+        if receipt.codec_version != CODEC_VERSION:
+            raise ValueError("incompatible experience representation")
+        if (
+            content_digest(recalled.material) != receipt.material_members_digest
+            or content_digest(recalled.cues) != receipt.cue_members_digest
+        ):
+            raise ValueError("recalled members disagree with their durable receipt")
+        experience = Experience.from_wire_text(read_utf8(recalled.material))
+        if (experience.life_id, experience.event_id, experience.occurred_at) != (
+            receipt.life_id,
+            receipt.event_id,
+            receipt.occurred_at,
+        ):
+            raise ValueError("recalled material identity disagrees with its receipt")
+        return DecodedExperience(receipt, experience, recalled.cues)

@@ -197,6 +197,61 @@ def test_add_node_raises_on_validation_error(
         )
 
 
+def test_state_replacement_uses_one_managed_transaction(
+    client: HCGClient,
+) -> None:
+    transaction = MagicMock()
+    session = client.driver.session.return_value.__enter__.return_value
+    session.execute_write.side_effect = lambda write: write(transaction)
+    transaction.run.side_effect = [
+        [{"created": False}],
+        [
+            {
+                "uuid": "current_state",
+                "name": "Current State",
+                "type": "state",
+                "props": {"counter": 7},
+            }
+        ],
+        [],
+        [],
+        [{"uuid": "current_state"}],
+    ]
+    previous, updated = client.update_current_state(
+        lambda before: {"counter": before["counter"] + 1},
+        source="test",
+    )
+    assert previous == {"counter": 7}
+    assert updated == {"counter": 8}
+    session.execute_write.assert_called_once()
+    client.driver.session.assert_called_once()
+    assert transaction.run.call_count == 5
+
+
+def test_state_identity_conflict_rejected_inside_transaction(
+    client: HCGClient,
+) -> None:
+    transaction = MagicMock()
+    session = client.driver.session.return_value.__enter__.return_value
+    session.execute_write.side_effect = lambda write: write(transaction)
+    transaction.run.side_effect = [
+        [{"created": False}],
+        [
+            {
+                "uuid": "current_state",
+                "name": "Current State",
+                "type": "state",
+                "props": {"counter": 7},
+            }
+        ],
+    ]
+    with pytest.raises(ValueError, match="conflicts with its identity"):
+        client.update_current_state(lambda _: {"uuid": "other"}, source="test")
+    session.execute_write.assert_called_once()
+    # Rejection precedes edge cleanup and replacement writes.
+    assert transaction.run.call_count == 2
+
+
 def test_add_node_legacy_warns_deprecation(
     monkeypatch: pytest.MonkeyPatch, client: HCGClient
 ) -> None:

@@ -1,7 +1,6 @@
 version: '3.9'
 networks:
   default:
-    name: logos-test-network
     driver: bridge
 volumes:
   sophia_test_neo4j_data: {}
@@ -10,13 +9,13 @@ volumes:
   sophia_test_milvus_minio: {}
   sophia_test_milvus: {}
   sophia_test_redis_data: {}
+name: sophia-test
 services:
   neo4j:
-    container_name: sophia-test-neo4j
     image: neo4j:5.11.0
     ports:
-    - 7474:7474
-    - 7687:7687
+    - ${SOPHIA_TEST_NEO4J_HTTP_PORT:-7474}:7474
+    - ${SOPHIA_TEST_NEO4J_BOLT_PORT:-7687}:7687
     environment:
     - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:-logosdev}
     - NEO4J_PLUGINS=["apoc","n10s"]
@@ -37,12 +36,12 @@ services:
       - ${NEO4J_PASSWORD:-logosdev}
       - RETURN 1
       interval: 10s
-      timeout: 5s
+      start_period: 60s
+      timeout: 10s
       retries: 5
     networks:
     - default
   milvus-etcd:
-    container_name: sophia-test-milvus-etcd
     image: quay.io/coreos/etcd:v3.5.15
     environment:
     - ETCD_AUTO_COMPACTION_MODE=revision
@@ -61,8 +60,7 @@ services:
     networks:
     - default
   milvus-minio:
-    container_name: sophia-test-milvus-minio
-    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
     environment:
     - MINIO_ROOT_USER=minioadmin
     - MINIO_ROOT_PASSWORD=minioadmin
@@ -83,10 +81,12 @@ services:
       interval: 30s
       timeout: 20s
       retries: 3
+    ports:
+    - 127.0.0.1:${SOPHIA_TEST_MINIO_API_PORT:-47900}:9000
+    - 127.0.0.1:${SOPHIA_TEST_MINIO_CONSOLE_PORT:-47901}:9001
     networks:
     - default
   milvus:
-    container_name: sophia-test-milvus
     image: milvusdb/milvus:v2.4.15
     command:
     - milvus
@@ -101,8 +101,8 @@ services:
     volumes:
     - sophia_test_milvus:/var/lib/milvus
     ports:
-    - 47530:19530
-    - 47091:9091
+    - ${SOPHIA_TEST_MILVUS_PORT:-47530}:19530
+    - ${SOPHIA_TEST_MILVUS_METRICS_PORT:-47091}:9091
     healthcheck:
       test:
       - CMD
@@ -115,12 +115,11 @@ services:
     networks:
     - default
   redis:
-    container_name: sophia-test-redis
     image: redis:7-alpine
+    ports:
+    - 127.0.0.1:${SOPHIA_TEST_REDIS_PORT:-6379}:6379
     volumes:
     - sophia_test_redis_data:/data
-    ports:
-    - 46379:6379
     healthcheck:
       test:
       - CMD

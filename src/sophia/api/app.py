@@ -3,8 +3,9 @@
 import asyncio
 import os
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
+from functools import partial
 from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
@@ -12,7 +13,7 @@ from dotenv import load_dotenv
 # Load .env file before any pydantic-settings models are instantiated
 load_dotenv()
 
-from logos_observability import setup_telemetry
+from logos_observability import flush_telemetry, setup_service_telemetry
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.trace import StatusCode, get_current_span
 
@@ -94,6 +95,7 @@ from sophia.jepa.models import (
 )
 from sophia.storage import MediaStorageService
 from sophia.ingestion import MediaIngestionService
+from sophia.ingestion.delivery_errors import ConflictingDelivery, InvalidDelivery
 from sophia.ingestion.proposal_processor import (
     ALL_MILVUS_COLLECTIONS,
     ProposalProcessor,
@@ -286,6 +288,52 @@ _redis_direct: Optional[Any] = None
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan context manager."""
+    try:
+        setup_service_telemetry("sophia")
+        async with AsyncExitStack() as resources:
+            async with _service_lifespan(app, resources):
+                yield
+    finally:
+        app.state.experience_coordinator = None
+        app.state.delivery_coordinator = None
+        app.state.cognitive_inspector = None
+        app.state.conversation_transcript = None
+        await asyncio.to_thread(flush_telemetry)
+
+
+async def _stop_owner_delivery(
+    worker: Any, task: asyncio.Task[Any], label: str = "Proposal delivery"
+) -> None:
+    if not task.done():
+        worker.stop()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.exception("%s worker stopped with an error", label)
+
+
+async def _stop_feedback_delivery(
+    worker: FeedbackWorker | None, task: asyncio.Task[Any] | None
+) -> None:
+    if worker is not None:
+        worker.stop()
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.exception("Feedback worker stopped with an error")
+
+
+@asynccontextmanager
+async def _service_lifespan(
+    app: FastAPI, resources: AsyncExitStack
+) -> AsyncIterator[None]:
     global _planner, _executor, _hcg_client, _cwm_g, _cwm_a, _cwm_a_state, _kg
     global _jepa_runner, _media_storage, _media_ingestion, _cwm_persistence
     global _feedback_dispatcher, _feedback_worker, _feedback_worker_task
@@ -295,21 +343,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Startup
     logger.info("Starting Sophia API service...")
-
-    # Initialize OpenTelemetry
-    otlp_endpoint = get_env_value("OTEL_EXPORTER_OTLP_ENDPOINT")
-    setup_telemetry(
-        service_name=get_env_value("OTEL_SERVICE_NAME", default="sophia") or "sophia",
-        export_to_console=(
-            get_env_value("OTEL_CONSOLE_EXPORT", default="false") or "false"
-        ).lower()
-        == "true",
-        otlp_endpoint=otlp_endpoint,
-    )
-    logger.info(
-        "OpenTelemetry initialized",
-        extra={"otlp_endpoint": otlp_endpoint or "none"},
-    )
+    app.state.experience_coordinator = None
+    app.state.delivery_coordinator = None
+    app.state.cognitive_inspector = None
+    app.state.conversation_transcript = None
+    experience_service = None
+    operational_recorder = None
+    followup_worker = None
+    followup_worker_task = None
 
     # Initialize feedback system (non-critical, graceful degradation)
     feedback_config = FeedbackConfig()
@@ -346,7 +387,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     try:
         _hcg_client = HCGClient(
-            neo4j_uri=neo4j_config.uri,
+            neo4j_uri=get_env_value("NEO4J_URI") or neo4j_config.uri,
             neo4j_username=neo4j_config.user,
             neo4j_password=neo4j_config.password,
             milvus_host=milvus_config.host,
@@ -407,6 +448,60 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         logger.info("CWM persistence service initialized")
 
+        from sophia.operational_inspection import OperationalInspectionRecorder
+
+        life_id = get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia") or "sophia"
+        operational_recorder = OperationalInspectionRecorder(life_id)
+        # Restore the continuing life before starting any proposal consumers.
+        try:
+            from sophia.cognition.experience_service import ExperienceService
+
+            interval = int(
+                get_env_value("SOPHIA_MEMORY_CHECKPOINT_INTERVAL", default="64") or "64"
+            )
+            experience_service = await ExperienceService.start(
+                _hcg_client.driver,
+                _hcg_client.database,
+                life_id,
+                checkpoint_interval=interval,
+                inspection=operational_recorder,
+            )
+            resources.push_async_callback(experience_service.close)
+            app.state.experience_coordinator = experience_service.coordinator
+            logger.info(
+                "Continuing experiential memory restored", extra={"life_id": life_id}
+            )
+        except Exception:
+            logger.exception("Continuing experiential memory unavailable")
+
+        from sophia.cognition.experience_store import Neo4jExperienceStore
+        from sophia.cognition.inspection import CognitiveInspector
+        from sophia.ingestion.association_store import Neo4jAssociationPlanStore
+        from sophia.ingestion.proposal_processing_store import (
+            Neo4jProposalProcessingStore,
+        )
+
+        app.state.cognitive_inspector = CognitiveInspector(
+            Neo4jExperienceStore(_hcg_client.driver, _hcg_client.database),
+            experience_service.coordinator if experience_service is not None else None,
+            association_reader=partial(
+                Neo4jAssociationPlanStore.inspect_plan,
+                _hcg_client.driver,
+                _hcg_client.database,
+            ),
+            graph_steps=partial(
+                Neo4jProposalProcessingStore.inspect_steps,
+                _hcg_client.driver,
+                _hcg_client.database,
+            ),
+            graph_step=partial(
+                Neo4jProposalProcessingStore.inspect_step,
+                _hcg_client.driver,
+                _hcg_client.database,
+            ),
+            operations=operational_recorder,
+        )
+
     # Initialize media ingestion services
     storage_root = (
         get_env_value("MEDIA_STORAGE_ROOT", default="./media_storage")
@@ -425,6 +520,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Initialize ProposalProcessor (requires HCG client + Milvus)
     _milvus_sync = None
+    _proposal_processor = None
     if _hcg_client:
         try:
             from logos_hcg.sync import HCGMilvusSync
@@ -468,33 +564,155 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 _event_bus = None
                 _redis_direct = None
 
+            processing_store = None
+            ownership_check = None
+            if experience_service is not None:
+                from sophia.ingestion.proposal_processing_store import (
+                    Neo4jProposalProcessingStore,
+                )
+
+                processing_store = Neo4jProposalProcessingStore(
+                    _hcg_client.driver,
+                    experience_service.coordinator.life_id,
+                    _hcg_client.database,
+                    owned_transaction=experience_service.coordinator.run_owned_transaction,
+                )
+                ownership_check = experience_service.coordinator.ensure_ready
+
             _proposal_processor = ProposalProcessor(
                 hcg_client=_hcg_client,
                 milvus_sync=_milvus_sync,
                 event_bus=_event_bus,
                 redis_client=_redis_direct,
+                processing_store=processing_store,
+                ownership_check=ownership_check,
+                require_notification=processing_store is not None,
             )
             logger.info("ProposalProcessor initialized")
         except Exception as e:
             logger.warning(f"ProposalProcessor unavailable (Milvus not ready): {e}")
-            # Processor not available without Milvus — endpoint will skip cognitive processing
             _proposal_processor = None
 
-    # Initialize proposal processing worker (requires feedback + processor)
+    if experience_service is not None and _hcg_client is not None:
+        from sophia.cognition.conversation_transcript import ConversationTranscript
+        from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
+        from sophia.ingestion.association_delivery import AssociationDelivery
+        from sophia.ingestion.association_store import Neo4jAssociationPlanStore
+        from sophia.ingestion.conversation_delivery import (
+            ConversationDeliveryCoordinator,
+        )
+
+        experiences = experience_service.coordinator
+        decision_journal = Neo4jExperienceStore(
+            _hcg_client.driver, _hcg_client.database
+        )
+        app.state.conversation_transcript = ConversationTranscript(
+            experiences, decision_journal
+        )
+        binding_registry = Neo4jGraphBindingRegistry(
+            _hcg_client,
+            experiences.life_id,
+            owned_transaction=experiences.run_owned_transaction,
+        )
+        association_plans = Neo4jAssociationPlanStore(
+            _hcg_client.driver,
+            experiences.life_id,
+            _hcg_client.database,
+            owned_transaction=experiences.run_owned_transaction,
+        )
+        language_selection = None
+        followup_selector = None
+        if (
+            get_env_value("SOPHIA_LANGUAGE_DECISIONS_ENABLED", default="false")
+            or "false"
+        ).strip().lower() in {"1", "true", "yes", "on"}:
+            from redis import Redis
+
+            from sophia.cognition.directed_relation_selection import (
+                DirectedRelationSelector,
+            )
+            from sophia.cognition.followup_communication import (
+                FollowupCommunicationSelector,
+            )
+            from sophia.cognition.followup_realization import (
+                FollowupCommunicationWorker,
+            )
+            from sophia.cognition.language_decisions import LanguageDecisionPublisher
+            from sophia.ingestion.language_selection import LanguageSelection
+
+            decision_cache = Redis.from_url(
+                feedback_config.redis.url,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
+            resources.callback(decision_cache.close)
+            relation_selector = DirectedRelationSelector(
+                _hcg_client.driver, _hcg_client.database, experiences, decision_journal
+            )
+            decision_publisher = LanguageDecisionPublisher(
+                experiences,
+                decision_journal,
+                decision_cache,
+                graph_verifier=relation_selector.verify_graph_evidence,
+            )
+            language_selection = LanguageSelection(
+                decision_publisher, relation_selector
+            )
+            followup_selector = FollowupCommunicationSelector(
+                experiences, decision_publisher
+            )
+            hermes_token = get_env_value("HERMES_API_KEY") or get_env_value(
+                "HERMES_API_TOKEN"
+            )
+            if hermes_token:
+                try:
+                    followup_worker = FollowupCommunicationWorker(
+                        experiences,
+                        decision_journal,
+                        followup_selector,
+                        hermes_url=feedback_config.hermes_url,
+                        hermes_token=hermes_token,
+                        timeout=feedback_config.worker_timeout,
+                    )
+                    followup_worker_task = asyncio.create_task(followup_worker.start())
+                    resources.push_async_callback(
+                        _stop_owner_delivery,
+                        followup_worker,
+                        followup_worker_task,
+                        "Follow-up realization",
+                    )
+                except ValueError:
+                    logger.warning("Follow-up realization configuration unavailable")
+            else:
+                logger.info(
+                    "Follow-up actions remain retained until Hermes authorization is configured"
+                )
+        app.state.delivery_coordinator = ConversationDeliveryCoordinator(
+            experiences,
+            _proposal_processor,
+            AssociationDelivery(experiences, binding_registry, association_plans),
+            language_selection,
+            followup_selector,
+        )
+
+    # Raw experience admission remains possible when graph processing is unavailable.
     _proposal_worker = None
     _proposal_worker_task = None
-    if feedback_config.enabled and _proposal_processor:
+    if feedback_config.enabled and app.state.delivery_coordinator is not None:
         try:
             from sophia.feedback.proposal_queue import ProposalQueue
             from sophia.feedback.proposal_worker import ProposalWorker
 
             proposal_queue = ProposalQueue(feedback_config.redis)
-            proposal_queue.pending_count()  # Test connection
             _proposal_worker = ProposalWorker(
                 queue=proposal_queue,
-                processor=_proposal_processor,
+                coordinator=app.state.delivery_coordinator,
+                inspection=operational_recorder,
             )
             _proposal_worker_task = asyncio.create_task(_proposal_worker.start())
+            resources.push_async_callback(
+                _stop_owner_delivery, _proposal_worker, _proposal_worker_task
+            )
             logger.info("Proposal processing worker initialized")
         except Exception as e:
             logger.warning(f"Proposal worker unavailable: {e}")
@@ -622,6 +840,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 handlers=_handlers,
                 hcg_client=_hcg_client,
                 redis_client=_maint_redis,
+                inspection=operational_recorder,
             )
             _maintenance_task = asyncio.create_task(_maintenance_scheduler.start())
             logger.info("Maintenance scheduler started")
@@ -636,25 +855,29 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("Shutting down Sophia API service...")
 
     # Stop proposal worker
-    if _proposal_worker:
-        _proposal_worker.stop()
-    if _proposal_worker_task:
-        _proposal_worker_task.cancel()
-        try:
-            await _proposal_worker_task
-        except asyncio.CancelledError:
-            pass
+    if _proposal_worker and _proposal_worker_task:
+        await _stop_owner_delivery(_proposal_worker, _proposal_worker_task)
         logger.info("Proposal worker stopped")
 
-    # Stop feedback worker
-    if _feedback_worker:
-        _feedback_worker.stop()
-    if _feedback_worker_task:
-        _feedback_worker_task.cancel()
+    if followup_worker is not None and followup_worker_task is not None:
+        await _stop_owner_delivery(
+            followup_worker, followup_worker_task, "Follow-up realization"
+        )
+
+    if experience_service is not None:
         try:
-            await _feedback_worker_task
-        except asyncio.CancelledError:
-            pass
+            await experience_service.close()
+        except Exception:
+            logger.exception("Error closing continuing experiential memory")
+        finally:
+            app.state.experience_coordinator = None
+            app.state.delivery_coordinator = None
+            app.state.cognitive_inspector = None
+            app.state.conversation_transcript = None
+
+    # Stop feedback worker
+    await _stop_feedback_delivery(_feedback_worker, _feedback_worker_task)
+    if _feedback_worker_task is not None:
         logger.info("Feedback worker stopped")
 
     # Stop Maintenance Scheduler
@@ -668,15 +891,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             pass
         logger.info("Maintenance scheduler stopped")
     if _maint_event_bus is not None:
-        # safe after scheduler.stop() — stop() halts the listen loop,
-        # close() releases the underlying Redis connection.
-        _maint_event_bus.close()
+        # The scheduler already allows five seconds for its listener to stop.
+        # Defer cleanup if a callback is still finishing.
+        _maint_event_bus.close(timeout=0.0)
     if _maint_redis is not None:
         _maint_redis.close()
     if _event_bus is not None:
         try:
-            _event_bus.close()
-            logger.info("EventBus closed")
+            await asyncio.to_thread(_event_bus.close)
+            logger.info("EventBus shutdown requested")
         except Exception:
             logger.exception("Error closing EventBus")
     if _redis_direct is not None:
@@ -704,6 +927,12 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    from sophia.api.cognitive_inspection import router as cognitive_inspection_router
+    from sophia.api.conversations import router as conversations_router
+
+    app.include_router(cognitive_inspection_router)
+    app.include_router(conversations_router)
+
     FastAPIInstrumentor.instrument_app(app)
 
     # CORS middleware
@@ -711,7 +940,8 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=(
             get_env_value(
-                "CORS_ORIGINS", default="http://localhost:3000,http://localhost:3001"
+                "CORS_ORIGINS",
+                default="http://localhost:3000,http://localhost:3001,http://localhost:3010",
             )
             or ""
         ).split(","),
@@ -746,6 +976,15 @@ def create_app() -> FastAPI:
             dependencies["milvus"] = DependencyStatus(
                 status="unavailable", connected=False
             )
+
+        experience_coordinator = getattr(app.state, "experience_coordinator", None)
+        memory_available = (
+            experience_coordinator is not None and experience_coordinator.available
+        )
+        dependencies["experiential_memory"] = DependencyStatus(
+            status="healthy" if memory_available else "unavailable",
+            connected=memory_available,
+        )
 
         all_healthy = all(d.status == "healthy" for d in dependencies.values())
         overall_status: Literal["healthy", "degraded"] = (
@@ -839,25 +1078,12 @@ def create_app() -> FastAPI:
             )
 
         try:
-            # Get existing state for diff computation
-            existing_state = _hcg_client.get_node("current_state")
-            before_properties = (
-                existing_state.get("properties", {}) if existing_state else {}
-            )
-
-            if existing_state:
-                # Update existing state node
-                # Delete and recreate with new properties (Neo4j pattern)
-                _hcg_client.delete_node("current_state")
-
-            # Create new state node with SHACL validation
-            _hcg_client.add_node(
-                uuid="current_state",
-                name="Current State",
-                node_type="state",
-                properties=request.state,
+            # Obtain the before-state from the same transaction that accepts
+            # the replacement. A validation or persistence failure rolls back
+            # the node and its previous relationships.
+            before_properties, _ = _hcg_client.update_current_state(
+                lambda _previous: request.state,
                 source="orchestrator",
-                derivation="observed",
             )
 
             # Emit CWM-A state envelope
@@ -1148,7 +1374,7 @@ def create_app() -> FastAPI:
         """
         span = get_current_span()
         span.update_name("sophia.plan")
-        span.set_attribute("plan.goal", str(request.goal)[:200])
+        span.set_attribute("plan.goal_length", len(str(request.goal)))
         if not _planner:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1630,32 +1856,54 @@ def create_app() -> FastAPI:
                 f"Proposal {request.proposal_id} raw text: {request.raw_text[:100]}..."
             )
 
-        # Process through ProposalProcessor if available
-        stored_node_ids: List[str] = []
-        stored_edge_ids: List[str] = []
-        relevant_context: List[Dict[str, Any]] = []
-
-        if _proposal_processor:
-            try:
-                result = _proposal_processor.process(request.model_dump())
-                stored_node_ids = result.get("stored_node_ids", [])
-                stored_edge_ids = result.get("stored_edge_ids", [])
-                relevant_context = result.get("relevant_context", [])
-                span.set_attribute("ingest.stored_count", len(stored_node_ids))
-                span.set_attribute("ingest.stored_edge_count", len(stored_edge_ids))
-                span.set_attribute("ingest.context_count", len(relevant_context))
-                logger.info(
-                    f"Proposal {request.proposal_id}: stored {len(stored_node_ids)} nodes, "
-                    f"{len(stored_edge_ids)} edges, "
-                    f"found {len(relevant_context)} context items"
-                )
-            except Exception as e:
-                logger.error(f"ProposalProcessor failed for {request.proposal_id}: {e}")
-                span.record_exception(e)
-        else:
-            logger.debug(
-                "ProposalProcessor not initialized, skipping cognitive processing"
+        coordinator = getattr(app.state, "delivery_coordinator", None)
+        if coordinator is None:
+            raise HTTPException(
+                status_code=503, detail="Continuing experience delivery unavailable"
             )
+        try:
+            operation = asyncio.create_task(
+                asyncio.to_thread(coordinator.process_proposal, request)
+            )
+            try:
+                outcome = await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                try:
+                    await operation
+                finally:
+                    raise
+            result = outcome.graph_result
+            if result is None:
+                raise RuntimeError("proposal did not produce a durable graph outcome")
+        except ConflictingDelivery as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except InvalidDelivery as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        except Exception as error:
+            logger.error(
+                "Cognitive processing failed for proposal %s (%s)",
+                request.proposal_id,
+                type(error).__name__,
+            )
+            span.record_exception(error)
+            raise HTTPException(
+                status_code=503,
+                detail="Durable proposal processing unavailable; retry the same proposal ID",
+            ) from error
+
+        stored_node_ids = result.get("stored_node_ids", [])
+        stored_edge_ids = result.get("stored_edge_ids", [])
+        relevant_context = outcome.context or []
+        span.set_attribute("ingest.stored_count", len(stored_node_ids))
+        span.set_attribute("ingest.stored_edge_count", len(stored_edge_ids))
+        span.set_attribute("ingest.context_count", len(relevant_context))
+        logger.info(
+            "Proposal %s: stored %d nodes, %d edges, found %d context items",
+            request.proposal_id,
+            len(stored_node_ids),
+            len(stored_edge_ids),
+            len(relevant_context),
+        )
 
         # Emit feedback to Hermes
         if _feedback_dispatcher:
@@ -1818,44 +2066,25 @@ def create_app() -> FastAPI:
                 results.append(result)
 
             # Apply state changes based on the goal's target_state
-            if not request.dry_run and target_state:
-                # Get current state
-                current_state_node = _hcg_client.get_node("current_state")
-                current_state = (
-                    current_state_node.get("properties", {})
-                    if current_state_node
-                    else {}
+            if not request.dry_run and target_state == "red_block_in_bin":
+                # The existing goal-specific transition reads and modifies the
+                # state under the same transaction that replaces it.
+                def apply_transition(
+                    current_state: Dict[str, Any],
+                ) -> Dict[str, Any] | None:
+                    if "red_block" not in current_state:
+                        return None
+                    current_state["red_block"]["location"] = "bin"
+                    current_state["red_block"]["grasped"] = False
+                    return current_state
+
+                _, current_state = _hcg_client.update_current_state(
+                    apply_transition,
+                    source="executor",
+                    execution_id=execution_id,
                 )
-
-                # Apply goal-based state transitions
-                # This handles known goal patterns like "red_block_in_bin"
-                if target_state == "red_block_in_bin":
-                    if "red_block" in current_state:
-                        current_state["red_block"]["location"] = "bin"
-                        current_state["red_block"]["grasped"] = False
-                        state_changes["red_block"] = current_state["red_block"]
-
-                # Update state in Neo4j if there are changes
-                if state_changes:
-                    _hcg_client.delete_node("current_state")
-                    _hcg_client.add_node(
-                        uuid="current_state",
-                        name="Current State",
-                        node_type="state",
-                        properties=current_state,
-                        source="executor",
-                        derivation="observed",
-                        links={"execution_id": execution_id},
-                    )
-
-                    # Link execution to resulting state
-                    _hcg_client.add_edge(
-                        edge_uuid=f"e_{execution_id}_results_in_state",
-                        source_uuid=execution_id,
-                        target_uuid="current_state",
-                        relation="RESULTS_IN",
-                    )
-
+                if current_state is not None:
+                    state_changes["red_block"] = current_state["red_block"]
                     # Update planner state
                     if _planner:
                         _planner.update_state(current_state)

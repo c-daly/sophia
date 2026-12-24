@@ -1,0 +1,554 @@
+"""Exercise the actual Cliste representation and owner across failure boundaries."""
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timezone
+from threading import Event, current_thread
+
+import pytest
+import torch
+from cliste.codecs.text import utf8_vectors
+
+from sophia.cognition.body_experience import BodyEffectLoop, action_cue
+from sophia.cognition.continuing_memory import ContinuingMemory
+from sophia.cognition.experience import (
+    Experience,
+    ExperienceDecoder,
+    ExperienceEncoder,
+    ExperienceKind,
+    canonical_json,
+)
+from sophia.cognition.experience_service import ExperienceCoordinator, ExperienceService
+from sophia.cognition.experience_store import (
+    Checkpoint,
+    JournalEntry,
+    OwnershipError,
+    StoreState,
+)
+from sophia.operational_inspection import OperationalInspectionRecorder
+
+pytestmark = pytest.mark.unit
+
+
+class JournalDouble:
+    """A small persistence test double with explicit uncertain-commit failures."""
+
+    def __init__(self):
+        self.lease_seconds = 120
+        self.writer = None
+        self.entries: list[JournalEntry] = []
+        self.snapshot: Checkpoint | None = None
+        self.fail = None
+
+    def claim(self, life_id, writer_id):
+        assert life_id == "test-life"
+        assert self.writer is None
+        self.writer = writer_id
+
+    def renew(self, life_id, writer_id):
+        assert life_id == "test-life" and self.writer == writer_id
+
+    def run_owned(self, life_id, writer_id, operation):
+        self.renew(life_id, writer_id)
+        return operation(self)
+
+    def release(self, life_id, writer_id):
+        self.renew(life_id, writer_id)
+        self.writer = None
+
+    def load(self, life_id, writer_id, *, previous=False, genesis=False):
+        self.renew(life_id, writer_id)
+        snapshot = None if previous or genesis else self.snapshot
+        sequence = snapshot.sequence if snapshot else 0
+        receipts = tuple(
+            (record.sequence, record.event_id, record.receipt)
+            for record in self.entries[:sequence]
+        )
+        return StoreState(
+            snapshot,
+            tuple(self.entries[sequence:]),
+            receipts,
+            recovered=previous or genesis,
+        )
+
+    def append(self, life_id, writer_id, event_id, payload, metadata=None):
+        self.renew(life_id, writer_id)
+        for entry in self.entries:
+            if entry.event_id == event_id:
+                if entry.payload != payload:
+                    raise ValueError("conflicting event")
+                return entry
+        entry = JournalEntry(len(self.entries) + 1, event_id, payload, None)
+        self.entries.append(entry)
+        self._interrupt("after_append")
+        return entry
+
+    def complete(self, life_id, writer_id, sequence, receipt):
+        self.renew(life_id, writer_id)
+        self._interrupt("before_complete")
+        self.entries[sequence - 1] = replace(
+            self.entries[sequence - 1], receipt=receipt
+        )
+        self._interrupt("after_complete")
+
+    def checkpoint(self, life_id, writer_id, checkpoint):
+        self.renew(life_id, writer_id)
+        self._interrupt("before_checkpoint")
+        self.snapshot = checkpoint
+        self._interrupt("after_checkpoint")
+
+    def _interrupt(self, stage):
+        if self.fail == stage:
+            self.fail = None
+            raise ConnectionError(stage)
+
+
+def experience(event_id: str, text: str = "  Owl 🦉\n café\t ") -> Experience:
+    return Experience(
+        life_id="test-life",
+        event_id=event_id,
+        conversation_id="conversation",
+        request_id="request",
+        kind=ExperienceKind.OUTPUT,
+        source="hermes",
+        role="assistant",
+        occurred_at=datetime(2026, 12, 22, tzinfo=timezone.utc),
+        content_json=canonical_json(
+            {"text": text, "annotation": {"relations": [["owl", "heard", "river"]]}}
+        ),
+    )
+
+
+def coordinator(memory):
+    return ExperienceCoordinator(memory, ExperienceEncoder(), ExperienceDecoder())
+
+
+def test_inspection_readback_uses_exact_occurrence_without_admitting_or_recalling(
+    monkeypatch,
+):
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    service = coordinator(memory)
+    try:
+        first = service.admit(experience("first", "same"))
+        second = service.admit(experience("second", "same"))
+        assert memory.sequence == 2
+        assert len(journal.entries) == 2
+
+        def forbidden_renew(*args):
+            pytest.fail("readback attempted to renew the writer lease")
+
+        with monkeypatch.context() as context:
+            context.setattr(journal, "renew", forbidden_renew)
+            assert service.readback(first).experience.event_id == "first"
+            assert service.readback(second).experience.event_id == "second"
+            with pytest.raises(ValueError, match="absent"):
+                service.readback(first.model_copy(update={"event_id": "wrong"}))
+            memory._dirty = True
+            try:
+                with pytest.raises(OwnershipError, match="unavailable"):
+                    service.readback(first)
+            finally:
+                memory._dirty = False
+        assert len(journal.entries) == 2
+    finally:
+        memory.close()
+
+
+class BodyDouble:
+    """Body feedback fixture with observable command dispatch and failure."""
+
+    def __init__(self, journal):
+        self.journal = journal
+        self.commands = []
+        self.effect = 1.0
+        self.closed = False
+        self.settled = True
+        self.close_raises = False
+
+    def describe(self):
+        return {
+            "entity_id": "session",
+            "clock": "realtime",
+            "sensors": [{"name": "range_scan", "angles_rad": [0]}],
+            "actuators": [{"name": "pulse"}],
+        }
+
+    def observe(self):
+        return {"capture_time": 1.0, "observation": {"range_scan": [4.0]}}
+
+    def execute(self, command):
+        assert self.journal.entries[-1].receipt is not None
+        self.commands.append(command)
+        return {
+            "before": self.observe(),
+            "capture_time": 2.0,
+            "observation": {"range_scan": [4.0 + self.effect]},
+            "settled": self.settled,
+        }
+
+    def close(self):
+        self.closed = True
+        if self.close_raises:
+            raise OSError("unacknowledged close")
+
+
+def test_body_policy_uses_observed_consequences_and_rejects_uncertain_feedback():
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    service = coordinator(memory)
+    body = BodyDouble(journal)
+    loop = BodyEffectLoop(service, body)
+    command = {"pulse": [0.5]}
+    unknown = {"pulse": [-0.5]}
+    try:
+        assert loop.choose([command, unknown], 1) is None
+        first = loop.execute(command, decision={"exploration": True})
+        assert loop.choose([command, unknown], 1)["events"] == [first["event_id"]]
+        # A contradicting observation must change the subsequent prediction.
+        body.effect = -3.0
+        second = loop.execute(command, decision={"exploration": True})
+        assert loop.predict(command)["effect"] == -1.0
+        assert loop.choose([command, unknown], 1) is None
+        assert loop.choose([command, unknown], -1)["command"] == command
+        # A large apparent effect without confirmed settling is uncertain.
+        body.effect = 100.0
+        body.settled = False
+        body.close_raises = True
+        uncertain = loop.execute(command, decision={"exploration": True})
+        assert uncertain["status"] == "uncertain"
+        assert uncertain["close_error"] == "unacknowledged close"
+        assert body.closed
+        prediction = loop.predict(command)
+        assert prediction["effect"] == -1.0
+        assert set(prediction["events"]) == {first["event_id"], second["event_id"]}
+        recalled = service.recall(action_cue(loop.interface, command))
+        assert {item.experience.event_id for item in recalled} == {
+            first["event_id"],
+            second["event_id"],
+            uncertain["event_id"],
+        }
+        with pytest.raises(RuntimeError, match="operator recovery"):
+            loop.execute(command, decision={"exploration": True})
+        assert len(body.commands) == 3
+    finally:
+        memory.close()
+
+
+def test_body_command_is_not_dispatched_when_intent_admission_fails():
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    body = BodyDouble(journal)
+    loop = BodyEffectLoop(coordinator(memory), body)
+    try:
+        journal.fail = "after_append"
+        with pytest.raises(ConnectionError):
+            loop.execute({"pulse": [0.5]}, decision={"exploration": True})
+        assert body.commands == []
+    finally:
+        memory.close()
+
+
+def test_exact_readback_retry_and_distinct_occurrences_after_checkpoint():
+    store = JournalDouble()
+    memory = ContinuingMemory(store, "test-life", checkpoint_interval=2)
+    service = coordinator(memory)
+    cue = utf8_vectors("owl")
+    first = service.admit(experience("1"), cue)
+    assert service.admit(experience("1"), cue) == first
+    second = service.admit(experience("2"), cue)
+    assert first.whole_digest != second.whole_digest
+    assert first.material_digest != second.material_digest
+    assert first.time_digest != second.time_digest
+    assert memory.sequence == 2
+    assert store.snapshot and store.snapshot.sequence == 2
+    assert service.recall(utf8_vectors("absent")) == ()
+    before = service.recall(cue)
+    assert {v.receipt for v in before} == {first, second}
+    assert {v.experience.event_id: v.experience for v in before} == {
+        "1": experience("1"),
+        "2": experience("2"),
+    }
+    before[0].cues.zero_()
+    assert all(torch.equal(v.cues, cue) for v in service.recall(cue))
+
+    memory.close()
+    restored = ContinuingMemory(store, "test-life", checkpoint_interval=2)
+    service = coordinator(restored)
+    assert service.admit(experience("1"), cue) == first
+    assert {v.receipt for v in service.recall(cue)} == {first, second}
+    with pytest.raises(ValueError, match="conflicting event"):
+        service.admit(experience("1", "changed"), cue)
+    third = service.admit(experience("3"), utf8_vectors("river"))
+    assert third.sequence == 3
+    assert third.time_digest not in {first.time_digest, second.time_digest}
+    restored.close()
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "after_append",
+        "before_complete",
+        "after_complete",
+        "before_checkpoint",
+        "after_checkpoint",
+    ],
+)
+def test_uncertain_admission_replays_to_exactly_one_occurrence(stage):
+    store = JournalDouble()
+    memory = ContinuingMemory(store, "test-life", checkpoint_interval=1)
+    service = coordinator(memory)
+    input_event = experience("interrupted")
+    cue = utf8_vectors("owl")
+    store.fail = stage
+    with pytest.raises(ConnectionError, match=stage):
+        service.admit(input_event, cue)
+    if stage in {"after_append", "before_complete", "after_complete"}:
+        assert not service.available
+    receipt = service.admit(input_event, cue)
+    assert service.available
+    assert receipt.sequence == memory.sequence == len(store.entries) == 1
+    assert len(service.recall(cue)) == 1
+    assert service.recall(cue)[0].experience == input_event
+    assert service.recall(cue)[0].receipt == receipt
+    memory.close()
+    restarted = ContinuingMemory(store, "test-life")
+    assert coordinator(restarted).admit(input_event, cue) == receipt
+    assert restarted.sequence == 1
+    restarted.close()
+
+
+def test_process_restart_with_pending_journal_preserves_exact_clock_and_receipt():
+    store = JournalDouble()
+    memory = ContinuingMemory(store, "test-life", checkpoint_interval=8)
+    service = coordinator(memory)
+    cue = utf8_vectors("owl")
+    first = service.admit(experience("1"), cue)
+    store.fail = "before_complete"
+    with pytest.raises(ConnectionError):
+        service.admit(experience("2"), cue)
+    # Model process death and lease expiry without graceful checkpoint publication.
+    memory._stop_heartbeat()
+    store.writer = None
+    restarted = ContinuingMemory(store, "test-life")
+    result = coordinator(restarted).recall(cue)
+    assert len(result) == 2
+    assert {r.receipt.sequence for r in result} == {1, 2}
+    assert {r.experience.event_id for r in result} == {"1", "2"}
+    assert next(r.receipt for r in result if r.experience.event_id == "1") == first
+    assert store.entries[1].receipt is not None
+    restarted.close()
+
+
+def test_encoded_material_rejects_mismatched_payload_and_invalid_vectors():
+    encoder = ExperienceEncoder()
+    encoded = encoder.encode(experience("1"))
+    with pytest.raises(ValueError, match="does not recover"):
+        replace(encoded, experience=experience("2")).validate()
+    with pytest.raises(ValueError, match="finite complex64"):
+        encoder.encode(experience("1"), torch.ones(1, 2048))
+
+
+@pytest.mark.asyncio
+async def test_service_reuses_life_across_lifespans(monkeypatch):
+    store = JournalDouble()
+    monkeypatch.setattr(
+        "sophia.cognition.experience_service.Neo4jExperienceStore",
+        lambda driver, database: store,
+    )
+    service = await ExperienceService.start(None, "neo4j", "test-life")
+    cue = utf8_vectors("owl")
+    receipt = service.coordinator.admit(experience("turn"), cue)
+    await service.close()
+    assert store.writer is None
+    assert store.snapshot and store.snapshot.sequence == 1
+    with pytest.raises(RuntimeError, match="closed"):
+        service.coordinator.recall(cue)
+    restored = await ExperienceService.start(None, "neo4j", "test-life")
+    try:
+        assert restored.coordinator.recall(cue)[0].receipt == receipt
+        assert restored.coordinator.admit(experience("next"), cue).sequence == 2
+    finally:
+        await restored.close()
+
+
+def test_invalid_snapshot_recovers_from_verified_journal():
+    store = JournalDouble()
+    memory = ContinuingMemory(store, "test-life")
+    cue = utf8_vectors("owl")
+    first = coordinator(memory).admit(experience("first"), cue)
+    memory.close()
+    store.snapshot = Checkpoint(sequence=1, payload=b"not a Cliste snapshot")
+    restored = ContinuingMemory(store, "test-life")
+    assert coordinator(restored).recall(cue)[0].receipt == first
+    assert coordinator(restored).admit(experience("next"), cue).sequence == 2
+    restored.close()
+
+
+def test_coordinator_authorizes_related_transaction_only_while_open():
+    store = JournalDouble()
+    memory = ContinuingMemory(store, "test-life")
+    active = coordinator(memory)
+    try:
+        assert active.run_owned_transaction(lambda transaction: transaction) is store
+    finally:
+        memory.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        active.run_owned_transaction(lambda transaction: transaction)
+
+
+def test_inconsistent_receipt_prevents_restoring_a_corrupt_history():
+    store = JournalDouble()
+    memory = ContinuingMemory(store, "test-life")
+    coordinator(memory).admit(experience("first"))
+    memory.close()
+    store.entries[0] = replace(store.entries[0], receipt=b"{}")
+    with pytest.raises(ValueError):
+        ContinuingMemory(store, "test-life")
+    assert store.writer is None
+
+
+@pytest.mark.parametrize("change", ["text", "cues"])
+def test_same_seed_checkpoint_swap_does_not_change_durable_experience(change):
+    original, swapped = JournalDouble(), JournalDouble()
+    cue = utf8_vectors("owl")
+    memory = ContinuingMemory(original, "test-life")
+    receipt = coordinator(memory).admit(experience("event", "original text"), cue)
+    memory.close()
+    different = ContinuingMemory(swapped, "test-life")
+    foreign_receipt = coordinator(different).admit(
+        experience("event", "changed text" if change == "text" else "original text"),
+        utf8_vectors("river") if change == "cues" else cue,
+    )
+    different.close()
+    # The independent whole and time identities are generated with the same seed.
+    # Their matching identity alone does not establish matching constituents.
+    assert foreign_receipt.whole_digest == receipt.whole_digest
+    assert foreign_receipt.time_digest == receipt.time_digest
+    assert foreign_receipt != receipt
+    original.snapshot = swapped.snapshot
+    restored = ContinuingMemory(original, "test-life")
+    result = coordinator(restored).recall(cue)
+    assert len(result) == 1
+    assert result[0].receipt == receipt
+    assert result[0].experience == experience("event", "original text")
+    assert torch.equal(result[0].cues, cue)
+    restored.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_still_waits_for_renewal_and_releases():
+    entered, finish = Event(), Event()
+
+    class BlockingJournal(JournalDouble):
+        def renew(self, life_id, writer_id):
+            super().renew(life_id, writer_id)
+            if current_thread().name == "sophia-memory-lease":
+                entered.set()
+                assert finish.wait(timeout=5)
+
+    store = BlockingJournal()
+    store.lease_seconds = 1
+    memory = ContinuingMemory(store, "test-life")
+    service = ExperienceService(memory)
+    assert await asyncio.to_thread(entered.wait, 5)
+    closing = asyncio.create_task(service.close())
+    await asyncio.sleep(0)
+    closing.cancel()
+    await asyncio.sleep(0)
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    await service.close()
+    assert store.writer is None
+    assert not memory.available
+
+
+def test_writer_lease_renews_during_checkpoint_validation(monkeypatch):
+    entered = Event()
+
+    class ObservedJournal(JournalDouble):
+        def renew(self, life_id, writer_id):
+            super().renew(life_id, writer_id)
+            if current_thread().name == "sophia-memory-lease":
+                entered.set()
+
+    store = ObservedJournal()
+    store.lease_seconds = 1
+    verify = ContinuingMemory._verified_base
+
+    def slow_verify(memory, state):
+        # Hold the restore thread until the independent heartbeat renews.
+        assert entered.wait(timeout=5)
+        return verify(memory, state)
+
+    monkeypatch.setattr(ContinuingMemory, "_verified_base", slow_verify)
+    memory = ContinuingMemory(store, "test-life")
+    try:
+        assert memory.available
+        assert entered.is_set()
+    finally:
+        memory.close()
+
+
+@pytest.mark.asyncio
+async def test_service_waits_for_crashed_writer_lease(monkeypatch):
+    class ExpiringJournal(JournalDouble):
+        attempts = 0
+
+        def claim(self, life_id, writer_id):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OwnershipError("previous writer still holds lease")
+            super().claim(life_id, writer_id)
+
+        def release(self, life_id, writer_id):
+            if self.writer == writer_id:
+                super().release(life_id, writer_id)
+
+    store = ExpiringJournal()
+    monkeypatch.setattr(
+        "sophia.cognition.experience_service.Neo4jExperienceStore",
+        lambda driver, database: store,
+    )
+    service = await ExperienceService.start(None, "neo4j", "test-life")
+    try:
+        assert store.attempts == 2
+        assert service.coordinator.admit(experience("turn")).sequence == 1
+    finally:
+        await service.close()
+
+
+def test_checkpoint_inspection_reports_observed_write_and_restore():
+    store = JournalDouble()
+    recorder = OperationalInspectionRecorder("test-life")
+    memory = ContinuingMemory(
+        store, "test-life", checkpoint_interval=1, inspection=recorder
+    )
+    try:
+        service = coordinator(memory)
+        store.fail = "after_checkpoint"
+        with pytest.raises(ConnectionError, match="after_checkpoint"):
+            service.admit(experience("interrupted"))
+        records = recorder.snapshot().records
+        assert [r.outcome for r in records] == ["restored", "commit_uncertain"]
+        assert records[-1].detail.kind == "checkpoint"
+        assert records[-1].detail.sequence == 1
+        assert records[-1].detail.size_bytes == len(store.snapshot.payload)
+        assert records[-1].detail.duration_ms >= 0
+    finally:
+        memory.close()
+    assert recorder.snapshot().records[-1].outcome == "committed"
+    restored = ContinuingMemory(store, "test-life", inspection=recorder)
+    try:
+        record = recorder.snapshot().records[-1]
+        assert record.outcome == "restored"
+        assert record.record_id.startswith("operation-stage:")
+        assert record.detail.kind == "checkpoint"
+        assert record.detail.sequence == 1
+        assert record.detail.replayed_count == 0
+        assert record.detail.recovered is False
+        assert record.correlation.event_id is None
+    finally:
+        restored.close()

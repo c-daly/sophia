@@ -7,7 +7,14 @@ on:
       - 'Dockerfile'
       - 'pyproject.toml'
       - 'poetry.lock'
+      - 'deployment/ml/**'
       - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      install_ml:
+        description: 'Also qualify the optional ML container'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,6 +22,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        install_ml: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.install_ml && '["0","1"]' || '["0"]') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -29,5 +39,40 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           push: false
+          load: true
+          tags: sophia-qualification:ml-${{ matrix.install_ml }}
+          build-args: |
+            SOPHIA_INSTALL_ML=${{ matrix.install_ml }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify installed runtime
+        run: |
+          docker run --rm --entrypoint python sophia-qualification:ml-${{ matrix.install_ml }} -m pip check
+          docker run --rm -e CUDA_VISIBLE_DEVICES= --entrypoint python sophia-qualification:ml-${{ matrix.install_ml }} -c 'import sophia.api.app; import sophia.feedback.proposal_worker; import torch; from cliste.core import Memory; from sophia.cognition.learner import Learner; assert Learner is Memory; assert torch.ones(5).sum().item() == 5'
+      - name: Verify ordinary container excludes ML dependencies
+        if: matrix.install_ml == '0'
+        run: docker run --rm --entrypoint python sophia-qualification:ml-0 -c 'from importlib.metadata import distributions; import torch; names = {d.metadata["Name"].lower() for d in distributions()}; assert torch.version.cuda is None; assert not ({"torchvision", "triton"} & names or any(n.startswith("nvidia-") for n in names))'
+      - name: Verify optional Torchvision runtime
+        if: matrix.install_ml == '1'
+        run: docker run --rm --entrypoint python sophia-qualification:ml-1 -c 'import torch; from torchvision.ops import nms; assert nms(torch.tensor([[0.,0.,1.,1.]]), torch.tensor([1.]), 0.5).tolist() == [0]'
+
+  macos-cpu:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - uses: snok/install-poetry@v1
+        with:
+          version: latest
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+      - name: Install and verify macOS CPU runtime
+        run: |
+          poetry check --lock --strict
+          poetry install --only main --no-interaction
+          poetry run python -m pip check
+          poetry run python -c 'from importlib.metadata import distributions; import torch; from cliste.core import Memory; from sophia.cognition.learner import Learner; names = {d.metadata["Name"].lower() for d in distributions()}; assert torch.version.cuda is None and Learner is Memory; assert not ({"torchvision", "triton"} & names or any(n.startswith("nvidia-") for n in names))'

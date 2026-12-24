@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from sophia.operational_inspection import OperationalInspectionRecorder
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.emergence_handler import ONTOLOGY_CHANGED_CHANNEL
 from sophia.maintenance.job_queue import MaintenanceJob, MaintenanceQueue
@@ -293,6 +296,99 @@ class TestStartStop:
         await scheduler.stop()
         assert not scheduler._running
         self.mock_event_bus.stop.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_stop_waits_for_dispatch_before_empty_drain(self) -> None:
+        """The old dispatcher attempted a blocking Redis pop after stopping."""
+        entered = threading.Event()
+        release = threading.Event()
+
+        def dequeue(timeout: int):
+            assert timeout == 1
+            entered.set()
+            assert release.wait(2)
+            return None
+
+        self.mock_queue.dequeue.side_effect = dequeue
+        self.mock_queue.pending_count.return_value = 0
+        scheduler = MaintenanceScheduler(
+            self.mock_queue,
+            self.mock_event_bus,
+            MaintenanceConfig(periodic_enabled=False, rollup_enabled=False),
+            self.handlers,
+        )
+        start = asyncio.create_task(scheduler.start())
+        assert await asyncio.to_thread(entered.wait, 2)
+        stop = asyncio.create_task(scheduler.stop())
+        await asyncio.sleep(0)
+        assert not stop.done()
+        self.mock_queue.pending_count.assert_not_called()
+        release.set()
+        await asyncio.wait_for(stop, 2)
+        await asyncio.wait_for(start, 2)
+        self.mock_queue.dequeue.assert_called_once_with(1)
+        self.mock_queue.pending_count.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_drain_limited_to_pending_batch_and_finishes_handlers(self) -> None:
+        """A retry from the drain is retained for another scheduler."""
+        jobs = [_make_job(id="maint-one"), _make_job(id="maint-two")]
+        self.mock_queue.pending_count.return_value = len(jobs)
+        self.mock_queue.dequeue.side_effect = jobs
+        self.handlers["consolidation"].side_effect = RuntimeError("retry")
+        scheduler = MaintenanceScheduler(
+            self.mock_queue,
+            self.mock_event_bus,
+            MaintenanceConfig(periodic_enabled=False, rollup_enabled=False),
+            self.handlers,
+        )
+        scheduler._running = True
+        scheduler._semaphore = asyncio.Semaphore(1)
+        await asyncio.wait_for(scheduler.stop(), 2)
+
+        assert self.mock_queue.dequeue.call_count == 2
+        assert all(call.args == (0,) for call in self.mock_queue.dequeue.call_args_list)
+        assert [call.args[0] for call in self.mock_queue.requeue.call_args_list] == jobs
+        assert not scheduler._job_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_dispatch_inspection_only_reports_observed_handler_and_queue_results(
+    failed,
+):
+    recorder = OperationalInspectionRecorder("life")
+    queue = MagicMock(spec=MaintenanceQueue)
+    handler = MagicMock(
+        side_effect=RuntimeError("private-parameter") if failed else None
+    )
+    scheduler = MaintenanceScheduler(
+        queue,
+        MagicMock(),
+        MaintenanceConfig(enabled=False),
+        {"consolidation": handler},
+        inspection=recorder,
+    )
+    job = _make_job("consolidation", params={"secret": "private-parameter"}, attempts=1)
+    await scheduler._dispatch_job(job)
+    records = recorder.snapshot().records
+    assert [r.outcome for r in records] == (
+        ["dispatched", "handler_failed", "requeue_returned"]
+        if failed
+        else ["dispatched", "handler_returned"]
+    )
+    for record in records:
+        assert record.detail.kind == "maintenance"
+        assert record.detail.job_id == job.id
+        assert record.correlation.attempt == 2
+        assert record.detail.duration_ms >= 0
+        assert record.detail.node_ids == () and record.detail.edge_ids == ()
+        assert "private-parameter" not in record.model_dump_json()
+    handler.assert_called_once_with(**job.params)
+    if failed:
+        queue.requeue.assert_called_once_with(job)
+    else:
+        queue.requeue.assert_not_called()
 
 
 class TestTypeSnapshotSync:
