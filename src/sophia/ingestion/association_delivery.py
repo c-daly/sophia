@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -65,6 +66,19 @@ def _event_id(stage: str, proposal_id: str) -> str:
 def association_query_event_id(proposal_id: str) -> str:
     """Identity of the retained query outcome associated with a proposal."""
     return _event_id("association-query", proposal_id)
+
+
+def graph_annotation_event_id(proposal_id: str) -> str:
+    """Identify the retained graph result for the exact proposal occurrence."""
+    return _event_id("graph-result", proposal_id)
+
+
+def _input_digest(
+    proposal: dict[str, JsonValue], graph_material: dict[str, Any]
+) -> str:
+    return hashlib.sha256(
+        canonical_json({"proposal": proposal, "graph_result": graph_material}).encode()
+    ).hexdigest()
 
 
 class AssociationDelivery:
@@ -148,11 +162,7 @@ class AssociationDelivery:
             raise AssociationStoreError("graph annotation belongs to a different life")
         graph = GraphProcessingResult.model_validate(graph_result)
         graph_material = graph.model_dump(mode="json")
-        digest = hashlib.sha256(
-            canonical_json(
-                {"proposal": proposal, "graph_result": graph_material}
-            ).encode()
-        ).hexdigest()
+        digest = _input_digest(proposal, graph_material)
         retained = self._plans.load(proposal_id)
         if retained is not None:
             if retained.input_digest != digest:
@@ -206,55 +216,107 @@ class AssociationDelivery:
             ),
         )
 
+    @staticmethod
+    def _occurrences(
+        plan: StoredAssociationPlan, graph_annotation: Experience
+    ) -> tuple[Experience, Experience]:
+        proposal_id = plan.annotation.proposal_event_id
+        bound_id = _event_id("graph-bound-annotation", proposal_id)
+        bound = Experience(
+            life_id=graph_annotation.life_id,
+            event_id=bound_id,
+            conversation_id=graph_annotation.conversation_id,
+            request_id=graph_annotation.request_id,
+            kind=ExperienceKind.PROCESSING_RESULT,
+            source="sophia",
+            role="graph_bound_annotation",
+            occurred_at=plan.prepared_at,
+            produced_at=plan.prepared_at,
+            related_event_ids=(proposal_id, graph_annotation.event_id),
+            content_json=canonical_json(plan.annotation.model_dump(mode="json")),
+        )
+        result = plan.result
+        recalled_ids = recalled_event_ids(result)
+        query = Experience(
+            life_id=graph_annotation.life_id,
+            event_id=association_query_event_id(proposal_id),
+            conversation_id=graph_annotation.conversation_id,
+            request_id=graph_annotation.request_id,
+            kind=(
+                ExperienceKind.RECOLLECTION
+                if recalled_ids
+                else ExperienceKind.PROCESSING_RESULT
+            ),
+            source="sophia",
+            role="association_query",
+            occurred_at=plan.prepared_at,
+            produced_at=plan.prepared_at,
+            related_event_ids=(bound_id, *recalled_ids),
+            content_json=canonical_json(result.model_dump(mode="json")),
+        )
+        return bound, query
+
     def commit(
         self, plan: StoredAssociationPlan, graph_annotation: Experience
     ) -> dict[str, Any] | None:
         """Retain the prepared representation and actual query outcome once."""
-        proposal_id = plan.annotation.proposal_event_id
-        bound_id = _event_id("graph-bound-annotation", proposal_id)
+        bound, query = self._occurrences(plan, graph_annotation)
         # Read persisted exact bytes, including historical bindings that have
         # since ceased to be current. Publication reuses the original decision.
         cues = [
             self._bindings.read(reference).cue for reference in plan.annotation.bindings
         ]
-        self._experiences.admit(
-            Experience(
-                life_id=graph_annotation.life_id,
-                event_id=bound_id,
-                conversation_id=graph_annotation.conversation_id,
-                request_id=graph_annotation.request_id,
-                kind=ExperienceKind.PROCESSING_RESULT,
-                source="sophia",
-                role="graph_bound_annotation",
-                occurred_at=plan.prepared_at,
-                produced_at=plan.prepared_at,
-                related_event_ids=(proposal_id, graph_annotation.event_id),
-                content_json=canonical_json(plan.annotation.model_dump(mode="json")),
-            ),
-            torch.stack(cues) if cues else None,
-        )
+        self._experiences.admit(bound, torch.stack(cues) if cues else None)
+        self._experiences.admit(query)
+        return self._current_context(plan)
 
+    def recover_committed(
+        self,
+        proposal_receipt: AdmissionReceipt,
+        annotation: Experience,
+        annotation_receipt: AdmissionReceipt,
+        proposal: dict[str, JsonValue],
+        graph: GraphProcessingResult,
+        read_occurrence: Callable[[str], tuple[Experience, AdmissionReceipt] | None],
+    ) -> tuple[StoredAssociationPlan | None, bool] | None:
+        """Recover only existing completed associative work for a late origin.
+
+        A missing prior plan is distinct from an incomplete or inconsistent
+        committed plan. The latter defers selection to the original proposal's
+        retry, without reconstructing an annotation or querying recall again.
+        """
+        plan = self._plans.load(proposal_receipt.event_id)
+        if plan is None:
+            return None, False
+        graph_material = graph.model_dump(mode="json")
+        if (
+            plan.input_digest != _input_digest(proposal, graph_material)
+            or plan.annotation.proposal_event_id != proposal_receipt.event_id
+            or plan.annotation.proposal != proposal
+            or plan.annotation.graph_result != graph_material
+        ):
+            logger.warning("Withholding association with inconsistent retained input")
+            return None
+        sequence = annotation_receipt.sequence
+        for expected in self._occurrences(plan, annotation):
+            actual = read_occurrence(expected.event_id)
+            if (
+                actual is None
+                or actual[0] != expected
+                or actual[1].sequence <= sequence
+            ):
+                logger.warning(
+                    "Withholding incomplete or inconsistent retained association"
+                )
+                return None
+            sequence = actual[1].sequence
+        return plan, self._current_context(plan, read_only=True) is not None
+
+    def _current_context(
+        self, plan: StoredAssociationPlan, *, read_only: bool = False
+    ) -> dict[str, Any] | None:
+        proposal_id = plan.annotation.proposal_event_id
         result = plan.result
-        recalled_ids = recalled_event_ids(result)
-        self._experiences.admit(
-            Experience(
-                life_id=graph_annotation.life_id,
-                event_id=association_query_event_id(proposal_id),
-                conversation_id=graph_annotation.conversation_id,
-                request_id=graph_annotation.request_id,
-                kind=(
-                    ExperienceKind.RECOLLECTION
-                    if recalled_ids
-                    else ExperienceKind.PROCESSING_RESULT
-                ),
-                source="sophia",
-                role="association_query",
-                occurred_at=plan.prepared_at,
-                produced_at=plan.prepared_at,
-                related_event_ids=(bound_id, *recalled_ids),
-                content_json=canonical_json(result.model_dump(mode="json")),
-            )
-        )
         item = context_item(result)
         if item is None or result.associated is None:
             return None
@@ -262,8 +324,11 @@ class AssociationDelivery:
         # Before presenting it as current context, confirm the live references
         # still support that decision; never query for a different result on replay.
         try:
+            resolve = (
+                self._bindings.verify_current if read_only else self._bindings.resolve
+            )
             for reference in (*result.cues, result.associated):
-                if self._bindings.resolve(reference) is None:
+                if resolve(reference) is None:
                     logger.info(
                         "Withholding association with changed graph binding for %s",
                         proposal_id,

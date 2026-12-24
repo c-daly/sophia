@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 import json
 
 import pytest
-from logos_events.language import assistant_output_id
+from logos_events.language import assistant_output_id, user_observation_id
 
 from sophia.api.models import HermesProposalRequest, ProposedEdge
 from sophia.cognition.experience import AdmissionReceipt, ExperienceKind
@@ -138,6 +138,35 @@ def test_terminal_language_selection_failure_does_not_block_graph_delivery(intak
         "status": "failed",
         "error_type": "InvalidLanguageDecision",
     }
+
+
+def test_late_raw_observation_can_trigger_followup_without_graph_or_context_republication(
+    intake,
+):
+    coordinator, retained, processor = intake
+    selection = MagicMock()
+    publication = MagicMock(status="unavailable")
+    coordinator._language_selection = selection
+    selector = MagicMock()
+    considered = FollowupSelectionResult("selected")
+    selector.consider_turn.return_value = considered
+    coordinator._followup_selector = selector
+    origin_id = user_observation_id("conversation-a", "request-a")
+
+    def recover(delivery, associations):
+        assert delivery.event_id == origin_id and origin_id in retained
+        return publication
+
+    selection.recover_observation.side_effect = recover
+    outcome = coordinator.process_message(
+        envelope(origin_id, "observation", {"text": "Question"})
+    )
+    assert outcome.language_decision is publication
+    assert outcome.followup_communication == considered
+    assert outcome.context is None and outcome.graph_result is None
+    processor.process.assert_not_called()
+    selection.process.assert_not_called()
+    selector.consider_turn.assert_called_once_with("conversation-a", "request-a")
 
 
 def test_followup_is_considered_after_committed_decision_or_original_output(intake):

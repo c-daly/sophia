@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from logos_events.language import (
@@ -17,11 +20,14 @@ from logos_events.language import (
     first_decision_id,
     user_generation,
     user_observation_id,
+    user_proposal_id,
 )
+from pydantic import JsonValue, ValidationError
 
 from sophia.cognition.directed_relation_selection import DirectedRelationSelector
 from sophia.cognition.experience import AdmissionReceipt, ExperienceKind, canonical_json
 from sophia.cognition.language_decisions import (
+    InvalidLanguageDecision,
     LanguageDecisionPublication,
     LanguageDecisionPublisher,
 )
@@ -29,6 +35,7 @@ from sophia.cognition.shared_mention_selection import select_shared_mention
 from sophia.ingestion.association_delivery import (
     GraphProcessingResult,
     association_query_event_id,
+    graph_annotation_event_id,
 )
 from sophia.ingestion.association_store import (
     AssociationDeliveryPlan,
@@ -36,9 +43,24 @@ from sophia.ingestion.association_store import (
 )
 
 if TYPE_CHECKING:
+    from sophia.ingestion.association_delivery import AssociationDelivery
     from sophia.ingestion.conversation_delivery import ConversationDelivery
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _ProposalView:
+    """Selection input shared by live and verified retained proposals."""
+
+    event_id: str
+    conversation_id: str
+    request_id: str
+    source: str
+    role: str
+    generation: str | None
+    related_event_ids: tuple[str, ...]
+    payload: dict[str, JsonValue]
 
 
 class LanguageSelection:
@@ -63,6 +85,149 @@ class LanguageSelection:
         annotation: AdmissionReceipt,
         plan: StoredAssociationPlan | None,
         association_available: bool,
+    ) -> LanguageDecisionPublication | None:
+        return self._select(
+            _ProposalView(
+                delivery.event_id,
+                delivery.conversation_id,
+                delivery.request_id,
+                delivery.source,
+                delivery.role,
+                delivery.generation,
+                delivery.related_event_ids,
+                delivery.payload,
+            ),
+            graph,
+            annotation,
+            plan,
+            association_available,
+        )
+
+    def recover_observation(
+        self, delivery: ConversationDelivery, associations: AssociationDelivery | None
+    ) -> LanguageDecisionPublication | None:
+        """Select after a raw user observation arrives behind its completed proposal."""
+        request = delivery.payload.get("request")
+        metadata = request.get("metadata") if isinstance(request, dict) else None
+        if (
+            delivery.kind != "experience"
+            or delivery.source != "hermes"
+            or delivery.role != "user"
+            or delivery.experience_kind != ExperienceKind.OBSERVATION
+            or delivery.event_id
+            != user_observation_id(delivery.conversation_id, delivery.request_id)
+            or not isinstance(metadata, dict)
+            or "language_intent" not in metadata
+        ):
+            return None
+
+        proposal_id = user_proposal_id(delivery.conversation_id, delivery.request_id)
+        prior = self._publisher.read_occurrence(proposal_id)
+        if prior is None:
+            return None
+        proposal, proposal_receipt = prior
+        content = proposal.content
+        payload = content.get("payload") if isinstance(content, dict) else None
+        generation = content.get("generation") if isinstance(content, dict) else None
+        if (
+            proposal.kind != ExperienceKind.PROPOSAL
+            or proposal.source != "hermes"
+            or proposal.role != "user"
+            or proposal.conversation_id != delivery.conversation_id
+            or proposal.request_id != delivery.request_id
+            or delivery.event_id not in proposal.related_event_ids
+            or not isinstance(payload, dict)
+            or not isinstance(generation, str)
+            or generation
+            != user_generation(
+                delivery.conversation_id, delivery.request_id, delivery.occurred_at
+            )
+        ):
+            logger.warning("Late observation's retained proposal disagrees")
+            return None
+
+        retained = self._publisher.read_occurrence(
+            graph_annotation_event_id(proposal_id)
+        )
+        if retained is None:
+            return None
+        annotation, annotation_receipt = retained
+        material = annotation.content
+        if (
+            annotation.kind != ExperienceKind.PROCESSING_RESULT
+            or annotation.source != "sophia"
+            or annotation.role != "graph_annotation"
+            or (annotation.life_id, annotation.conversation_id, annotation.request_id)
+            != (proposal.life_id, proposal.conversation_id, proposal.request_id)
+            or annotation.related_event_ids != (proposal_id,)
+            or annotation_receipt.sequence <= proposal_receipt.sequence
+            or not isinstance(material, dict)
+            or material.get("status") != "completed"
+            or material.get("proposal_id") != proposal_id
+        ):
+            logger.warning("Late observation's retained graph annotation disagrees")
+            return None
+        try:
+            graph = GraphProcessingResult.model_validate(material.get("result"))
+            completed_at = datetime.fromisoformat(graph.processing_completed_at)
+            if completed_at.tzinfo is None:
+                completed_at = completed_at.replace(tzinfo=UTC)
+        except (ValidationError, ValueError):
+            logger.warning("Late observation's retained graph result is invalid")
+            return None
+        if (
+            annotation.occurred_at != completed_at
+            or annotation.produced_at != completed_at
+        ):
+            logger.warning(
+                "Late observation's retained graph outcome timestamp disagrees"
+            )
+            return None
+
+        return self._select(
+            _ProposalView(
+                proposal.event_id,
+                proposal.conversation_id,
+                proposal.request_id,
+                proposal.source,
+                proposal.role,
+                generation,
+                proposal.related_event_ids,
+                payload,
+            ),
+            graph,
+            annotation_receipt,
+            None,
+            False,
+            recovering=True,
+            recover_association=(
+                (
+                    lambda: associations.recover_committed(
+                        proposal_receipt,
+                        annotation,
+                        annotation_receipt,
+                        payload,
+                        graph,
+                        self._publisher.read_occurrence,
+                    )
+                )
+                if associations is not None
+                else None
+            ),
+        )
+
+    def _select(
+        self,
+        delivery: _ProposalView,
+        graph: GraphProcessingResult,
+        annotation: AdmissionReceipt,
+        plan: StoredAssociationPlan | None,
+        association_available: bool,
+        *,
+        recovering: bool = False,
+        recover_association: (
+            Callable[[], tuple[StoredAssociationPlan | None, bool] | None] | None
+        ) = None,
     ) -> LanguageDecisionPublication | None:
         if (
             delivery.source != "hermes"
@@ -89,7 +254,6 @@ class LanguageSelection:
             or observed.role != "user"
             or observed.conversation_id != delivery.conversation_id
             or observed.request_id != delivery.request_id
-            or user_receipt.sequence > annotation.sequence
             or user_generation(
                 observed.conversation_id, observed.request_id, observed.occurred_at
             )
@@ -141,6 +305,11 @@ class LanguageSelection:
         prior = self._publisher.read_decision(decision_id)
         if prior is not None:
             return self._publisher.publish(prior)
+        if recover_association is not None:
+            recovered = recover_association()
+            if recovered is None:
+                return None
+            plan, association_available = recovered
 
         query = intent.query
         names = (
@@ -151,7 +320,8 @@ class LanguageSelection:
         grounded: list[str] = []
         act: InformAct | AbstainAct | DeferAct
         evidence: tuple[Evidence, ...] = ()
-        basis = annotation
+        late = user_receipt.sequence > annotation.sequence
+        basis = user_receipt if late else annotation
         decided_at = annotation.occurred_at
         for name in names:
             if not re.search(
@@ -179,15 +349,23 @@ class LanguageSelection:
             if len(set(grounded)) != len(grounded):
                 act = AbstainAct(reason="ambiguous_reference")
             elif isinstance(query, RelationIntent):
-                selected = self._relations.select(
-                    anchor_uuid=grounded[0],
-                    relation=query.relation,
-                    direction=query.direction,
-                    conversation_id=delivery.conversation_id,
-                    request_id=delivery.request_id,
-                    user_generation=delivery.generation,
-                    basis=annotation,
-                )
+                try:
+                    selected = self._relations.select(
+                        anchor_uuid=grounded[0],
+                        relation=query.relation,
+                        direction=query.direction,
+                        conversation_id=delivery.conversation_id,
+                        request_id=delivery.request_id,
+                        user_generation=delivery.generation,
+                        basis=basis,
+                        grounding_annotation=annotation if late else None,
+                    )
+                except ValueError as error:
+                    if late or recovering:
+                        raise InvalidLanguageDecision(
+                            "invalid recovered relation selection"
+                        ) from error
+                    raise
                 act, evidence, basis, decided_at = (
                     selected.act,
                     selected.evidence,
@@ -209,7 +387,9 @@ class LanguageSelection:
                             and occurrence.content
                             == plan.result.model_dump(mode="json")
                         ):
-                            basis, decided_at = query_receipt, plan.prepared_at
+                            if query_receipt.sequence > basis.sequence:
+                                basis = query_receipt
+                            decided_at = plan.prepared_at
                         else:
                             plan = None
                     else:
@@ -221,6 +401,11 @@ class LanguageSelection:
                     life_id=life_id,
                 )
                 act, evidence = selected_mention.act, selected_mention.evidence
+
+        if late or recovering:
+            # Selection happens only after the originating raw material has
+            # actually been admitted, regardless of its earlier source time.
+            decided_at = datetime.now(UTC)
 
         decision = LanguageDecision(
             decision_id=decision_id,

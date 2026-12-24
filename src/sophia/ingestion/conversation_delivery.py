@@ -10,9 +10,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import uuid4
 
-from logos_events.language import assistant_output_id
+from logos_events.language import assistant_output_id, user_observation_id
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -40,6 +40,7 @@ from sophia.cognition.language_decisions import (
 from sophia.ingestion.association_delivery import (
     AssociationDelivery,
     GraphProcessingResult,
+    graph_annotation_event_id,
 )
 from sophia.ingestion.delivery_errors import ConflictingDelivery, InvalidDelivery
 from sophia.ingestion.proposal_processing_store import ProposalProcessingConflict
@@ -411,15 +412,38 @@ class ConversationDeliveryCoordinator:
             if delivery.kind == "experience":
                 # A failed extraction has no new graph result; its known outcome
                 # supersedes the earlier generation without asserting absence of facts.
-                followup = None
-                if (
-                    self._followup_selector is not None
-                    and delivery.source == "hermes"
-                    and delivery.role == "assistant"
-                    and delivery.experience_kind == ExperienceKind.OUTPUT
+                raw_origin = (
+                    delivery.source == "hermes"
+                    and delivery.role == "user"
+                    and delivery.experience_kind == ExperienceKind.OBSERVATION
                     and delivery.event_id
-                    == assistant_output_id(
+                    == user_observation_id(
                         delivery.conversation_id, delivery.request_id
+                    )
+                )
+                publication = None
+                if raw_origin and self._language_selection is not None:
+                    try:
+                        publication = self._language_selection.recover_observation(
+                            delivery, self._associations
+                        )
+                    except (
+                        InvalidLanguageDecision,
+                        LanguageDecisionConflict,
+                        ValidationError,
+                    ) as error:
+                        self._record_language_failure(delivery, error)
+                followup = None
+                if self._followup_selector is not None and (
+                    publication is not None
+                    or (
+                        delivery.source == "hermes"
+                        and delivery.role == "assistant"
+                        and delivery.experience_kind == ExperienceKind.OUTPUT
+                        and delivery.event_id
+                        == assistant_output_id(
+                            delivery.conversation_id, delivery.request_id
+                        )
                     )
                 ):
                     followup = self._followup_selector.consider_turn(
@@ -428,7 +452,14 @@ class ConversationDeliveryCoordinator:
                 return DeliveryOutcome(
                     delivery,
                     receipt,
-                    context=[] if delivery.generation is not None else None,
+                    # Late originating observations recover meaning only. They
+                    # never publish the older proposal's contextual generation.
+                    context=(
+                        []
+                        if not raw_origin and delivery.generation is not None
+                        else None
+                    ),
+                    language_decision=publication,
                     followup_communication=followup,
                 )
             return self._process_graph(delivery, receipt, material)
@@ -456,9 +487,7 @@ class ConversationDeliveryCoordinator:
             raise
 
         timestamp = _source_time(result["processing_completed_at"])
-        annotation_id = str(
-            uuid5(NAMESPACE_URL, f"sophia:graph-result:{delivery.event_id}")
-        )
+        annotation_id = graph_annotation_event_id(delivery.event_id)
         annotation = Experience(
             life_id=self._experiences.life_id,
             event_id=annotation_id,
@@ -508,28 +537,7 @@ class ConversationDeliveryCoordinator:
                 # The graph and associative processing have already committed.
                 # Retain the failure as an actual occurrence and complete the
                 # existing delivery instead of indefinitely retrying an invalid act.
-                now = datetime.now(timezone.utc)
-                self._admit(
-                    Experience(
-                        life_id=self._experiences.life_id,
-                        event_id=str(uuid4()),
-                        conversation_id=delivery.conversation_id,
-                        request_id=delivery.request_id,
-                        kind=ExperienceKind.PROCESSING_RESULT,
-                        source="sophia",
-                        role="language_selection",
-                        occurred_at=now,
-                        produced_at=now,
-                        related_event_ids=(delivery.event_id, annotation_id),
-                        content_json=canonical_json(
-                            {
-                                "status": "failed",
-                                "error_type": type(error).__name__,
-                            }
-                        ),
-                    )
-                )
-                logger.warning("Language selection failed (%s)", type(error).__name__)
+                self._record_language_failure(delivery, error, annotation_id)
         followup = None
         if publication is not None and self._followup_selector is not None:
             # The decision is already committed, even if its Redis projection
@@ -546,6 +554,36 @@ class ConversationDeliveryCoordinator:
             language_decision=publication,
             followup_communication=followup,
         )
+
+    def _record_language_failure(
+        self,
+        delivery: ConversationDelivery,
+        error: Exception,
+        annotation_id: str | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        self._admit(
+            Experience(
+                life_id=self._experiences.life_id,
+                event_id=str(uuid4()),
+                conversation_id=delivery.conversation_id,
+                request_id=delivery.request_id,
+                kind=ExperienceKind.PROCESSING_RESULT,
+                source="sophia",
+                role="language_selection",
+                occurred_at=now,
+                produced_at=now,
+                related_event_ids=(
+                    (delivery.event_id, annotation_id)
+                    if annotation_id
+                    else (delivery.event_id,)
+                ),
+                content_json=canonical_json(
+                    {"status": "failed", "error_type": type(error).__name__}
+                ),
+            )
+        )
+        logger.warning("Language selection failed (%s)", type(error).__name__)
 
     def _record_graph_failure(
         self, delivery: ConversationDelivery, error: Exception

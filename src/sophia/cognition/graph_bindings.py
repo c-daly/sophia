@@ -69,6 +69,7 @@ class GraphBindingRegistry(Protocol):
         self, node_uuid: str, mention_name: str, event_id: str
     ) -> GraphBinding | None: ...
     def resolve(self, reference: GraphBindingRef) -> GraphBinding | None: ...
+    def verify_current(self, reference: GraphBindingRef) -> GraphBinding | None: ...
     def read(self, reference: GraphBindingRef) -> GraphBinding: ...
 
 
@@ -376,40 +377,57 @@ class Neo4jGraphBindingRegistry:
 
         return self._run(operation)
 
-    def resolve(self, reference: GraphBindingRef) -> GraphBinding | None:
+    def _current(
+        self,
+        tx: ManagedTransaction,
+        reference: GraphBindingRef,
+        *,
+        invalidate_stale: bool,
+    ) -> GraphBinding | None:
         if reference.representation != GRAPH_BINDING_REPRESENTATION:
             return None
-
-        def operation(tx: ManagedTransaction) -> GraphBinding | None:
-            with self._hcg.in_transaction(tx):
-                node = self._hcg.lock_content_node(reference.node_uuid)
-                if node is None:
-                    return None
-                references = _references(node)
-                if references is None or references.get(
-                    self._life_id
-                ) != reference.model_dump(mode="json"):
-                    return None
-                meaning = _node_meaning(node, reference.node_uuid)
-                if (
-                    meaning is None
-                    or meaning != (reference.name, reference.node_type)
-                    or _meaning_digest(*meaning) != reference.meaning_digest
-                ):
+        with self._hcg.in_transaction(tx):
+            node = (
+                self._hcg.lock_content_node(reference.node_uuid)
+                if invalidate_stale
+                else self._hcg.get_node(reference.node_uuid)
+            )
+            if node is None:
+                return None
+            references = _references(node)
+            if references is None or references.get(
+                self._life_id
+            ) != reference.model_dump(mode="json"):
+                return None
+            meaning = _node_meaning(node, reference.node_uuid)
+            if (
+                meaning is None
+                or meaning != (reference.name, reference.node_type)
+                or _meaning_digest(*meaning) != reference.meaning_digest
+            ):
+                if invalidate_stale:
                     # Only invalidate this life's observed stale pointer. The
                     # prior record and references belonging to other lives stay.
                     del references[self._life_id]
                     self._hcg.update_node(
                         reference.node_uuid, {GRAPH_BINDING_PROPERTY: references}
                     )
-                    return None
-                try:
-                    return self._stored(tx, reference)
-                except GraphBindingIntegrityError:
-                    logger.warning("Invalid current graph binding; no cue resolved")
-                    return None
+                return None
+            try:
+                return self._stored(tx, reference)
+            except GraphBindingIntegrityError:
+                logger.warning("Invalid current graph binding; no cue resolved")
+                return None
 
-        return self._run(operation)
+    def resolve(self, reference: GraphBindingRef) -> GraphBinding | None:
+        return self._run(lambda tx: self._current(tx, reference, invalidate_stale=True))
+
+    def verify_current(self, reference: GraphBindingRef) -> GraphBinding | None:
+        """Verify current meaning and retained cue without graph mutation."""
+        with self._hcg.driver.session(database=self._hcg.database) as session:
+            return session.execute_read(
+                lambda tx: self._current(tx, reference, invalidate_stale=False)
+            )
 
     def read(self, reference: GraphBindingRef) -> GraphBinding:
         """Read historical exact vector evidence independently of the live graph."""

@@ -514,6 +514,7 @@ class DirectedRelationSelector:
         request_id: str,
         user_generation: str,
         basis: AdmissionReceipt,
+        grounding_annotation: AdmissionReceipt | None = None,
     ) -> DirectedRelationSelection:
         if (
             direction not in ("outgoing", "incoming")
@@ -527,6 +528,23 @@ class DirectedRelationSelector:
         snapshot_id = _snapshot_id(life, conversation_id, request_id, user_generation)
         with self._lock:
             self._experiences.ensure_ready()
+            if grounding_annotation is not None:
+                grounded = self._read(grounding_annotation.event_id)
+                if (
+                    grounded is None
+                    or grounded[1] != grounding_annotation
+                    or grounding_annotation.sequence > basis.sequence
+                    or grounding_annotation.occurred_at > datetime.now(UTC)
+                    or grounding_annotation.life_id != life
+                    or grounded[0].source != "sophia"
+                    or grounded[0].kind != ExperienceKind.PROCESSING_RESULT
+                    or grounded[0].role != "graph_annotation"
+                    or (grounded[0].conversation_id, grounded[0].request_id)
+                    != (conversation_id, request_id)
+                ):
+                    raise ValueError(
+                        "directed selection grounding annotation disagrees"
+                    )
             existing = self._read(snapshot_id)
             if existing is None:
                 origin = self._read(user_observation_id(conversation_id, request_id))
@@ -568,6 +586,11 @@ class DirectedRelationSelector:
                 origins = (
                     basis.event_id,
                     origin[0].event_id,
+                    *(
+                        (grounding_annotation.event_id,)
+                        if grounding_annotation is not None
+                        else ()
+                    ),
                     *(event for record in snapshot.records for event in record.origins),
                 )
                 occurrence = Experience(
@@ -601,6 +624,10 @@ class DirectedRelationSelector:
                 or retained.source != "sophia"
                 or (retained.conversation_id, retained.request_id)
                 != (conversation_id, request_id)
+                or (
+                    grounding_annotation is not None
+                    and grounding_annotation.event_id not in retained.related_event_ids
+                )
                 or (
                     snapshot.anchor_uuid,
                     snapshot.relation,
