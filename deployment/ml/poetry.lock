@@ -595,7 +595,7 @@ i18n = ["Babel (>=2.7)"]
 
 [[package]]
 name = "logos-foundry"
-version = "0.7.6"
+version = "0.7.7"
 description = "LOGOS Foundry - Canonical source of truth for Project LOGOS specifications, ontology, and infrastructure"
 optional = false
 python-versions = "^3.12"
@@ -619,8 +619,8 @@ uvicorn = {version = "^0.32.0", extras = ["standard"]}
 [package.source]
 type = "git"
 url = "https://github.com/c-daly/logos.git"
-reference = "v0.7.6"
-resolved_reference = "e08f22b48162f918b97014e3876add3557828222"
+reference = "v0.7.7"
+resolved_reference = "da8e181ed113efe8f1e2bb893eee9608dd278a69"
 
 [[package]]
 name = "markupsafe"
@@ -2004,7 +2004,7 @@ cliste_codecs = {url = "https://github.com/c-daly/cliste-poibli/releases/downloa
 cliste_core = {url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.0/cliste_core-0.3.0-py3-none-any.whl"}
 fastapi = ">=0.100.0"
 httpx = ">=0.24.0"
-logos-foundry = {git = "https://github.com/c-daly/logos.git", rev = "v0.7.6"}
+logos-foundry = {git = "https://github.com/c-daly/logos.git", rev = "v0.7.7"}
 neo4j = ">=5.0.0"
 networkx = ">=3.0"
 numpy = ">=1.26.4,<3"
