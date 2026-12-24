@@ -20,6 +20,7 @@ from sophia.cognition.experience import (
     Experience,
     ExperienceDecoder,
     ExperienceEncoder,
+    RecalledOccurrence,
 )
 from sophia.cognition.experience_store import (
     CorruptExperienceStore,
@@ -131,6 +132,13 @@ class ExperienceCoordinator:
         if decoded.experience != journal_experience:
             raise CorruptExperienceStore("retained experience disagrees with journal")
         return decoded.experience, receipt
+
+    def readback_with_vectors(
+        self, receipt: AdmissionReceipt
+    ) -> tuple[DecodedExperience, RecalledOccurrence]:
+        """Decode the same verified retained occurrence whose vectors are inspected."""
+        retained = self._memory.readback(receipt)
+        return self._decoder.decode(retained), retained
 
 
 class ExperienceService:

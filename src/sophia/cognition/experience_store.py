@@ -34,6 +34,9 @@ class JournalMetadata:
     occurred_at: str
     produced_at: str | None
     related_event_ids: tuple[str, ...]
+    association_status: str | None = None
+    graph_stored_node_count: int | None = None
+    graph_stored_edge_count: int | None = None
 
     def properties(self) -> dict[str, Any]:
         return {
@@ -45,6 +48,9 @@ class JournalMetadata:
             "occurred_at": self.occurred_at,
             "produced_at": self.produced_at,
             "related_event_ids": list(self.related_event_ids),
+            "association_status": self.association_status,
+            "graph_stored_node_count": self.graph_stored_node_count,
+            "graph_stored_edge_count": self.graph_stored_edge_count,
         }
 
 
@@ -70,6 +76,26 @@ class JournalReadPage:
 class JournalScopePage:
     scopes: tuple[tuple[str, int], ...]
     next_id: str | None
+    has_unindexed_records: bool = False
+
+
+@dataclass(frozen=True)
+class JournalBrowseItem:
+    """Aggregated admission metadata for one scope at a captured watermark."""
+
+    identity: str
+    life_id: str
+    conversation_id: str | None
+    summary: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class JournalBrowsePage:
+    items: tuple[JournalBrowseItem, ...]
+    next_id: str | None
+    next_sequence: int | None = None
+    high_watermark: int | None = None
+    completed_watermark: int | None = None
     has_unindexed_records: bool = False
 
 
@@ -144,6 +170,51 @@ class CorruptExperienceStore(ExperienceStoreError):
 _T = TypeVar("_T")
 _CHUNK_BYTES = 256 * 1024
 _CHUNK_BATCH = 16
+_BROWSE_CATEGORY_LIMIT = 32
+
+# These are aggregate journal metadata values, never receipt/readback checks.
+_BROWSE_AGGREGATES = """
+count(j) AS occurrence_count,
+sum(CASE WHEN j.sequence <= completed THEN 1 ELSE 0 END) AS completed_count,
+min(j.sequence) AS first_sequence,
+max(j.sequence) AS last_sequence,
+toString(min(datetime(j.occurred_at))) AS first_occurred_at,
+toString(max(datetime(j.occurred_at))) AS last_occurred_at,
+count(DISTINCT j.conversation_id) AS conversation_count,
+count(DISTINCT CASE WHEN j.conversation_id IS NOT NULL AND j.request_id IS NOT NULL
+    THEN [j.conversation_id,j.request_id] END) AS request_count,
+sum(CASE WHEN j.conversation_id IS NOT NULL AND j.request_id IS NOT NULL
+    AND j.experience_kind IS NOT NULL AND j.source IS NOT NULL
+    AND j.role IS NOT NULL AND j.occurred_at IS NOT NULL THEN 1 ELSE 0 END) AS indexed_count,
+sum(CASE WHEN j.source='sophia' AND j.role='association_query' THEN 1 ELSE 0 END)
+    AS association_query_count,
+sum(CASE WHEN j.source='sophia' AND j.role='graph_annotation' THEN 1 ELSE 0 END)
+    AS graph_annotation_count,
+sum(CASE WHEN j.source='sophia' AND j.role='graph_annotation'
+    AND j.graph_stored_node_count IS NOT NULL AND j.graph_stored_edge_count IS NOT NULL
+    THEN 1 ELSE 0 END) AS graph_result_count,
+sum(CASE WHEN j.source='sophia' AND j.role='graph_annotation'
+    AND j.graph_stored_node_count IS NOT NULL AND j.graph_stored_edge_count IS NOT NULL
+    THEN j.graph_stored_node_count ELSE 0 END) AS graph_stored_node_count,
+sum(CASE WHEN j.source='sophia' AND j.role='graph_annotation'
+    AND j.graph_stored_node_count IS NOT NULL AND j.graph_stored_edge_count IS NOT NULL
+    THEN j.graph_stored_edge_count ELSE 0 END) AS graph_stored_edge_count
+"""
+
+_BROWSE_CATEGORY_AGGREGATES = """
+UNWIND [
+    {dimension:'role_counts', label:j.role},
+    {dimension:'experience_kind_counts', label:j.experience_kind},
+    {dimension:'source_counts', label:j.source},
+    {dimension:'association_status_counts',
+     label:CASE WHEN j.source='sophia' AND j.role='association_query' THEN j.association_status END}
+] AS category
+WITH identity, category.dimension AS dimension, category.label AS label
+WHERE label IS NOT NULL
+WITH identity, dimension, label, count(*) AS amount
+ORDER BY identity, dimension, amount DESC, label
+RETURN identity, dimension, collect({label:label, amount:amount})[..$category_limit] AS counts
+"""
 
 _CONSTRAINTS = (
     "CREATE CONSTRAINT sophia_memory_life IF NOT EXISTS "
@@ -590,6 +661,8 @@ class Neo4jExperienceStore:
         after_sequence: int = 0,
         high_watermark: int | None = None,
         limit: int = 50,
+        roles: tuple[str, ...] | None = None,
+        include_payload: bool = False,
     ) -> JournalReadPage | None:
         """Read a bounded life-ordered page without claiming or renewing a writer."""
         _validate_id(life_id, "life ID")
@@ -613,12 +686,14 @@ class Neo4jExperienceStore:
                     "j.conversation_id IS NULL OR j.conversation_id=$conversation_id) "
                     "AND ($request_id IS NULL OR "
                     "j.request_id IS NULL OR j.request_id=$request_id) "
+                    "AND ($roles IS NULL OR j.role IS NULL OR j.role IN $roles) "
                     "RETURN properties(j) AS state ORDER BY j.sequence LIMIT $limit",
                     life_id=life_id,
                     after=after_sequence,
                     upper=upper,
                     conversation_id=conversation_id,
                     request_id=request_id,
+                    roles=list(roles) if roles is not None else None,
                     limit=limit + 1,
                 )
             ]
@@ -628,7 +703,12 @@ class Neo4jExperienceStore:
             return JournalReadPage(
                 tuple(
                     self._inspection_record(
-                        tx, life_id, record, admitted, completed, include_payload=False
+                        tx,
+                        life_id,
+                        record,
+                        admitted,
+                        completed,
+                        include_payload=include_payload,
                     )
                     for record in records[:limit]
                 ),
@@ -819,6 +899,274 @@ class Neo4jExperienceStore:
                 scopes[:limit],
                 scopes[limit - 1][0] if len(scopes) > limit else None,
                 has_unindexed,
+            )
+
+        with self._driver.session(database=self._database) as session:
+            return session.execute_read(read)
+
+    @staticmethod
+    def _browse_categories(
+        tx: ManagedTransaction, match: str, params: dict[str, Any]
+    ) -> dict[str, dict[str, list[dict[str, Any]]]]:
+        grouped: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for row in tx.run(
+            match + _BROWSE_CATEGORY_AGGREGATES,
+            **params,
+            category_limit=_BROWSE_CATEGORY_LIMIT + 1,
+        ):
+            grouped.setdefault(row["identity"], {})[row["dimension"]] = row["counts"]
+        return grouped
+
+    @staticmethod
+    def _browse_item(
+        row: dict[str, Any],
+        life_id: str,
+        conversation_id: str | None,
+        through_sequence: int,
+        grouped: dict[str, dict[str, list[dict[str, Any]]]],
+    ) -> JournalBrowseItem:
+        identity = row["identity"]
+        summary = {
+            **{key: value for key, value in row.items() if key != "identity"},
+            "through_sequence": through_sequence,
+            "counts_truncated": False,
+        }
+        for dimension in (
+            "role_counts",
+            "experience_kind_counts",
+            "source_counts",
+            "association_status_counts",
+        ):
+            counts = grouped.get(identity, {}).get(dimension, [])
+            summary[dimension] = {
+                item["label"]: item["amount"]
+                for item in counts[:_BROWSE_CATEGORY_LIMIT]
+            }
+            if len(counts) > _BROWSE_CATEGORY_LIMIT:
+                summary["counts_truncated"] = True
+        return JournalBrowseItem(identity, life_id, conversation_id, summary)
+
+    def _browse_lives(
+        self,
+        tx: ManagedTransaction,
+        life_id: str | None,
+        after_id: str | None,
+        limit: int,
+    ) -> JournalBrowsePage | None:
+        lives = []
+        for row in tx.run(
+            "MATCH (l:SophiaMemoryLife) "
+            "WHERE ($life_id IS NULL OR l.life_id=$life_id) "
+            "AND ($after_id IS NULL OR l.life_id>$after_id) "
+            "RETURN l.life_id AS identity, properties(l) AS state "
+            "ORDER BY identity LIMIT $limit",
+            life_id=life_id,
+            after_id=after_id,
+            limit=limit + 1,
+        ):
+            admitted, completed = self._watermarks(row["state"])
+            lives.append(
+                {
+                    "identity": row["identity"],
+                    "through_sequence": admitted,
+                    "completed_sequence": completed,
+                }
+            )
+        if not lives and life_id is not None and after_id is None:
+            return None
+        selected = lives[:limit]
+        if not selected:
+            return JournalBrowsePage((), None)
+        match = (
+            "UNWIND $lives AS life "
+            "OPTIONAL MATCH (j:SophiaExperienceJournal {life_id:life.identity}) "
+            "WHERE j.sequence<=life.through_sequence "
+            "WITH life.identity AS identity, life.completed_sequence AS completed, j "
+        )
+        params: dict[str, Any] = {"lives": selected}
+        records = {
+            row["identity"]: row.data()
+            for row in tx.run(
+                match + "RETURN identity, " + _BROWSE_AGGREGATES,
+                **params,
+            )
+        }
+        grouped = self._browse_categories(tx, match, params)
+        items = tuple(
+            self._browse_item(
+                records[life["identity"]],
+                life["identity"],
+                None,
+                life["through_sequence"],
+                grouped,
+            )
+            for life in selected
+        )
+        return JournalBrowsePage(
+            items,
+            selected[-1]["identity"] if len(lives) > limit else None,
+            has_unindexed_records=any(
+                item.summary["indexed_count"] < item.summary["occurrence_count"]
+                for item in items
+            ),
+        )
+
+    def inspect_browse(
+        self,
+        kind: Literal["life", "conversation", "request"],
+        *,
+        life_id: str | None = None,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
+        after_id: str | None = None,
+        after_sequence: int | None = None,
+        high_watermark: int | None = None,
+        completed_watermark: int | None = None,
+        limit: int = 50,
+    ) -> JournalBrowsePage | None:
+        """Summarize admission metadata, without opening stored payload chunks.
+
+        Child-scope pages retain both life watermarks across the traversal. A
+        completion following the first read cannot change an earlier snapshot.
+        The chronological index still scans matching history, and category
+        aggregation groups all distinct labels before limiting the returned
+        distributions. Pagination bounds the response, not the database work.
+        """
+        if (
+            not 1 <= limit <= 200
+            or kind not in ("life", "conversation", "request")
+            or (kind != "life" and not life_id)
+            or (kind == "request" and not conversation_id)
+            or (kind == "life" and conversation_id is not None)
+            or (kind != "request" and request_id is not None)
+        ):
+            raise ValueError("invalid browse scope or page limit")
+        if kind == "life":
+            if any(
+                value is not None
+                for value in (after_sequence, high_watermark, completed_watermark)
+            ):
+                raise ValueError("life discovery does not have a sequence cursor")
+            with self._driver.session(database=self._database) as session:
+                return session.execute_read(
+                    self._browse_lives, life_id, after_id, limit
+                )
+
+        if (
+            (after_id is None) != (after_sequence is None)
+            or ((high_watermark is None) != (completed_watermark is None))
+            or (after_id is not None and high_watermark is None)
+        ):
+            raise ValueError("invalid browse cursor")
+        assert life_id is not None
+
+        def read(tx: ManagedTransaction) -> JournalBrowsePage | None:
+            state = self._read_life(tx, life_id)
+            if state is None:
+                return None
+            admitted, completed = self._watermarks(state)
+            upper = admitted if high_watermark is None else high_watermark
+            complete = completed if completed_watermark is None else completed_watermark
+            if not 0 <= upper <= admitted or not 0 <= complete <= min(upper, completed):
+                raise ValueError("browse cursor does not match the retained life")
+            if after_sequence is not None and not 1 <= after_sequence <= upper:
+                raise ValueError("browse cursor is outside the captured sequence")
+            field = "conversation_id" if kind == "conversation" else "request_id"
+            match = (
+                "MATCH (j:SophiaExperienceJournal {life_id:$life_id}) "
+                "WHERE j.sequence <= $upper AND j.conversation_id IS NOT NULL "
+                f"AND j.{field} IS NOT NULL "
+                "AND ($conversation_id IS NULL OR j.conversation_id=$conversation_id) "
+                "AND ($request_id IS NULL OR j.request_id=$request_id) "
+            )
+            params: dict[str, Any] = {
+                "life_id": life_id,
+                "upper": upper,
+                "completed": complete,
+                "conversation_id": conversation_id,
+                "request_id": request_id,
+                "after_id": after_id,
+                "after_sequence": after_sequence,
+                "limit": limit + 1,
+            }
+            # Discover only the chronological scope identities for this page.
+            # The full lifetime scan is still required for the keyset order,
+            # but expensive per-scope summaries need only cover returned
+            # identities, not every intervening scope before LIMIT.
+            rows = [
+                row.data()
+                for row in tx.run(
+                    match
+                    + f"WITH j.{field} AS identity, min(j.sequence) AS first_sequence "
+                    + "WHERE $after_sequence IS NULL OR first_sequence>$after_sequence "
+                    "OR (first_sequence=$after_sequence AND identity>$after_id) "
+                    "RETURN identity, first_sequence ORDER BY first_sequence, identity LIMIT $limit",
+                    **params,
+                )
+            ]
+            selected = rows[:limit]
+            summaries: dict[str, dict[str, Any]] = {}
+            grouped: dict[str, dict[str, list[dict[str, Any]]]] = {}
+            if selected:
+                selected_match = match + f"AND j.{field} IN $identities "
+                selected_params = {
+                    **params,
+                    "identities": [row["identity"] for row in selected],
+                }
+                summaries = {
+                    row["identity"]: row.data()
+                    for row in tx.run(
+                        selected_match
+                        + f"WITH j.{field} AS identity, $completed AS completed, j "
+                        + "RETURN identity, "
+                        + _BROWSE_AGGREGATES,
+                        **selected_params,
+                    )
+                }
+                grouped = self._browse_categories(
+                    tx,
+                    selected_match + f"WITH j.{field} AS identity, j ",
+                    selected_params,
+                )
+            has_more = len(rows) > limit
+            next_id = selected[-1]["identity"] if has_more else None
+            next_sequence = selected[-1]["first_sequence"] if has_more else None
+            items = tuple(
+                self._browse_item(
+                    summaries[row["identity"]],
+                    life_id,
+                    row["identity"] if kind == "conversation" else conversation_id,
+                    upper,
+                    grouped,
+                )
+                for row in selected
+            )
+            has_unindexed = (
+                tx.run(
+                    "MATCH (j:SophiaExperienceJournal {life_id:$life_id}) "
+                    "WHERE j.sequence<=$upper AND (j.conversation_id IS NULL OR j.request_id IS NULL) "
+                    "AND ($conversation_id IS NULL OR j.conversation_id IS NULL "
+                    "OR j.conversation_id=$conversation_id) "
+                    "AND ($request_id IS NULL OR j.request_id IS NULL OR j.request_id=$request_id) "
+                    "RETURN 1 AS present LIMIT 1",
+                    life_id=life_id,
+                    upper=upper,
+                    conversation_id=conversation_id,
+                    request_id=request_id,
+                ).single()
+                is not None
+            )
+            return JournalBrowsePage(
+                items,
+                next_id,
+                next_sequence,
+                upper,
+                complete,
+                has_unindexed
+                or any(
+                    item.summary["indexed_count"] < item.summary["occurrence_count"]
+                    for item in items
+                ),
             )
 
         with self._driver.session(database=self._database) as session:

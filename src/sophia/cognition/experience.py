@@ -214,6 +214,9 @@ class RecalledOccurrence:
     receipt: AdmissionReceipt
     material: torch.Tensor
     cues: torch.Tensor
+    whole: torch.Tensor | None = None
+    material_whole: torch.Tensor | None = None
+    time_vector: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)

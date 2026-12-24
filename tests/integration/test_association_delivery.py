@@ -18,8 +18,10 @@ from sophia.cognition.associative_enrichment import (
 )
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.experience import (
+    Experience,
     ExperienceDecoder,
     ExperienceEncoder,
+    ExperienceKind,
     canonical_json,
 )
 from sophia.cognition.experience_service import ExperienceCoordinator
@@ -250,6 +252,87 @@ def test_recalls_actual_prior_material_and_retries_original_decision(
             and actual.detail.distinct_extra_count == 1
         )
         assert actual.detail.associated.node_uuid == nodes["madrid"]
+        assert actual.detail.candidates is not None
+        assert actual.detail.candidates_omitted_count == 0
+        assert actual.detail.score_availability == "unavailable"
+        selected_candidate = actual.detail.candidates[0]
+        assert selected_candidate.disposition == "selected_contribution"
+        assert (
+            selected_candidate.event_id
+            == planned.result.contribution.annotation_event_id
+        )
+        assert (
+            selected_candidate.whole_digest == planned.result.contribution.whole_digest
+        )
+        assert selected_candidate.extras[0].node_uuid == nodes["madrid"]
+        first_page = inspector.interactions(life, "chat", query.correlation_id, None, 2)
+        assert [record.detail.kind for record in first_page.records] == [
+            "receipt",
+            "graph",
+        ]
+        assert first_page.next_cursor is not None
+        # Admit the actual published cached context material as a subsequent
+        # provider-stage occurrence. Its graph and association identities
+        # should be visible without including the prepared model input.
+        restored_experiences.admit(
+            Experience(
+                life_id=life,
+                event_id="cached-context",
+                conversation_id="chat",
+                request_id=query.correlation_id,
+                kind=ExperienceKind.CONTEXT,
+                source="hermes",
+                role="system",
+                occurred_at=datetime.now(timezone.utc),
+                related_event_ids=(query.proposal_id,),
+                content_json=canonical_json(
+                    {
+                        "payload": {
+                            "provider_request_prepared": True,
+                            "context_status": "hit",
+                            "context_generation": "actual-context-generation",
+                            "context": result.context,
+                            "messages": [{"role": "system", "content": "prepared"}],
+                        }
+                    }
+                ),
+            )
+        )
+        second_page = inspector.interactions(
+            life, "chat", query.correlation_id, first_page.next_cursor, 2
+        )
+        assert second_page.high_watermark == first_page.high_watermark
+        assert [record.detail.kind for record in second_page.records] == [
+            "binding",
+            "association",
+        ]
+        assert second_page.records[-1] == actual
+        assert second_page.next_cursor is None
+        fresh = inspector.interactions(life, "chat", query.correlation_id, None, 50)
+        context = fresh.records[-1]
+        assert (
+            context.record_id == "cached-context" and context.detail.kind == "context"
+        )
+        assert context.detail.prepared_input is None
+        assert [ref.id for ref in context.detail.hcg_references] == [nodes["neighbour"]]
+        assert [
+            (ref.id, ref.relation) for ref in context.detail.association_references
+        ] == [
+            (query.proposal_id, "cached_query_proposal"),
+            (event_id, "cached_query"),
+            (selected_candidate.event_id, "cached_support"),
+        ]
+        verified_query = context.detail.association_references[1]
+        assert verified_query.life_id == life
+        assert verified_query.digest == next(
+            ref.digest for ref in actual.references if ref.kind == "retained_whole"
+        )
+        full_context = inspector.event(life, "cached-context")
+        assert full_context.detail.prepared_input is not None
+        assert (
+            full_context.detail.association_references
+            == context.detail.association_references
+        )
         count = restored.sequence
         assert restarted.process_proposal(query).context == result.context
         assert restored.sequence == count
