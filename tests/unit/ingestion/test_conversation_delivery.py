@@ -6,11 +6,14 @@ from unittest.mock import MagicMock
 import json
 
 import pytest
+from logos_events.language import assistant_output_id, user_observation_id
 
 from sophia.api.models import HermesProposalRequest, ProposedEdge
 from sophia.cognition.experience import AdmissionReceipt, ExperienceKind
 from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.experience_store import JournalConflictError
+from sophia.cognition.followup_communication import FollowupSelectionResult
+from sophia.cognition.language_decisions import InvalidLanguageDecision
 from sophia.feedback.proposal_queue import Claim, ProposalQueue
 from sophia.feedback.proposal_worker import ProposalWorker
 from sophia.ingestion.conversation_delivery import (
@@ -84,6 +87,130 @@ def proposal_message():
         key: message[key] for key in origin_keys
     }
     return message
+
+
+def test_explicit_user_query_cannot_propose_assertion_edges():
+    message = proposal_message()
+    message["payload"]["metadata"]["language_intent"] = {
+        "version": 1,
+        "query": {
+            "kind": "relation_lookup",
+            "anchor_name": "owl",
+            "relation": "FOLLOWS",
+        },
+    }
+    message["payload"]["proposed_edges"] = [
+        {"source_name": "owl", "target_name": "other", "relation": "FOLLOWS"}
+    ]
+    with pytest.raises(
+        InvalidDelivery, match="explicit query proposal contains assertion edges"
+    ):
+        ConversationDelivery.from_message(message)
+
+
+def test_explicit_query_requires_typed_hermes_user_origin():
+    payload = proposal_message()["payload"]
+    payload["metadata"]["language_intent"] = {
+        "version": 1,
+        "query": {"kind": "shared_mention", "cue_names": ["owl"]},
+    }
+    del payload["metadata"]["experience_delivery"]
+    with pytest.raises(InvalidDelivery, match="requires a typed origin"):
+        ConversationDelivery.from_proposal(
+            HermesProposalRequest.model_validate(payload)
+        )
+
+
+def test_terminal_language_selection_failure_does_not_block_graph_delivery(intake):
+    coordinator, retained, processor = intake
+    selection = MagicMock()
+    selection.process.side_effect = InvalidLanguageDecision("unsupported meaning")
+    coordinator._language_selection = selection
+    outcome = coordinator.process_message(proposal_message())
+    assert outcome.graph_result is not None
+    assert outcome.language_decision is None
+    processor.process.assert_called_once()
+    failure = [
+        event for event, _ in retained.values() if event.role == "language_selection"
+    ]
+    assert len(failure) == 1
+    assert failure[0].content == {
+        "status": "failed",
+        "error_type": "InvalidLanguageDecision",
+    }
+
+
+def test_late_raw_observation_can_trigger_followup_without_graph_or_context_republication(
+    intake,
+):
+    coordinator, retained, processor = intake
+    selection = MagicMock()
+    publication = MagicMock(status="unavailable")
+    coordinator._language_selection = selection
+    selector = MagicMock()
+    considered = FollowupSelectionResult("selected")
+    selector.consider_turn.return_value = considered
+    coordinator._followup_selector = selector
+    origin_id = user_observation_id("conversation-a", "request-a")
+
+    def recover(delivery, associations):
+        assert delivery.event_id == origin_id and origin_id in retained
+        return publication
+
+    selection.recover_observation.side_effect = recover
+    outcome = coordinator.process_message(
+        envelope(origin_id, "observation", {"text": "Question"})
+    )
+    assert outcome.language_decision is publication
+    assert outcome.followup_communication == considered
+    assert outcome.context is None and outcome.graph_result is None
+    processor.process.assert_not_called()
+    selection.process.assert_not_called()
+    selector.consider_turn.assert_called_once_with("conversation-a", "request-a")
+
+
+def test_followup_is_considered_after_committed_decision_or_original_output(intake):
+    coordinator, retained, processor = intake
+    selection = MagicMock()
+    publication = MagicMock(status="unavailable")
+    selection.process.return_value = publication
+    coordinator._language_selection = selection
+    selector = MagicMock()
+    considered = FollowupSelectionResult("awaiting_output")
+
+    def consider(conversation_id, request_id):
+        assert (conversation_id, request_id) == ("conversation-a", "request-a")
+        assert "proposal-a" in retained
+        assert any(event.role == "graph_annotation" for event, _ in retained.values())
+        return considered
+
+    selector.consider_turn.side_effect = consider
+    coordinator._followup_selector = selector
+    result = coordinator.process_message(proposal_message())
+    assert result.language_decision is publication
+    assert result.followup_communication is considered
+    processor.process.assert_called_once()
+    selector.consider_turn.assert_called_once_with("conversation-a", "request-a")
+
+    output_id = assistant_output_id("conversation-a", "request-a")
+
+    def after_output(*args):
+        assert output_id in retained
+        return FollowupSelectionResult("selected")
+
+    selector.consider_turn.side_effect = after_output
+    output = coordinator.process_message(
+        envelope(output_id, "output", {"text": "response"}, role="assistant")
+    )
+    assert output.followup_communication.status == "selected"
+    assert selector.consider_turn.call_count == 2
+
+    # A later communication has its own ID and never recurses as the first reply.
+    subsequent = coordinator.process_message(
+        envelope("later-output", "output", {"text": "later"}, role="assistant")
+    )
+    assert subsequent.followup_communication is None
+    assert selector.consider_turn.call_count == 2
 
 
 @pytest.fixture

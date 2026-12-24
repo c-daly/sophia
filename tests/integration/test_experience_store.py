@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
 import os
@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from sophia.cognition import experience_store
-from sophia.cognition.continuing_memory import ContinuingMemory
+from sophia.cognition.continuing_memory import ContinuingMemory, journal_metadata
 from sophia.cognition.experience import (
     Experience,
     ExperienceDecoder,
@@ -29,6 +29,7 @@ from sophia.cognition.experience_store import (
     CorruptExperienceStore,
     JournalConflictError,
     JournalEntry,
+    JournalMetadata,
     Neo4jExperienceStore,
     OwnershipError,
     StoreState,
@@ -69,6 +70,79 @@ def isolated_life():
                     "'SophiaProposalStep']) DETACH DELETE n",
                     life_id=life_id,
                 ).consume()
+
+
+def test_conversation_and_pending_action_pages_use_completion_watermark(isolated_life):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "owner")
+    now = datetime.now(timezone.utc).isoformat()
+
+    def metadata(conversation, role, kind, source="hermes", related=()):
+        return JournalMetadata(
+            conversation_id=conversation,
+            request_id="fixture-request",
+            experience_kind=kind,
+            source=source,
+            role=role,
+            occurred_at=now,
+            produced_at=None,
+            related_event_ids=related,
+        )
+
+    def append(event_id, index, *, complete=True):
+        entry = store.append(life, "owner", event_id, event_id.encode(), index)
+        if complete:
+            store.complete(life, "owner", entry.sequence, b"fixture-receipt")
+        return entry.sequence
+
+    other = append("other", metadata("elsewhere", "user", "observation"))
+    first = append(
+        "action-one",
+        metadata("fixture", "followup_communication", "inference", "sophia"),
+    )
+    legacy = append("legacy", None)
+    second = append(
+        "action-two",
+        metadata("fixture", "followup_communication", "inference", "sophia"),
+    )
+    foreground = append("foreground", metadata("fixture", "assistant", "output"))
+    pending = append(
+        "followup-output:action-one",
+        metadata("fixture", "assistant", "output", related=("action-one",)),
+        complete=False,
+    )
+    assert (other, first, legacy, second, foreground, pending) == (1, 2, 3, 4, 5, 6)
+    page = store.inspect_pending_followups(life, limit=1)
+    assert page.high_watermark == foreground and page.next_sequence == first
+    assert [record.event_id for record in page.records] == ["action-one"]
+    page = store.inspect_pending_followups(life, after_sequence=first, limit=1)
+    assert page.next_sequence is None
+    assert [record.event_id for record in page.records] == ["action-two"]
+
+    page = store.inspect_conversation_messages(life, "fixture", limit=1)
+    assert page.high_watermark == foreground and page.next_sequence == legacy
+    assert [record.event_id for record in page.records] == ["legacy"]
+    page = store.inspect_conversation_messages(
+        life, "fixture", after_sequence=legacy, limit=1
+    )
+    assert page.high_watermark == foreground and page.next_sequence is None
+    assert [record.event_id for record in page.records] == ["foreground"]
+    with pytest.raises(ValueError, match="completed history"):
+        store.inspect_conversation_messages(life, "fixture", after_sequence=pending)
+
+    store.complete(life, "owner", pending, b"fixture-receipt")
+    page = store.inspect_pending_followups(life)
+    assert page.high_watermark == pending and page.next_sequence is None
+    assert [record.event_id for record in page.records] == ["action-two"]
+    page = store.inspect_conversation_messages(
+        life, "fixture", after_sequence=foreground
+    )
+    assert page.high_watermark == pending and page.next_sequence is None
+    assert [record.event_id for record in page.records] == [
+        "followup-output:action-one"
+    ]
+    store.release(life, "owner")
 
 
 def test_journal_checkpoint_suffix_and_retry(isolated_life):
@@ -126,6 +200,280 @@ def test_journal_checkpoint_suffix_and_retry(isolated_life):
             ).single(strict=True)["count"]
             == 0
         )
+
+
+def test_browse_snapshots_count_indexed_metadata_and_preserve_legacy_gaps(
+    isolated_life,
+):
+    from sophia.cognition.inspection import CognitiveInspector
+
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "test")
+    base = datetime(2026, 12, 23, tzinfo=timezone.utc)
+    inspector = CognitiveInspector(store, None)
+
+    def append(
+        identity,
+        conversation,
+        request,
+        *,
+        role="user",
+        kind="observation",
+        source="hermes",
+        content=None,
+        occurred_at=base,
+        complete=True,
+    ):
+        event = Experience(
+            life_id=life,
+            event_id=identity,
+            conversation_id=conversation,
+            request_id=request,
+            kind=kind,
+            source=source,
+            role=role,
+            occurred_at=occurred_at,
+            content_json=canonical_json(content),
+        )
+        # The browsing path must not decode these deliberately opaque journal bytes.
+        entry = store.append(life, "test", identity, b"opaque", journal_metadata(event))
+        if complete:
+            store.complete(life, "test", entry.sequence, b"opaque receipt")
+        return entry.sequence
+
+    try:
+        empty = inspector.browse("life", life, None, None, None, 50)
+        assert empty.availability == "available"
+        (empty_item,) = empty.items
+        assert empty_item.summary.occurrence_count == 0
+        assert empty_item.summary.first_sequence is None
+        assert empty_item.summary.role_counts == {}
+        legacy = store.append(life, "test", "legacy", b"legacy")
+        store.complete(life, "test", legacy.sequence, b"legacy receipt")
+        append("user", "z-first", "z-request")
+        append(
+            "annotation",
+            "z-first",
+            "z-request",
+            source="sophia",
+            role="graph_annotation",
+            kind="processing_result",
+            content={
+                "status": "completed",
+                "result": {
+                    "stored_node_ids": ["id", "id"],
+                    "stored_edge_ids": ["edge"],
+                },
+            },
+            occurred_at=(base + timedelta(seconds=1)).astimezone(
+                timezone(timedelta(hours=5))
+            ),
+        )
+        append(
+            "association",
+            "z-first",
+            "a-request",
+            source="sophia",
+            role="association_query",
+            kind="recollection",
+            content={"status": "accepted"},
+            occurred_at=base + timedelta(seconds=2),
+        )
+        append(
+            "old-status",
+            "z-first",
+            "a-request",
+            source="sophia",
+            role="association_query",
+            kind="processing_result",
+            content={},
+        )
+        pending = append("pending", "a-second", "z-request", complete=False)
+        whole = inspector.browse("life", life, None, None, None, 50)
+        (item,) = whole.items
+        total = item.summary
+        assert whole.availability == "partial"
+        assert (total.occurrence_count, total.completed_count, total.indexed_count) == (
+            6,
+            5,
+            5,
+        )
+        assert (total.first_sequence, total.last_sequence) == (1, 6)
+        assert total.first_occurred_at == base
+        assert total.last_occurred_at == base + timedelta(seconds=2)
+        assert (total.conversation_count, total.request_count) == (2, 3)
+        assert total.association_query_count == 2
+        assert total.association_status_counts == {"accepted": 1}
+        assert total.graph_annotation_count == total.graph_result_count == 1
+        assert (total.graph_stored_node_count, total.graph_stored_edge_count) == (2, 1)
+
+        first = inspector.browse("conversation", life, None, None, None, 1)
+        assert first.availability == "partial"
+        assert first.high_watermark == 6 and first.next_cursor
+        assert first.items[0].id == "z-first"  # admission order, not alphabetical
+        assert first.items[0].summary.occurrence_count == 4
+        turns = inspector.browse("request", life, "z-first", None, None, 10)
+        assert [turn.id for turn in turns.items] == ["z-request", "a-request"]
+        assert turns.items[1].summary.association_status_counts == {"accepted": 1}
+        exact = inspector.browse("request", life, "z-first", "a-request", None, 10)
+        assert [turn.id for turn in exact.items] == ["a-request"]
+
+        store.complete(life, "test", pending, b"later receipt")
+        append("newer", "a-second", "newer-request")
+        second = inspector.browse(
+            "conversation", life, None, None, first.next_cursor, 1
+        )
+        assert second.high_watermark == 6 and second.next_cursor is None
+        assert second.items[0].id == "a-second"
+        assert second.items[0].summary.occurrence_count == 1
+        assert second.items[0].summary.completed_count == 0
+        fresh = inspector.browse("conversation", life, "a-second", None, None, 10)
+        assert fresh.items[0].summary.occurrence_count == 2
+        assert fresh.items[0].summary.completed_count == 2
+        with pytest.raises(ValueError, match="scope"):
+            inspector.browse("request", life, "z-first", None, first.next_cursor, 1)
+
+        filtered = store.inspect_page(
+            life,
+            roles=("association_query",),
+            include_payload=True,
+            limit=10,
+        )
+        assert filtered is not None
+        assert [row.event_id for row in filtered.records] == [
+            "legacy",
+            "association",
+            "old-status",
+        ]
+        assert all(row.payload is not None for row in filtered.records)
+    finally:
+        store.release(life, "test")
+
+
+def test_browse_legacy_scope_gaps_only_affect_possible_matching_scopes(isolated_life):
+    from sophia.cognition.experience_store import JournalMetadata
+    from sophia.cognition.inspection import CognitiveInspector
+
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "test")
+    inspector = CognitiveInspector(store, None)
+
+    def append(event_id, conversation_id, request_id):
+        entry = store.append(
+            life,
+            "test",
+            event_id,
+            b"opaque",
+            JournalMetadata(
+                conversation_id=conversation_id,
+                request_id=request_id,
+                experience_kind="observation",
+                source="test",
+                role="user",
+                occurred_at="2026-12-23T00:00:00+00:00",
+                produced_at=None,
+                related_event_ids=(),
+            ),
+        )
+        store.complete(life, "test", entry.sequence, b"receipt")
+
+    try:
+        append("wanted", "selected", "target")
+        append("other-conversation", "elsewhere", "unindexed")
+        # Retain an indexed conversation but remove its historical request
+        # key. This cannot affect the selected conversation's coverage.
+        with driver.session(database="neo4j") as session:
+            session.run(
+                "MATCH (j:SophiaExperienceJournal {life_id:$life,event_id:'other-conversation'}) "
+                "REMOVE j.request_id",
+                life=life,
+            ).consume()
+        selected = inspector.browse("conversation", life, "selected", None, None, 50)
+        assert selected.availability == "available"
+        assert selected.items[0].summary.occurrence_count == 1
+        other = inspector.browse("conversation", life, "elsewhere", None, None, 50)
+        assert other.availability == "partial"
+        assert (
+            inspector.browse("conversation", life, None, None, None, 50).availability
+            == "partial"
+        )
+
+        append("other-request", "unknown-conversation", "different-request")
+        with driver.session(database="neo4j") as session:
+            session.run(
+                "MATCH (j:SophiaExperienceJournal {life_id:$life,event_id:'other-request'}) "
+                "REMOVE j.conversation_id",
+                life=life,
+            ).consume()
+        # The missing conversation can affect conversation coverage. Its
+        # known, different request cannot affect this exact request.
+        exact = inspector.browse("request", life, "selected", "target", None, 50)
+        assert exact.availability == "available"
+        assert exact.items[0].summary.occurrence_count == 1
+        assert (
+            inspector.browse("request", life, "selected", None, None, 50).availability
+            == "partial"
+        )
+        assert (
+            inspector.browse(
+                "conversation", life, "selected", None, None, 50
+            ).availability
+            == "partial"
+        )
+
+        legacy = store.append(life, "test", "unknown-scope", b"legacy")
+        store.complete(life, "test", legacy.sequence, b"receipt")
+        # Unknown conversation and request could belong to any exact scope.
+        assert (
+            inspector.browse(
+                "request", life, "selected", "target", None, 50
+            ).availability
+            == "partial"
+        )
+    finally:
+        store.release(life, "test")
+
+
+def test_browse_caps_categories_without_losing_total_counts(isolated_life):
+    from sophia.cognition.experience_store import JournalMetadata
+    from sophia.cognition.inspection import CognitiveInspector
+
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "test")
+    try:
+        for index in range(34):
+            entry = store.append(
+                life,
+                "test",
+                f"event-{index}",
+                b"opaque",
+                JournalMetadata(
+                    conversation_id="conversation",
+                    request_id="request",
+                    experience_kind="observation",
+                    source="test",
+                    role=f"role-{index:02d}",
+                    occurred_at="2026-12-23T00:00:00+00:00",
+                    produced_at=None,
+                    related_event_ids=(),
+                ),
+            )
+            store.complete(life, "test", entry.sequence, b"receipt")
+        page = CognitiveInspector(store, None).browse("life", life, None, None, None, 1)
+        summary = page.items[0].summary
+        assert summary.occurrence_count == 34
+        assert summary.completed_count == 34
+        assert summary.indexed_count == 34
+        assert summary.counts_truncated
+        assert sum(summary.role_counts.values()) == 32
+        assert summary.experience_kind_counts == {"observation": 34}
+        assert page.availability == "partial"
+        assert page.reason is not None and "outside" in page.reason
+    finally:
+        store.release(life, "test")
 
 
 def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated_life):
@@ -228,6 +576,23 @@ def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated
         scopes = inspector.scopes("conversation", life, None, None, 10)
         assert scopes.availability == "partial"
         assert [scope.id for scope in scopes.scopes] == ["conversation"]
+        browse = inspector.browse("conversation", life, "conversation", None, None, 10)
+        assert browse.items[0].summary.graph_annotation_count == 1
+        assert browse.items[0].summary.graph_result_count == 1
+        assert browse.items[0].summary.graph_stored_node_count == 1
+        with driver.session(database="neo4j") as session:
+            session.run(
+                "MATCH (j:SophiaExperienceJournal {life_id:$life,event_id:'graph'}) "
+                "SET j.graph_stored_node_count=2",
+                life=life,
+            ).consume()
+            with pytest.raises(CorruptExperienceStore, match="summary index"):
+                inspector.event(life, "graph")
+            session.run(
+                "MATCH (j:SophiaExperienceJournal {life_id:$life,event_id:'graph'}) "
+                "SET j.graph_stored_node_count=1",
+                life=life,
+            ).consume()
         assert memory.sequence == 4
         prefixed_ids = (
             "delivery-stage:import-1",

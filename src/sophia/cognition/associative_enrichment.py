@@ -9,6 +9,7 @@ from typing import Literal
 import torch
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
+from sophia.cognition.continuing_memory import ASSOCIATION_RECALL_MINIMUM
 from sophia.cognition.experience import (
     WIDTH,
     DecodedExperience,
@@ -28,6 +29,43 @@ AssociationStatus = Literal[
     "accepted", "no_cue", "miss", "ambiguous", "invalid", "unavailable"
 ]
 
+AssociationCandidateDisposition = Literal[
+    "excluded_sequence",
+    "excluded_conversation",
+    "excluded_request",
+    "excluded_role",
+    "not_assessed",
+    "eligible_no_extra",
+    "eligible_supporting",
+    "selected_contribution",
+    "invalid",
+    "ambiguous",
+    "unavailable",
+]
+MAX_INSPECTED_CANDIDATES = 64
+MAX_INSPECTED_EXTRAS = 16
+
+
+class AssociationCandidateInspection(BaseModel):
+    """One decoded occurrence returned by the actual recall call."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    event_id: str
+    proposal_event_id: str | None = None
+    sequence: int = Field(gt=0)
+    whole_digest: str
+    material_members_digest: str
+    cue_members_digest: str
+    conversation_id: str
+    request_id: str
+    source: str
+    role: str
+    disposition: AssociationCandidateDisposition
+    reason: str | None = None
+    extras: tuple[GraphBindingRef, ...] = ()
+    extras_omitted_count: int = Field(default=0, ge=0)
+
 
 class AssociationQueryInspection(BaseModel):
     """Actual filtering counts for an observed query, independent of its result."""
@@ -42,6 +80,10 @@ class AssociationQueryInspection(BaseModel):
     eligible_count: int | None = None
     distinct_extra_count: int | None = None
     duration_ms: float | None = None
+    candidates: tuple[AssociationCandidateInspection, ...] | None = None
+    candidates_omitted_count: int | None = Field(default=None, ge=0)
+    recall_minimum: float | None = None
+    score_availability: Literal["unavailable"] | None = None
 
 
 class GraphAnnotation(BaseModel):
@@ -304,7 +346,9 @@ class AssociationQuery:
         inspection: Callable[[AssociationQueryInspection], None] | None = None,
     ) -> AssociationResult:
         started = perf_counter()
-        inspected: dict[str, int | float | None] = {}
+        inspected: dict[str, int | float | str | None] = {}
+        candidates: list[AssociationCandidateInspection] | None = None
+        assessing_index: int | None = None
         cues = tuple(binding.reference for binding in bindings)
         evidence: tuple[AssociationEvidence, ...] = ()
         matched_count = 0
@@ -315,6 +359,35 @@ class AssociationQuery:
         status: AssociationStatus
         current: dict[GraphBindingRef, GraphBinding | None] = {}
         historical: dict[GraphBindingRef, GraphBinding] = {}
+
+        def observe(
+            match: DecodedExperience,
+            disposition: AssociationCandidateDisposition,
+            reason: str,
+        ) -> None:
+            if candidates is None or len(candidates) >= MAX_INSPECTED_CANDIDATES:
+                return
+            experience, receipt = match.experience, match.receipt
+            candidates.append(
+                AssociationCandidateInspection(
+                    event_id=experience.event_id,
+                    sequence=receipt.sequence,
+                    whole_digest=receipt.whole_digest,
+                    material_members_digest=receipt.material_members_digest,
+                    cue_members_digest=receipt.cue_members_digest,
+                    conversation_id=experience.conversation_id,
+                    request_id=experience.request_id,
+                    source=experience.source,
+                    role=experience.role,
+                    disposition=disposition,
+                    reason=reason,
+                )
+            )
+
+        def update_candidate(index: int | None, **updates: object) -> None:
+            if candidates is not None and index is not None and index < len(candidates):
+                candidates[index] = candidates[index].model_copy(update=updates)
+
         try:
             if not bindings_complete:
                 raise _Decline("unavailable", "current graph bindings are incomplete")
@@ -335,24 +408,38 @@ class AssociationQuery:
 
             # No journal or graph candidate list is supplied to this operation.
             # ContinuingMemory uses the generic exact-threshold Cliste recall.
+            inspected["recall_minimum"] = ASSOCIATION_RECALL_MINIMUM
+            # The public recall result has whole identities only; the scores
+            # of the selection pass are unavailable through this interface.
+            inspected["score_availability"] = "unavailable"
             matches = self._memory.recall(
                 torch.stack([binding.cue for binding in bindings])
             )
             matched_count = len(matches)
+            if inspection is not None:
+                candidates = []
             earlier_count = same_conversation_count = distinct_request_count = 0
             applicable = []
-            for match in matches:
+            for index, match in enumerate(matches):
                 if match.receipt.sequence >= before_sequence:
+                    observe(match, "excluded_sequence", "not earlier than the query")
                     continue
                 earlier_count += 1
                 if match.experience.conversation_id != conversation_id:
+                    observe(match, "excluded_conversation", "different conversation")
                     continue
                 same_conversation_count += 1
                 if match.experience.request_id == request_id:
+                    observe(match, "excluded_request", "same originating request")
                     continue
                 distinct_request_count += 1
                 if match.experience.role == "graph_bound_annotation":
-                    applicable.append(match)
+                    applicable.append((index, match))
+                    observe(
+                        match, "not_assessed", "eligible; binding validation incomplete"
+                    )
+                else:
+                    observe(match, "excluded_role", "not a graph-bound annotation")
             inspected.update(
                 matched_count=len(matches),
                 earlier_count=earlier_count,
@@ -360,21 +447,46 @@ class AssociationQuery:
                 distinct_request_count=distinct_request_count,
                 eligible_count=len(applicable),
             )
-            evidence = tuple(_evidence_reference(match) for match in applicable)
+            evidence = tuple(_evidence_reference(match) for _, match in applicable)
+            if candidates is not None:
+                for (index, _), observed in zip(applicable, evidence, strict=True):
+                    if index >= len(candidates):
+                        break
+                    update_candidate(
+                        index, proposal_event_id=observed.proposal_event_id
+                    )
 
             additional: set[GraphBindingRef] = set()
             required = {binding.reference: binding.cue for binding in bindings}
             earliest: AssociationContribution | None = None
+            earliest_index: int | None = None
             supporting = 0
-            for match, observed in zip(applicable, evidence, strict=True):
+            for (index, match), observed in zip(applicable, evidence, strict=True):
+                assessing_index = index
                 extras, candidate = self._additional_bindings(
                     match, observed, required, historical, current
                 )
+                if candidates is not None and index < len(candidates):
+                    update_candidate(
+                        index,
+                        disposition=(
+                            "eligible_supporting" if extras else "eligible_no_extra"
+                        ),
+                        reason=None,
+                        extras=tuple(
+                            sorted(extras, key=lambda ref: ref.binding_id)[
+                                :MAX_INSPECTED_EXTRAS
+                            ]
+                        ),
+                        extras_omitted_count=max(0, len(extras) - MAX_INSPECTED_EXTRAS),
+                    )
+                assessing_index = None
                 additional.update(extras)
                 if extras:
                     supporting += 1
                     if earliest is None or candidate.sequence < earliest.sequence:
                         earliest = candidate
+                        earliest_index = index
 
             inspected["distinct_extra_count"] = len(additional)
             if not additional:
@@ -393,6 +505,7 @@ class AssociationQuery:
             contribution = earliest
             supporting_count = supporting
             status = "accepted"
+            update_candidate(earliest_index, disposition="selected_contribution")
         except _Decline as declined:
             status, reason = declined.status, declined.reason
         except (GraphBindingIntegrityError, ValueError):
@@ -405,6 +518,9 @@ class AssociationQuery:
                 "unavailable",
                 f"associative query failed ({type(error).__name__})",
             )
+
+        if assessing_index is not None:
+            update_candidate(assessing_index, disposition=status, reason=reason)
 
         result = AssociationResult(
             status=status,
@@ -422,6 +538,12 @@ class AssociationQuery:
                     {
                         "before_sequence": before_sequence,
                         "duration_ms": (perf_counter() - started) * 1000,
+                        "candidates": candidates,
+                        "candidates_omitted_count": (
+                            matched_count - len(candidates)
+                            if candidates is not None
+                            else None
+                        ),
                         **inspected,
                     }
                 )

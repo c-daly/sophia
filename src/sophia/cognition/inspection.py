@@ -6,9 +6,11 @@ import base64
 import binascii
 import json
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
+import torch
 
 from logos_observability.cognition import (
+    AssociationCandidate,
     AssociationDetail,
     BindingDetail,
     BodyDetail,
@@ -16,18 +18,26 @@ from logos_observability.cognition import (
     ContextDetail,
     EvidenceReference,
     GraphDetail,
+    InspectionBrowsePage,
+    InspectionBrowseScope,
     InspectionDetail,
     InspectionPage,
     InspectionReadback,
     InspectionRecord,
     InspectionScope,
     InspectionScopePage,
+    InspectionScopeSummary,
+    InspectionVector,
+    InspectionVectorReadback,
     ReceiptDetail,
+    VectorKind,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from sophia.cognition.continuing_memory import journal_metadata
 from sophia.cognition.experience import AdmissionReceipt, Experience
 from sophia.cognition.experience_service import ExperienceCoordinator
+from sophia.cognition.tensors import content_digest
 from sophia.cognition.experience_store import (
     CorruptExperienceStore,
     JournalReadRecord,
@@ -35,10 +45,20 @@ from sophia.cognition.experience_store import (
     OwnershipError,
 )
 from sophia.operational_inspection import OperationalInspectionRecorder
+from sophia.ingestion.association_delivery import _event_id
 from sophia.ingestion.association_store import (
     AssociationDeliveryPlan,
     StoredAssociationPlan,
 )
+
+_InteractionItem = TypeVar("_InteractionItem")
+_INTERACTION_LIST_LIMIT = 100
+_INTERACTION_TEXT_LIMIT = 2048
+_INTERACTION_RECORD_BYTES = 128 * 1024
+
+
+class VectorSelectionError(ValueError):
+    """The requested vector kind or member index is outside the occurrence."""
 
 
 class _TimelineCursor(BaseModel):
@@ -54,6 +74,17 @@ class _TimelineCursor(BaseModel):
     operations_after: str | None = None
 
 
+class _InteractionCursor(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    kind: Literal["interactions"] = "interactions"
+    life_id: str
+    conversation_id: str | None
+    request_id: str | None
+    after_sequence: int = Field(ge=0)
+    high_watermark: int = Field(ge=0)
+
+
 class _ScopeCursor(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -61,6 +92,20 @@ class _ScopeCursor(BaseModel):
     life_id: str | None
     conversation_id: str | None
     after_id: str
+
+
+class _BrowseCursor(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    kind: Literal["browse"] = "browse"
+    scope_kind: Literal["life", "conversation", "request"]
+    life_id: str | None
+    conversation_id: str | None
+    request_id: str | None
+    after_id: str = Field(min_length=1)
+    after_sequence: int | None = Field(default=None, ge=1)
+    high_watermark: int | None = Field(default=None, ge=0)
+    completed_watermark: int | None = Field(default=None, ge=0)
 
 
 class _GraphStepID(BaseModel):
@@ -146,24 +191,23 @@ def _metadata(
     indexed = {name: entry.properties.get(name) for name in fields}
     if experience is None:
         return indexed
-    derived: dict[str, object] = {
-        "conversation_id": experience.conversation_id,
-        "request_id": experience.request_id,
-        "experience_kind": experience.kind.value,
-        "source": experience.source,
-        "role": experience.role,
-        "occurred_at": experience.occurred_at.isoformat(),
-        "produced_at": (
-            experience.produced_at.isoformat() if experience.produced_at else None
-        ),
-        "related_event_ids": list(experience.related_event_ids),
-    }
+    metadata = journal_metadata(experience).properties()
+    derived = {name: metadata[name] for name in fields}
     if indexed["conversation_id"] is not None and indexed != derived:
         raise CorruptExperienceStore("journal inspection index disagrees with payload")
+    for name in (
+        "association_status",
+        "graph_stored_node_count",
+        "graph_stored_edge_count",
+    ):
+        if name in entry.properties and entry.properties[name] != metadata[name]:
+            raise CorruptExperienceStore("journal summary index disagrees with payload")
     return derived
 
 
-def _details(experience: Experience) -> tuple[InspectionDetail, str] | None:
+def _details(
+    experience: Experience, *, include_prepared_input: bool = True
+) -> tuple[InspectionDetail, str] | None:
     """Project recorded domain observations without recomputing cognitive work."""
     content = experience.content
     if not isinstance(content, dict):
@@ -224,7 +268,9 @@ def _details(experience: Experience) -> tuple[InspectionDetail, str] | None:
                         "generation": payload.get("context_generation"),
                         "status": payload.get("context_status"),
                         "provider_request_id": experience.request_id,
-                        "prepared_input": payload if prepared else None,
+                        "prepared_input": (
+                            payload if prepared and include_prepared_input else None
+                        ),
                     }
                 ),
                 status,
@@ -245,7 +291,11 @@ def _details(experience: Experience) -> tuple[InspectionDetail, str] | None:
 
 
 def _record(
-    life_id: str, entry: JournalReadRecord, *, include_detail: bool = False
+    life_id: str,
+    entry: JournalReadRecord,
+    *,
+    include_detail: bool = False,
+    include_prepared_input: bool = True,
 ) -> tuple[InspectionRecord, AdmissionReceipt | None]:
     experience = _experience(life_id, entry)
     metadata = _metadata(entry, experience)
@@ -286,7 +336,9 @@ def _record(
         availability, reason = "partial", "journal admission has no completed receipt"
     elif include_detail and experience is not None:
         try:
-            observed = _details(experience)
+            observed = _details(
+                experience, include_prepared_input=include_prepared_input
+            )
         except (ValidationError, ValueError, KeyError):
             observed = None
             availability, reason = (
@@ -534,6 +586,83 @@ class CognitiveInspector:
             ),
         )
 
+    def browse(
+        self,
+        kind: Literal["life", "conversation", "request"],
+        life_id: str | None,
+        conversation_id: str | None,
+        request_id: str | None,
+        cursor: str | None,
+        limit: int,
+    ) -> InspectionBrowsePage:
+        position = None
+        if cursor is not None:
+            position = _BrowseCursor.model_validate_json(_cursor_payload(cursor))
+            if (
+                position.scope_kind,
+                position.life_id,
+                position.conversation_id,
+                position.request_id,
+            ) != (kind, life_id, conversation_id, request_id):
+                raise ValueError("cursor belongs to a different browse scope")
+        page = self._store.inspect_browse(
+            kind,
+            life_id=life_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            after_id=position.after_id if position else None,
+            after_sequence=position.after_sequence if position else None,
+            high_watermark=position.high_watermark if position else None,
+            completed_watermark=position.completed_watermark if position else None,
+            limit=limit,
+        )
+        if page is None:
+            return InspectionBrowsePage(
+                availability="unavailable", reason="life not found"
+            )
+        items = tuple(
+            InspectionBrowseScope(
+                kind=kind,
+                id=item.identity,
+                life_id=item.life_id,
+                conversation_id=item.conversation_id,
+                summary=InspectionScopeSummary.model_validate(item.summary),
+            )
+            for item in page.items
+        )
+        reasons = []
+        if page.has_unindexed_records:
+            reasons.append(
+                "Some retained journal records lack complete scope metadata."
+            )
+        if any(item.summary.counts_truncated for item in items):
+            reasons.append(
+                "Some metadata category counts are outside the returned limit."
+            )
+        next_cursor = (
+            _encode_cursor(
+                _BrowseCursor(
+                    scope_kind=kind,
+                    life_id=life_id,
+                    conversation_id=conversation_id,
+                    request_id=request_id,
+                    after_id=page.next_id,
+                    after_sequence=page.next_sequence,
+                    high_watermark=page.high_watermark,
+                    completed_watermark=page.completed_watermark,
+                )
+            )
+            if page.next_id is not None
+            else None
+        )
+        return InspectionBrowsePage(
+            items=items,
+            high_watermark=page.high_watermark,
+            next_cursor=next_cursor,
+            availability="partial" if reasons else "available",
+            reason=" ".join(reasons) or None,
+        )
+
     def event(self, life_id: str, event_id: str) -> InspectionRecord | None:
         entry = self._store.inspect_entry(life_id, event_id)
         if entry is None:
@@ -563,6 +692,8 @@ class CognitiveInspector:
             return self._association_inspection(life_id, entry, record)
         if isinstance(record.detail, GraphDetail):
             return self._graph_references(life_id, entry, record)
+        if isinstance(record.detail, ContextDetail):
+            return self._context_references(life_id, entry, record)
         return record
 
     @staticmethod
@@ -676,6 +807,444 @@ class CognitiveInspector:
             ),
         )
 
+    @staticmethod
+    def _bounded_interaction(
+        life_id: str, entry: JournalReadRecord, record: InspectionRecord
+    ) -> InspectionRecord | None:
+        """Keep a bulk interaction bounded while leaving event detail intact."""
+        truncated = False
+
+        def limited(
+            items: tuple[_InteractionItem, ...],
+        ) -> tuple[_InteractionItem, ...]:
+            nonlocal truncated
+            if len(items) > _INTERACTION_LIST_LIMIT:
+                truncated = True
+            return items[:_INTERACTION_LIST_LIMIT]
+
+        detail = record.detail
+        if isinstance(detail, GraphDetail):
+            detail = detail.model_copy(
+                update={
+                    "node_ids": limited(detail.node_ids),
+                    "edge_ids": limited(detail.edge_ids),
+                    "resolved_mentions": limited(detail.resolved_mentions),
+                }
+            )
+        elif isinstance(detail, BindingDetail):
+            detail = detail.model_copy(update={"bindings": limited(detail.bindings)})
+        elif isinstance(detail, AssociationDetail):
+            contribution = detail.contribution
+            if contribution is not None:
+                text = contribution.text
+                if text is not None and len(text) > _INTERACTION_TEXT_LIMIT:
+                    text = text[:_INTERACTION_TEXT_LIMIT]
+                    truncated = True
+                contribution = contribution.model_copy(
+                    update={
+                        "text": text,
+                        "mentions": limited(contribution.mentions),
+                    }
+                )
+            evidence = limited(detail.evidence)
+            detail = detail.model_copy(
+                update={
+                    "cues": limited(detail.cues),
+                    "evidence": evidence,
+                    "evidence_truncated": (
+                        detail.evidence_truncated
+                        or len(evidence) < len(detail.evidence)
+                    ),
+                    "contribution": contribution,
+                }
+            )
+        elif isinstance(detail, ContextDetail):
+            detail = detail.model_copy(
+                update={
+                    "hcg_references": limited(detail.hcg_references),
+                    "association_references": limited(detail.association_references),
+                }
+            )
+
+        references = record.references
+        if len(references) > _INTERACTION_LIST_LIMIT:
+            # Preserve the real receipt link even when the preceding related
+            # occurrence list alone exceeds the cap. Keep captured order.
+            truncated = True
+            whole = [
+                index
+                for index, ref in enumerate(references)
+                if ref.kind == "retained_whole"
+            ]
+            others = [
+                index
+                for index, ref in enumerate(references)
+                if ref.kind != "retained_whole"
+            ]
+            selected = sorted((*whole, *others)[:_INTERACTION_LIST_LIMIT])
+            references = tuple(references[index] for index in selected)
+        correlation = record.correlation.model_copy(
+            update={"related_event_ids": limited(record.correlation.related_event_ids)}
+        )
+        record = record.model_copy(
+            update={
+                "detail": detail,
+                "references": references,
+                "correlation": correlation,
+            }
+        )
+        if truncated:
+            record = record.model_copy(
+                update={
+                    "availability": "partial",
+                    "reason": " ".join(
+                        part
+                        for part in (
+                            record.reason,
+                            "Bulk interaction detail exceeds the field limit. Open the event for full evidence.",
+                        )
+                        if part
+                    ),
+                }
+            )
+        if len(record.model_dump_json().encode("utf-8")) <= _INTERACTION_RECORD_BYTES:
+            return record
+
+        # List limits alone cannot bound an individual captured string. Keep
+        # the original event and receipt identities when possible.
+        receipt_record, _ = _record(life_id, entry)
+        summary = receipt_record.model_copy(
+            update={
+                "correlation": receipt_record.correlation.model_copy(
+                    update={"related_event_ids": ()}
+                ),
+                "references": tuple(
+                    ref
+                    for ref in receipt_record.references
+                    if ref.kind == "retained_whole"
+                ),
+                "availability": "partial",
+                "reason": " ".join(
+                    part
+                    for part in (
+                        record.reason,
+                        "Bulk interaction exceeds the byte limit. Open the event for full evidence.",
+                    )
+                    if part
+                ),
+            }
+        )
+        if len(summary.model_dump_json().encode("utf-8")) > _INTERACTION_RECORD_BYTES:
+            return None
+        return summary
+
+    def interactions(
+        self,
+        life_id: str,
+        conversation_id: str | None,
+        request_id: str | None,
+        cursor: str | None,
+        limit: int,
+    ) -> InspectionPage:
+        """Browse actual durable graph and association events with detailed material."""
+        if not 1 <= limit <= 50:
+            raise ValueError("invalid interaction page limit")
+        after = 0
+        upper = None
+        if cursor is not None:
+            position = _InteractionCursor.model_validate_json(_cursor_payload(cursor))
+            if (position.life_id, position.conversation_id, position.request_id) != (
+                life_id,
+                conversation_id,
+                request_id,
+            ):
+                raise ValueError("cursor belongs to a different interaction scope")
+            after, upper = position.after_sequence, position.high_watermark
+        interaction_roles = (
+            "graph_annotation",
+            "graph_bound_annotation",
+            "association_query",
+        )
+        roles = (*interaction_roles, "system", "user", "assistant", "proposal")
+        page = self._store.inspect_page(
+            life_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            after_sequence=after,
+            high_watermark=upper,
+            limit=limit,
+            roles=roles,
+            include_payload=True,
+        )
+        if page is None:
+            return InspectionPage(availability="unavailable", reason="life not found")
+
+        records: list[InspectionRecord] = []
+        incomplete = False
+        omitted = False
+        for entry in page.records:
+            role = entry.properties.get("role")
+            source = entry.properties.get("source")
+            kind = entry.properties.get("experience_kind")
+            if role is None:
+                # The journal query includes unindexed legacy rows so the
+                # scope and role can be verified against their actual payload.
+                material = _experience(life_id, entry)
+                if material is None:
+                    incomplete = True
+                    continue
+                role = material.role
+                source = material.source
+                kind = material.kind.value
+            dialogue_exchange = source == "hermes" and (
+                kind in {"proposal", "output"}
+                or (kind == "context" and role == "system")
+            )
+            if role not in interaction_roles and not dialogue_exchange:
+                continue
+            record, _ = _record(
+                life_id, entry, include_detail=True, include_prepared_input=False
+            )
+            if (
+                conversation_id is not None
+                and record.correlation.conversation_id != conversation_id
+            ) or (
+                request_id is not None and record.correlation.request_id != request_id
+            ):
+                continue
+            if isinstance(record.detail, AssociationDetail):
+                record = self._association_inspection(life_id, entry, record)
+            elif isinstance(record.detail, GraphDetail):
+                record = self._graph_references(life_id, entry, record)
+            elif isinstance(record.detail, ContextDetail):
+                record = self._context_references(life_id, entry, record)
+            elif (
+                isinstance(record.detail, ReceiptDetail)
+                and record.reason is None
+                and (role in interaction_roles or kind == "context")
+            ):
+                record = record.model_copy(
+                    update={
+                        "availability": "partial",
+                        "reason": "retained interaction has no typed stage detail",
+                    }
+                )
+            bounded = self._bounded_interaction(life_id, entry, record)
+            if bounded is None:
+                # The complete identity itself can exceed the bulk wire cap.
+                # The cursor still advances by the original journal page.
+                incomplete = omitted = True
+                continue
+            incomplete = incomplete or bounded.availability != "available"
+            records.append(bounded)
+
+        next_cursor = (
+            _encode_cursor(
+                _InteractionCursor(
+                    life_id=life_id,
+                    conversation_id=conversation_id,
+                    request_id=request_id,
+                    after_sequence=page.next_sequence,
+                    high_watermark=page.high_watermark,
+                )
+            )
+            if page.next_sequence is not None
+            else None
+        )
+        return InspectionPage(
+            records=tuple(records),
+            next_cursor=next_cursor,
+            high_watermark=page.high_watermark,
+            availability="partial" if incomplete else "available",
+            reason=(
+                "some retained interactions have incomplete evidence; oversized identities omitted"
+                if omitted
+                else (
+                    "some retained interactions have incomplete evidence"
+                    if incomplete
+                    else None
+                )
+            ),
+        )
+
+    def _cached_query_reference(
+        self,
+        life_id: str,
+        conversation_id: str | None,
+        proposal_id: str,
+        associated_id: object,
+        before_sequence: int,
+    ) -> EvidenceReference | None:
+        """Confirm the cached proposal's committed query and bound annotation."""
+        query_id = _event_id("association-query", proposal_id)
+        bound_id = _event_id("graph-bound-annotation", proposal_id)
+        entry = self._store.inspect_entry(life_id, query_id)
+        if entry is None or entry.sequence >= before_sequence:
+            return None
+        receipt = _receipt(life_id, entry)
+        query = _experience(life_id, entry)
+        if (
+            receipt is None
+            or query is None
+            or query.source != "sophia"
+            or query.role != "association_query"
+            or query.conversation_id != conversation_id
+            or not query.related_event_ids
+            or query.related_event_ids[0] != bound_id
+        ):
+            return None
+        content = query.content
+        associated = content.get("associated") if isinstance(content, dict) else None
+        if (
+            not isinstance(content, dict)
+            or content.get("status") != "accepted"
+            or not isinstance(associated, dict)
+            or not isinstance(associated_id, str)
+            or associated.get("node_uuid") != associated_id
+        ):
+            return None
+        bound_entry = self._store.inspect_entry(life_id, bound_id)
+        if (
+            bound_entry is None
+            or bound_entry.sequence >= entry.sequence
+            or _receipt(life_id, bound_entry) is None
+        ):
+            return None
+        annotation = _experience(life_id, bound_entry)
+        if (
+            annotation is None
+            or annotation.source != "sophia"
+            or annotation.role != "graph_bound_annotation"
+            or annotation.conversation_id != query.conversation_id
+            or annotation.request_id != query.request_id
+            or proposal_id not in annotation.related_event_ids
+        ):
+            return None
+        material = annotation.content
+        if (
+            not isinstance(material, dict)
+            or material.get("proposal_event_id") != proposal_id
+        ):
+            return None
+        return EvidenceReference(
+            kind="experience",
+            id=query_id,
+            life_id=life_id,
+            digest=receipt.whole_digest,
+            relation="cached_query",
+        )
+
+    def _context_references(
+        self, life_id: str, entry: JournalReadRecord, record: InspectionRecord
+    ) -> InspectionRecord:
+        """Expose the cached reference identities recorded with the provider context."""
+        assert isinstance(record.detail, ContextDetail)
+        experience = _experience(life_id, entry)
+        content = experience.content if experience is not None else None
+        payload = content.get("payload") if isinstance(content, dict) else None
+        context = payload.get("context") if isinstance(payload, dict) else None
+        if not isinstance(context, list):
+            return record.model_copy(
+                update={
+                    "availability": "partial",
+                    "reason": "retained context does not identify the cached items",
+                }
+            )
+        hcg: list[EvidenceReference] = []
+        associations: list[EvidenceReference] = []
+        truncated = False
+        unresolved_query = False
+
+        def reference(
+            target: list[EvidenceReference], kind: str, identity: object, relation: str
+        ) -> None:
+            nonlocal truncated
+            if not isinstance(identity, str) or not identity:
+                return
+            if len(hcg) + len(associations) >= 100:
+                truncated = True
+                return
+            target.append(EvidenceReference(kind=kind, id=identity, relation=relation))
+
+        for item in context:
+            if not isinstance(item, dict):
+                continue
+            association = item.get("association")
+            if isinstance(association, dict):
+                proposal_id = association.get("query_event_id")
+                reference(
+                    associations,
+                    "experience",
+                    proposal_id,
+                    "cached_query_proposal",
+                )
+                if isinstance(proposal_id, str) and proposal_id and not truncated:
+                    verified = self._cached_query_reference(
+                        life_id,
+                        record.correlation.conversation_id,
+                        proposal_id,
+                        item.get("node_uuid"),
+                        entry.sequence,
+                    )
+                    if verified is None:
+                        unresolved_query = True
+                    elif len(hcg) + len(associations) >= 100:
+                        truncated = True
+                    else:
+                        associations.append(verified)
+                evidence = association.get("evidence")
+                if isinstance(evidence, list):
+                    for support in evidence:
+                        if isinstance(support, dict):
+                            reference(
+                                associations,
+                                "experience",
+                                support.get("annotation_event_id")
+                                or support.get("event_id"),
+                                "cached_support",
+                            )
+                            if truncated:
+                                break
+            else:
+                reference(
+                    hcg,
+                    "graph_node",
+                    item.get("node_uuid") or item.get("uuid"),
+                    "cached_context",
+                )
+            if truncated:
+                break
+        detail = record.detail.model_copy(
+            update={
+                "hcg_references": tuple(hcg),
+                "association_references": tuple(associations),
+            }
+        )
+        updates: dict[str, object] = {"detail": detail}
+        reasons = [
+            reason
+            for reason in (
+                record.reason,
+                (
+                    "cached context references exceed the inspection limit"
+                    if truncated
+                    else None
+                ),
+                (
+                    "cached association query occurrence could not be verified"
+                    if unresolved_query
+                    else None
+                ),
+            )
+            if reason
+        ]
+        if truncated or unresolved_query:
+            updates.update(
+                availability="partial",
+                reason=" ".join(reasons),
+            )
+        return record.model_copy(update=updates)
+
     def _association_inspection(
         self, life_id: str, entry: JournalReadRecord, record: InspectionRecord
     ) -> InspectionRecord:
@@ -706,6 +1275,19 @@ class CognitiveInspector:
             )
         assert isinstance(record.detail, AssociationDetail)
         metrics = plan.inspection
+        candidates = (
+            tuple(
+                AssociationCandidate.model_validate(
+                    {
+                        **candidate.model_dump(exclude={"extras_omitted_count"}),
+                        "extras_truncated": candidate.extras_omitted_count > 0,
+                    }
+                )
+                for candidate in metrics.candidates
+            )
+            if metrics.candidates is not None
+            else None
+        )
         detail = AssociationDetail.model_validate(
             {
                 **record.detail.model_dump(),
@@ -717,6 +1299,11 @@ class CognitiveInspector:
                 "eligible_count": metrics.eligible_count,
                 "distinct_extra_count": metrics.distinct_extra_count,
                 "duration_ms": metrics.duration_ms,
+                "candidates": candidates,
+                "candidates_omitted_count": metrics.candidates_omitted_count,
+                "candidates_truncated": bool(metrics.candidates_omitted_count),
+                "recall_minimum": metrics.recall_minimum,
+                "score_availability": metrics.score_availability,
                 "qualification_rule": "exact retained cues; earlier same-conversation distinct request; graph-bound annotation; one distinct extra",
             }
         )
@@ -760,4 +1347,87 @@ class CognitiveInspector:
             source="verified_retained",
             receipt=record.detail,
             content=decoded.experience.content,
+        )
+
+    def read_vector(
+        self, life_id: str, event_id: str, kind: VectorKind, index: int
+    ) -> InspectionVectorReadback | None:
+        """Read exact complex coordinates from the same verified retained occurrence."""
+        entry = self._store.inspect_entry(life_id, event_id)
+        if entry is None:
+            return None
+        record, receipt = _record(life_id, entry)
+        retained_pair = None
+        if (
+            receipt is not None
+            and self._coordinator is not None
+            and self._coordinator.life_id == life_id
+            and self._coordinator.available
+        ):
+            try:
+                retained_pair = self._coordinator.readback_with_vectors(receipt)
+            except OwnershipError:
+                pass
+        if retained_pair is None:
+            return InspectionVectorReadback(
+                record_id=event_id,
+                correlation=record.correlation,
+                availability="unavailable",
+                reason="verified live occurrence unavailable",
+                source="unavailable",
+            )
+        decoded, retained = retained_pair
+        if _experience(life_id, entry) != decoded.experience:
+            raise CorruptExperienceStore(
+                "retained vector readback disagrees with journal material"
+            )
+        if kind in ("outer_whole", "material_whole", "time"):
+            if index != 0:
+                raise VectorSelectionError(
+                    "whole and time representations have index zero"
+                )
+            tensor = {
+                "outer_whole": retained.whole,
+                "material_whole": retained.material_whole,
+                "time": retained.time_vector,
+            }[kind]
+        else:
+            members = retained.material if kind == "material_member" else retained.cues
+            if not 0 <= index < len(members):
+                raise VectorSelectionError(
+                    "member index is outside the retained occurrence"
+                )
+            tensor = members[index]
+        if tensor is None or not torch.isfinite(tensor).all():
+            return InspectionVectorReadback(
+                record_id=event_id,
+                correlation=record.correlation,
+                availability="unavailable",
+                reason="selected retained vector unavailable or nonfinite",
+                source="unavailable",
+            )
+        digest = content_digest(tensor)
+        flattened = tensor.detach().cpu().reshape(-1)
+        vector = InspectionVector(
+            kind=kind,
+            index=index,
+            width=flattened.numel(),
+            dtype=str(flattened.dtype).removeprefix("torch."),
+            digest=digest,
+            real=tuple(flattened.real.tolist()),
+            imaginary=(
+                tuple(flattened.imag.tolist()) if flattened.is_complex() else None
+            ),
+        )
+        return InspectionVectorReadback(
+            record_id=event_id,
+            correlation=record.correlation,
+            availability="available",
+            source="verified_retained",
+            codec_version=retained.receipt.codec_version,
+            outer_whole_digest=retained.receipt.whole_digest,
+            material_whole_digest=retained.receipt.material_digest,
+            material_member_count=len(retained.material),
+            cue_member_count=len(retained.cues),
+            vector=vector,
         )

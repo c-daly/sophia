@@ -21,6 +21,7 @@ from sophia.cognition.experience import (
     WIDTH,
     AdmissionReceipt,
     EncodedExperience,
+    Experience,
     RecalledOccurrence,
     vector_rows,
 )
@@ -38,6 +39,50 @@ from sophia.operational_inspection import OperationalInspectionRecorder
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
+ASSOCIATION_RECALL_MINIMUM = 1 - 1e-6
+
+
+def journal_metadata(experience: Experience) -> JournalMetadata:
+    """Index only values actually recorded in the admitted experience."""
+    association_status = None
+    graph_stored_node_count = graph_stored_edge_count = None
+    if experience.source == "sophia":
+        if experience.role == "association_query":
+            content = experience.content
+            if isinstance(content, dict):
+                status = content.get("status")
+                if isinstance(status, str) and status:
+                    association_status = status
+        elif experience.role == "graph_annotation":
+            content = experience.content
+            if isinstance(content, dict) and content.get("status") == "completed":
+                result = content.get("result")
+                if isinstance(result, dict):
+                    nodes = result.get("stored_node_ids")
+                    edges = result.get("stored_edge_ids")
+                    if (
+                        isinstance(nodes, list)
+                        and isinstance(edges, list)
+                        and all(isinstance(node, str) for node in nodes)
+                        and all(isinstance(edge, str) for edge in edges)
+                    ):
+                        graph_stored_node_count = len(nodes)
+                        graph_stored_edge_count = len(edges)
+    return JournalMetadata(
+        conversation_id=experience.conversation_id,
+        request_id=experience.request_id,
+        experience_kind=experience.kind.value,
+        source=experience.source,
+        role=experience.role,
+        occurred_at=experience.occurred_at.isoformat(),
+        produced_at=(
+            experience.produced_at.isoformat() if experience.produced_at else None
+        ),
+        related_event_ids=experience.related_event_ids,
+        association_status=association_status,
+        graph_stored_node_count=graph_stored_node_count,
+        graph_stored_edge_count=graph_stored_edge_count,
+    )
 
 
 class ContinuingMemory:
@@ -346,20 +391,7 @@ class ContinuingMemory:
                 self._writer_id,
                 encoded.experience.event_id,
                 encoded.to_bytes(),
-                JournalMetadata(
-                    conversation_id=encoded.experience.conversation_id,
-                    request_id=encoded.experience.request_id,
-                    experience_kind=encoded.experience.kind.value,
-                    source=encoded.experience.source,
-                    role=encoded.experience.role,
-                    occurred_at=encoded.experience.occurred_at.isoformat(),
-                    produced_at=(
-                        encoded.experience.produced_at.isoformat()
-                        if encoded.experience.produced_at is not None
-                        else None
-                    ),
-                    related_event_ids=encoded.experience.related_event_ids,
-                ),
+                journal_metadata(encoded.experience),
             )
             if entry.receipt is not None:
                 receipt = self._read_receipt(
@@ -397,22 +429,24 @@ class ContinuingMemory:
             inner = self._memory.whole_at(outer_index - 1)
             members = self._memory.parts(whole)
             material = self._memory.parts(inner)
+            time_vector = self._memory.time_at(outer_index)
             if (
                 content_digest(whole) != receipt.whole_digest
                 or content_digest(inner) != receipt.material_digest
                 or not byte_equal(members[0], inner)
                 or content_digest(material) != receipt.material_members_digest
                 or content_digest(members[1:]) != receipt.cue_members_digest
-                or content_digest(self._memory.time_at(outer_index))
-                != receipt.time_digest
+                or content_digest(time_vector) != receipt.time_digest
             ):
                 raise ValueError("retained occurrence disagrees with its receipt")
             if not self.available:
                 raise OwnershipError("active occurrence unavailable for readback")
-            return RecalledOccurrence(receipt, material, members[1:])
+            return RecalledOccurrence(
+                receipt, material, members[1:], whole, inner, time_vector
+            )
 
     def recall(
-        self, cues: torch.Tensor, *, minimum: float = 1 - 1e-6
+        self, cues: torch.Tensor, *, minimum: float = ASSOCIATION_RECALL_MINIMUM
     ) -> tuple[RecalledOccurrence, ...]:
         """Return actual earlier outer wholes selected by Cliste's generic recall."""
         with self._lock:

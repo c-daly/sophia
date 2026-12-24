@@ -6,16 +6,21 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from sophia.cognition import associative_enrichment
 from sophia.cognition.associative_enrichment import (
     AssociationEvidence,
     AssociationQuery,
+    AssociationQueryInspection,
     AssociationResult,
     GraphAnnotation,
     LegacyAssociationResult,
     context_item,
     recalled_event_ids,
 )
-from sophia.cognition.continuing_memory import ContinuingMemory
+from sophia.cognition.continuing_memory import (
+    ASSOCIATION_RECALL_MINIMUM,
+    ContinuingMemory,
+)
 from sophia.cognition.experience import (
     WIDTH,
     Experience,
@@ -195,6 +200,30 @@ def test_actual_recall_changed_cues_exclusions_and_no_extra_tie(setup):
     assert measured.eligible_count == 2
     assert measured.distinct_extra_count == 1
     assert measured.duration_ms is not None and measured.duration_ms >= 0
+    assert measured.recall_minimum == ASSOCIATION_RECALL_MINIMUM
+    assert measured.score_availability == "unavailable"
+    assert measured.candidates_omitted_count == 0
+    assert measured.candidates is not None
+    candidate_by_id = {member.event_id: member for member in measured.candidates}
+    assert {
+        identity: candidate.disposition
+        for identity, candidate in candidate_by_id.items()
+    } == {
+        "support": "selected_contribution",
+        "cue-only": "eligible_no_extra",
+        "cross-conversation": "excluded_conversation",
+        "same-request": "excluded_request",
+        "future": "excluded_sequence",
+    }
+    selected = candidate_by_id["support"]
+    assert selected.proposal_event_id == "proposal-support"
+    assert selected.sequence == supporting.sequence
+    assert selected.whole_digest == supporting.whole_digest
+    assert selected.material_members_digest == supporting.material_members_digest
+    assert selected.cue_members_digest == supporting.cue_members_digest
+    assert selected.extras == (x.reference,)
+    assert (selected.source, selected.role) == ("sophia", "graph_bound_annotation")
+    assert candidate_by_id["cross-conversation"].conversation_id == "elsewhere"
     assert {member.event_id for member in result.evidence} == {
         "support",
         "cue-only",
@@ -257,13 +286,28 @@ def test_unequal_frequency_and_order_cannot_break_a_conflict(setup, first):
     for index, extra in enumerate(groups):
         admit(service, str(index), (a, b, extra))
     for ordered in [(a, b), (b, a)]:
-        result = ask(query, memory, *ordered)
+        inspected = []
+        result = query.query(
+            ordered,
+            bindings_complete=True,
+            conversation_id="chat",
+            request_id="current",
+            before_sequence=memory.sequence + 1,
+            inspection=inspected.append,
+        )
         assert result.status == "ambiguous"
         assert result.matched_count == 3
         assert len(result.evidence) == 3
         assert result.supporting_count == 0 and result.contribution is None
         assert "Actual retained text" not in result.model_dump_json()
         assert context_item(result) is None
+        candidates = inspected[0].candidates
+        assert candidates is not None and len(candidates) == 3
+        assert all(item.disposition == "eligible_supporting" for item in candidates)
+        assert {item.extras[0].node_uuid for item in candidates} == {
+            x.reference.node_uuid,
+            y.reference.node_uuid,
+        }
 
 
 @pytest.mark.parametrize(
@@ -348,6 +392,7 @@ def test_structured_only_evidence_and_repeated_reference_reads(setup):
 
 def test_all_supporting_occurrences_referenced_with_one_deterministic_contribution(
     setup,
+    monkeypatch,
 ):
     service, memory, registry, (a, b, _, x, _) = setup
     query = AssociationQuery(service, registry)
@@ -376,9 +421,30 @@ def test_all_supporting_occurrences_referenced_with_one_deterministic_contributi
         **later,
     }
     service.recall = Mock(
-        side_effect=lambda cues: tuple(reversed(original_recall(cues)))
+        side_effect=lambda cues: tuple(
+            sorted(
+                original_recall(cues),
+                key=lambda match: match.receipt.sequence,
+                reverse=True,
+            )
+        )
     )
-    result = ask(query, memory, a, b)
+    monkeypatch.setattr(associative_enrichment, "MAX_INSPECTED_CANDIDATES", 2)
+    inspected = []
+    result = query.query(
+        (a, b),
+        bindings_complete=True,
+        conversation_id="chat",
+        request_id="current",
+        before_sequence=memory.sequence + 1,
+        inspection=inspected.append,
+    )
+    assert service.recall.call_count == 1
+    assert inspected[0].candidates_omitted_count == 3
+    candidates = inspected[0].candidates
+    assert candidates is not None
+    assert [item.event_id for item in candidates] == ["later-3", "later-2"]
+    assert all(item.disposition == "eligible_supporting" for item in candidates)
     assert result.status == "accepted"
     assert result.supporting_count == result.matched_count == 5
     assert {member.event_id for member in result.evidence} == {"first", *later}
@@ -396,6 +462,76 @@ def test_all_supporting_occurrences_referenced_with_one_deterministic_contributi
     assert "content_json" not in compact and "graph_result" not in compact
     assert compact.count("First actual supporting text") == 1
     assert len(compact) - len(baseline.model_dump_json()) < 4 * 512
+
+
+def test_candidate_capture_records_unassessed_eligible_row_after_invalid_result(setup):
+    service, memory, registry, (a, b, _, x, _) = setup
+    # The first occurrence matches the same direction with changed bytes;
+    # the second should be eligible but must never be reported as verified.
+    service.admit(
+        annotation("broken", (a, b, x)), torch.stack([a.cue, b.cue, 2 * x.cue])
+    )
+    admit(service, "valid", (a, b, x))
+    service.admit(
+        annotation("other-role", (a, b, x)).model_copy(
+            update={"role": "other_processing"}
+        ),
+        torch.stack([a.cue, b.cue, x.cue]),
+    )
+    original_recall = service.recall
+    service.recall = Mock(
+        side_effect=lambda cues: tuple(
+            sorted(original_recall(cues), key=lambda match: match.receipt.sequence)
+        )
+    )
+    observed = []
+    result = AssociationQuery(service, registry).query(
+        (a, b),
+        bindings_complete=True,
+        conversation_id="chat",
+        request_id="current",
+        before_sequence=memory.sequence + 1,
+        inspection=observed.append,
+    )
+    assert result.status == "invalid"
+    assert service.recall.call_count == 1
+    assert observed[0].candidates is not None
+    assert [(row.event_id, row.disposition) for row in observed[0].candidates] == [
+        ("broken", "invalid"),
+        ("valid", "not_assessed"),
+        ("other-role", "excluded_role"),
+    ]
+
+
+def test_no_recall_and_zero_matches_remain_distinct_from_legacy_inspection(setup):
+    service, memory, registry, (a, _, _, _, _) = setup
+    query = AssociationQuery(service, registry)
+    observed = []
+    query.query(
+        (),
+        bindings_complete=True,
+        conversation_id="chat",
+        request_id="current",
+        before_sequence=memory.sequence + 1,
+        inspection=observed.append,
+    )
+    assert observed[-1].candidates is None
+    assert observed[-1].recall_minimum is None
+    query.query(
+        (a,),
+        bindings_complete=True,
+        conversation_id="chat",
+        request_id="current",
+        before_sequence=memory.sequence + 1,
+        inspection=observed.append,
+    )
+    assert observed[-1].candidates == ()
+    assert observed[-1].candidates_omitted_count == 0
+    assert observed[-1].recall_minimum == ASSOCIATION_RECALL_MINIMUM
+    legacy = AssociationQueryInspection.model_validate(
+        {"before_sequence": 1, "matched_count": 0}
+    )
+    assert legacy.candidates is None and legacy.recall_minimum is None
 
 
 def test_malformed_decoded_annotation_keeps_occurrence_reference(setup):

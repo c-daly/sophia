@@ -24,6 +24,7 @@ app = api.create_app()
 def assert_idle():
     assert not any(name.startswith("sophia.cognition") for name in sys.modules)
     assert "cliste.core" not in sys.modules
+    assert "torch" not in sys.modules
 
 async def start():
     assert_idle()
