@@ -7,10 +7,12 @@ them cognitively and create semantic nodes based on her evaluation.
 
 import pytest
 from fastapi.testclient import TestClient
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from sophia.api.app import create_app
+from sophia.ingestion.delivery_errors import ConflictingDelivery
 
 
 pytestmark = pytest.mark.unit
@@ -19,13 +21,38 @@ pytestmark = pytest.mark.unit
 @pytest.fixture
 def app():
     """Create test application."""
-    return create_app()
+    app = create_app()
+    coordinator = MagicMock()
+    coordinator.process_proposal.return_value = SimpleNamespace(
+        graph_result={
+            "stored_node_ids": [],
+            "stored_edge_ids": [],
+            "relevant_context": [],
+        },
+        context=[],
+    )
+    app.state.delivery_coordinator = coordinator
+    return app
 
 
 @pytest.fixture
 def client(app):
     """Create test client."""
     return TestClient(app)
+
+
+def test_direct_proposal_returns_the_composed_associative_context(
+    app, client, sample_proposal
+):
+    outcome = app.state.delivery_coordinator.process_proposal.return_value
+    graph_item = {"node_uuid": "graph-id", "name": "owl"}
+    association = {"kind": "association", "node_uuid": "recalled-id", "name": "tree"}
+    outcome.graph_result["relevant_context"] = [graph_item]
+    outcome.context = [graph_item, association]
+    response = client.post("/ingest/hermes_proposal", json=sample_proposal)
+    assert response.status_code == 201
+    assert response.json()["relevant_context"] == [graph_item, association]
+    assert outcome.graph_result["relevant_context"] == [graph_item]
 
 
 @pytest.fixture
@@ -85,9 +112,11 @@ class TestHermesIngestionEndpoint:
             assert response.status_code == 201
             # Verify logging was called
             mock_logger.info.assert_called()
-            log_message = mock_logger.info.call_args[0][0]
-            assert sample_proposal["proposal_id"] in log_message
-            assert sample_proposal["llm_provider"] in log_message
+            assert any(
+                sample_proposal["proposal_id"] in item.args[0]
+                and sample_proposal["llm_provider"] in item.args[0]
+                for item in mock_logger.info.call_args_list
+            )
 
     def test_ingestion_minimal_payload(self, client):
         """Test ingestion with minimal required fields."""
@@ -134,3 +163,24 @@ class TestHermesIngestionEndpoint:
         response = client.post("/ingest/hermes_proposal", json=sample_proposal)
         # Should not return 401 or 403
         assert response.status_code not in (401, 403)
+
+    def test_unavailable_coordinator_is_reported(self, app, client, sample_proposal):
+        app.state.delivery_coordinator = None
+        response = client.post("/ingest/hermes_proposal", json=sample_proposal)
+        assert response.status_code == 503
+
+    def test_conflicting_identity_returns_409(self, app, client, sample_proposal):
+        app.state.delivery_coordinator.process_proposal.side_effect = (
+            ConflictingDelivery("conflicting proposal identity")
+        )
+        response = client.post("/ingest/hermes_proposal", json=sample_proposal)
+        assert response.status_code == 409
+
+    def test_transient_graph_failure_is_not_reported_as_accepted(
+        self, app, client, sample_proposal
+    ):
+        app.state.delivery_coordinator.process_proposal.side_effect = ConnectionError(
+            "graph unavailable"
+        )
+        response = client.post("/ingest/hermes_proposal", json=sample_proposal)
+        assert response.status_code == 503

@@ -9,9 +9,19 @@ for Hermes's benefit when context is returned.
 """
 
 import logging
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Literal, Tuple
+from threading import RLock
+from typing import Any, Literal, Tuple, cast
+from uuid import uuid4
 
+from neo4j import ManagedTransaction
+
+from sophia.ingestion.proposal_processing_store import (
+    ProcessingState,
+    ProposalProcessingError,
+    ProposalProcessingStore,
+)
 from sophia.maintenance import placement
 from sophia.maintenance.type_snapshot import publish_type_snapshot
 
@@ -103,17 +113,22 @@ _ONTOLOGY_TYPE_TO_REALM = {
 _CONTENT_COLLECTION = "Entity"
 
 # Keys that must not be overwritten by untrusted proposal properties.
-_RESERVED_EDGE_KEYS = frozenset(
-    {
-        "uuid",
-        "source",
-        "target",
-        "relation",
-        "type",
-        "bidirectional",
-        "created_at",
-        "updated_at",
-    }
+_BINDING_PROPERTIES = frozenset({"cliste_bindings", "__sophia_binding_lock"})
+
+_RESERVED_EDGE_KEYS = (
+    frozenset(
+        {
+            "uuid",
+            "source",
+            "target",
+            "relation",
+            "type",
+            "bidirectional",
+            "created_at",
+            "updated_at",
+        }
+    )
+    | _BINDING_PROPERTIES
 )
 
 # #217: specific typing (instance -> type IS_A) is NOT created at ingest. The
@@ -124,7 +139,7 @@ _RESERVED_EDGE_KEYS = frozenset(
 _DEFERRED_TYPING_RELATION = "IS_A"
 
 
-def _realm_for(ontology_type: str) -> str:
+def _realm_for(ontology_type: object) -> str:
     """Collapse a hermes NER ontology type to one of the 3 realms.
 
     LLM-free triage over the existing NER output (#505, DESIGN s5). An unknown,
@@ -155,6 +170,89 @@ def _squared_l2_distance(a: list[float], b: list[float]) -> float:
     return sum((x - y) ** 2 for x, y in zip(a, b, strict=True))
 
 
+class _ProcessingAttempt:
+    """Read a retained decision or commit a newly established one before using it."""
+
+    def __init__(
+        self,
+        store: ProposalProcessingStore,
+        processing_id: str,
+        state: ProcessingState,
+        ownership_check: Callable[[], None] | None,
+    ) -> None:
+        self.store = store
+        self.processing_id = processing_id
+        self.steps = state.steps
+        self.check = ownership_check
+
+    def once(self, step: str, operation: Callable[[], dict]) -> dict:
+        if step not in self.steps:
+            if self.check is not None:
+                self.check()
+            value = operation()
+            if self.check is not None:
+                self.check()
+            self.steps[step] = self.store.remember(self.processing_id, step, value)
+        return self.steps[step]
+
+    def graph_once(
+        self, step: str, operation: Callable[[ManagedTransaction], dict]
+    ) -> dict:
+        if step not in self.steps:
+            if self.check is not None:
+                self.check()
+            self.steps[step] = self.store.apply_graph_effect(
+                self.processing_id, step, operation
+            )
+            if self.check is not None:
+                self.check()
+        return self.steps[step]
+
+    def marker(self, step: str) -> dict[str, str]:
+        return {
+            "proposal_processing_life_id": self.store.life_id,
+            "proposal_processing_id": self.processing_id,
+            "proposal_processing_step": step,
+        }
+
+    def verifies(self, record: dict, step: str) -> bool:
+        props = record.get("properties") or {}
+        return all(props.get(key) == value for key, value in self.marker(step).items())
+
+
+def _step(
+    attempt: _ProcessingAttempt | None, step: str, operation: Callable[[], dict]
+) -> dict:
+    return attempt.once(step, operation) if attempt is not None else operation()
+
+
+def _claim_provenance(proposal: dict) -> tuple[str, dict]:
+    delivery = (proposal.get("metadata") or {}).get("experience_delivery") or {}
+    role = delivery.get("role")
+    generated = isinstance(role, str) and role.lower() in {
+        "assistant",
+        "reply",
+        "assistant_reply",
+        "output",
+    }
+    provenance = {
+        f"experience_{key}": delivery[key]
+        for key in (
+            "event_id",
+            "kind",
+            "role",
+            "conversation_id",
+            "request_id",
+            "occurred_at",
+            "produced_at",
+            "related_event_ids",
+            "generation",
+        )
+        if delivery.get(key) is not None
+    }
+    return ("imagined" if generated else "observed"), provenance
+
+
 class ProposalProcessor:
     """Processes proposals from Hermes into graph knowledge."""
 
@@ -164,11 +262,18 @@ class ProposalProcessor:
         milvus_sync: Any,
         event_bus: Any | None = None,
         redis_client: Any | None = None,
+        processing_store: ProposalProcessingStore | None = None,
+        ownership_check: Callable[[], None] | None = None,
+        require_notification: bool = False,
     ) -> None:
         self._hcg = hcg_client
         self._milvus = milvus_sync
         self._event_bus = event_bus
         self._redis = redis_client
+        self._processing_store = processing_store
+        self._processing_lock = RLock()
+        self._ownership_check = ownership_check
+        self._require_notification = require_notification
         # Publish the current type snapshot immediately: ingest stopped
         # minting types (#505), so the per-batch `new_types` gate below never
         # fires in production and a freshly reseeded stack would leave
@@ -183,6 +288,8 @@ class ProposalProcessor:
         new_types: list[dict[str, str]],
         updated_types: list[dict[str, str]],
         affected_node_uuids: list[str],
+        *,
+        strict: bool = False,
     ) -> None:
         """Publish a batch event summarizing the proposal processing."""
         if self._event_bus is None:
@@ -203,7 +310,29 @@ class ProposalProcessor:
                 },
             )
         except Exception:
+            if strict:
+                raise
             logger.exception("Failed to publish proposal_processed event")
+
+    def _notify_completed(
+        self, store: ProposalProcessingStore, processing_id: str, result: dict
+    ) -> None:
+        nodes, edges = result["stored_node_ids"], result["stored_edge_ids"]
+        if not nodes and not edges:
+            return
+        if self._event_bus is None and not self._require_notification:
+            return
+
+        def publish() -> None:
+            if self._event_bus is None:
+                raise ProposalProcessingError(
+                    "proposal processing notification transport unavailable"
+                )
+            self._publish_batch_event(nodes, edges, [], [], nodes, strict=True)
+
+        # Check the durable notification receipt before requiring a live bus:
+        # a completed, already-notified proposal is safe to retry during an outage.
+        store.notify(processing_id, publish)
 
     def _write_type_snapshot(self) -> None:
         """Write full type list to Redis for Hermes initial sync.
@@ -214,479 +343,648 @@ class ProposalProcessor:
         """
         publish_type_snapshot(self._hcg, self._redis)
 
-    def process(self, proposal: dict) -> dict:
-        """Process a proposal: search for context, decide what to ingest."""
-        stored_ids: list[str] = []
+    def process(self, proposal: dict, *, processing_id: str | None = None) -> dict:
+        """Resolve and apply a proposal, replaying durable results for reliable deliveries."""
+        if processing_id is None:
+            return self._process(proposal, None)
+        if self._processing_store is None:
+            raise ProposalProcessingError(
+                "reliable proposal processing requires a durable store"
+            )
+        # Both the worker and direct callers share this processor in the lifespan.
+        # Serializing here also keeps sibling embedding matching consistent.
+        with self._processing_lock:
+            if self._ownership_check is not None:
+                self._ownership_check()
+            state = self._processing_store.begin(processing_id, proposal)
+            if state.result is not None:
+                self._notify_completed(
+                    self._processing_store, processing_id, state.result
+                )
+                return state.result
+            attempt = _ProcessingAttempt(
+                self._processing_store, processing_id, state, self._ownership_check
+            )
+            return self._process(proposal, attempt)
+
+    def _graph_step(
+        self,
+        attempt: _ProcessingAttempt | None,
+        step: str,
+        operation: Callable[[], dict],
+    ) -> dict:
+        if attempt is None:
+            return operation()
+
+        def run(transaction: ManagedTransaction) -> dict:
+            # The journal owns the fenced transaction. Reuse it for normal HCG
+            # validation, reads, mutations and their durable step receipt.
+            with self._hcg.in_transaction(transaction):
+                return operation()
+
+        return attempt.graph_once(step, run)
+
+    def _initial_context(self, proposal: dict, *, strict: bool) -> dict:
         relevant_context: list[dict] = []
-        # Track entity name -> node uuid for edge resolution.
-        name_to_uuid: dict[str, str] = {}
-        # Track types and affected nodes for batch event.
-        new_types: list[dict[str, str]] = []
-        updated_types: list[dict[str, str]] = []
-        affected_node_uuids: list[str] = []
-        pending_embeddings: dict[str, list[dict]] = {}
+        names: dict[str, str] = {}
+        doc_emb = proposal.get("document_embedding")
+        if not doc_emb or not doc_emb.get("embedding"):
+            return {
+                "relevant_context": relevant_context,
+                "names": names,
+                "inspection": {"searched": False},
+            }
+
+        def search(collection: str) -> list[dict]:
+            try:
+                return cast(
+                    list[dict],
+                    self._milvus.search_similar(
+                        node_type=collection,
+                        query_embedding=doc_emb["embedding"],
+                        top_k=5,
+                    ),
+                )
+            except Exception:
+                if strict:
+                    raise
+                logger.debug("Search in %s failed", collection, exc_info=True)
+                return []
+
+        # Capture the assembled context and endpoint name mapping as one decision.
+        # Recomputing either after graph writes could expose the proposal itself.
+        with tracer.start_as_current_span("proposal_processor.context_search"):
+            all_matches = []
+            with ThreadPoolExecutor(
+                max_workers=len(SEARCHABLE_COLLECTIONS)
+            ) as executor:
+                futures = [
+                    executor.submit(search, collection)
+                    for collection in SEARCHABLE_COLLECTIONS
+                ]
+                for future in as_completed(futures):
+                    all_matches.extend(future.result())
+            match_uuids = [match["uuid"] for match in all_matches]
+            nodes = (
+                {node["uuid"]: node for node in self._hcg.get_nodes_batch(match_uuids)}
+                if match_uuids
+                else {}
+            )
+            for match in all_matches:
+                node = nodes.get(match["uuid"])
+                if node:
+                    relevant_context.append(self._context_entry(node, match))
+                    if node.get("name"):
+                        if node["name"] in names:
+                            logger.warning(
+                                "Name collision in proposal context; using latest match"
+                            )
+                        names[node["name"]] = match["uuid"]
+            relevant_context.sort(key=lambda item: item.get("score", float("inf")))
+        return {
+            "relevant_context": relevant_context[:10],
+            "names": names,
+            "inspection": {
+                "searched": True,
+                "candidate_count": len(all_matches),
+                "distinct_candidate_count": len(set(match_uuids)),
+                "resolved_candidate_count": len(nodes),
+                "returned_count": len(relevant_context[:10]),
+            },
+        }
+
+    @staticmethod
+    def _context_entry(node: dict, match: dict) -> dict:
+        return {
+            "node_uuid": match["uuid"],
+            "name": node.get("name", ""),
+            "type": node.get("type", ""),
+            "properties": node.get("properties", {}),
+            "score": match["score"],
+        }
+
+    def _realm_roots(self, *, strict: bool) -> dict:
+        # Realm roots are resolved by name, never from a type catalog that omits
+        # roots without children. A missing root is a real unparked decision.
+        try:
+            return {
+                name: node["uuid"]
+                for name, node in self._hcg.find_nodes_by_names(
+                    ["entity", "concept", "process"]
+                ).items()
+            }
+        except Exception:
+            if strict:
+                raise
+            logger.exception(
+                "ingest: failed to resolve realm roots; nodes will be created unparked"
+            )
+            return {}
+
+    def _resolve_node(
+        self,
+        proposed: dict,
+        pending: dict[str, list[dict]],
+        roots: dict,
+        *,
+        strict: bool,
+    ) -> dict:
+        name = proposed.get("name", "")
+        if not isinstance(name, str) or not name.strip():
+            return {"action": "skip"}
+        name = name.strip()
+        node_type = _realm_for(proposed.get("type"))
+        collection = _collection_for(node_type)
+        embedding = proposed.get("embedding")
+        inspection: dict[str, Any] = {
+            "collection": collection,
+            "embedding_present": bool(embedding),
+        }
+
+        # Before Milvus flush, semantic siblings can only be found in this
+        # proposal's pending embeddings. Embedding-less names remain distinct.
+        if embedding:
+            best_uuid = None
+            best_dist = ENTITY_MATCH_THRESHOLD
+            siblings = pending.get(collection, [])
+            inspection.update(
+                pending_count=len(siblings),
+                cutoff=ENTITY_MATCH_THRESHOLD,
+                distance_measure="squared_l2",
+            )
+            for sibling in siblings:
+                distance = _squared_l2_distance(embedding, sibling["embedding"])
+                if distance < best_dist:
+                    best_dist = distance
+                    best_uuid = sibling["uuid"]
+            if best_uuid is not None:
+                return {
+                    "action": "reuse",
+                    "uuid": best_uuid,
+                    "name": name,
+                    "context": None,
+                    "inspection": {
+                        **inspection,
+                        "selected_uuid": best_uuid,
+                        "distance": best_dist,
+                        "candidate_count": len(siblings),
+                    },
+                }
+            try:
+                existing = self._milvus.search_similar(
+                    node_type=collection, query_embedding=embedding, top_k=1
+                )
+                inspection.update(
+                    stored_count=len(existing),
+                    candidate_count=len(siblings) + len(existing),
+                )
+                if existing:
+                    inspection.update(
+                        nearest_uuid=existing[0]["uuid"], distance=existing[0]["score"]
+                    )
+                if existing and existing[0]["score"] < ENTITY_MATCH_THRESHOLD:
+                    node = self._hcg.get_node(existing[0]["uuid"])
+                    if node:
+                        return {
+                            "action": "reuse",
+                            "uuid": existing[0]["uuid"],
+                            "name": name,
+                            "context": self._context_entry(node, existing[0]),
+                            "inspection": {
+                                **inspection,
+                                "selected_uuid": existing[0]["uuid"],
+                            },
+                        }
+            except Exception:
+                if strict:
+                    raise
+                logger.debug("Entity match search failed", exc_info=True)
+        return {
+            "action": "create",
+            "name": name,
+            "type": node_type,
+            "collection": collection,
+            "uuid": str(uuid4()) if strict else None,
+            "root": roots.get(node_type),
+            "root_edge_uuid": str(uuid4()) if strict else None,
+            "inspection": inspection,
+        }
+
+    def _create_node(
+        self,
+        proposal: dict,
+        proposed: dict,
+        decision: dict,
+        attempt: _ProcessingAttempt | None,
+        step: str,
+    ) -> dict:
+        node_props = {
+            "raw_text": proposal.get("raw_text", ""),
+            **(proposed.get("properties") or {}),
+            "hermes_type_hint": proposed.get("type"),
+        }
+        for property_name in _BINDING_PROPERTIES:
+            node_props.pop(property_name, None)
+        derivation = "observed"
+        allocated = decision["uuid"]
+        extra: dict[str, Any] = {}
+        if attempt is not None:
+            # HCG stores custom properties alongside structural node fields.
+            # Keep an untrusted claim from replacing the allocated identity or
+            # turning an intended content node into a reified edge.
+            for property_name in _RESERVED_EDGE_KEYS | {"name"}:
+                node_props.pop(property_name, None)
+            derivation, provenance = _claim_provenance(proposal)
+            node_props.update(provenance)
+            node_props.update(attempt.marker(step))
+            extra["uuid"] = allocated
+            # If the graph commit landed but the receipt did not, leave its
+            # created timestamp and subsequently refined properties untouched.
+            existing = self._hcg.get_node(allocated)
+            if existing is not None:
+                if not attempt.verifies(existing, step):
+                    raise ProposalProcessingError(
+                        "allocated proposal node identity is occupied"
+                    )
+                return {"uuid": allocated}
+        try:
+            node_uuid = self._hcg.add_node(
+                name=decision["name"],
+                node_type=decision["type"],
+                source=proposal.get("source_service", "hermes"),
+                derivation=derivation,
+                confidence=proposal.get("confidence", 0.7),
+                properties=node_props,
+                **extra,
+            )
+        except Exception as error:
+            if attempt is not None and not (
+                isinstance(error, ValueError)
+                and str(error).startswith("Node validation failed:")
+            ):
+                raise
+            logger.warning("Proposal node rejected: %s", type(error).__name__)
+            return {"uuid": None}
+        if attempt is not None:
+            if node_uuid != allocated:
+                raise ProposalProcessingError("proposal node allocation changed")
+            retained = self._hcg.get_node(allocated)
+            if retained is None or not attempt.verifies(retained, step):
+                raise ProposalProcessingError("proposal node write was not verified")
+        return {"uuid": node_uuid}
+
+    def _park_node(self, node_uuid: str, decision: dict, *, strict: bool) -> dict:
+        root = decision["root"]
+        if root is None:
+            logger.warning(
+                "ingest: realm %r has no catalog uuid; node left unparked",
+                decision["type"],
+            )
+            return {"edge_uuid": None}
+        extra = (
+            {"edge_uuid": decision["root_edge_uuid"], "strict_initial": True}
+            if strict
+            else {}
+        )
+        edge_uuid = placement.attach(
+            node_uuid,
+            root,
+            hcg=self._hcg,
+            children_of={},
+            placed_by="root_fallback",
+            **extra,
+        )
+        if strict and not edge_uuid:
+            raise ProposalProcessingError(
+                "proposal node realm placement was not verified"
+            )
+        return {"edge_uuid": edge_uuid}
+
+    def _edge_names(
+        self, proposed_edges: list[dict], names: dict, *, strict: bool
+    ) -> dict:
+        unresolved = {
+            name
+            for edge in proposed_edges
+            if edge.get("relation", "RELATED_TO") != _DEFERRED_TYPING_RELATION
+            for name in (edge.get("source_name"), edge.get("target_name"))
+            if name and name not in names
+        }
+        if not unresolved:
+            return {}
+        try:
+            return {
+                name: node["uuid"]
+                for name, node in self._hcg.find_nodes_by_names(
+                    list(unresolved)
+                ).items()
+                if node and node.get("uuid")
+            }
+        except Exception:
+            if strict:
+                raise
+            logger.debug("Batch name resolution failed", exc_info=True)
+            return {}
+
+    def _resolve_edge(self, edge: dict, names: dict, *, strict: bool) -> dict:
+        relation = edge.get("relation", "RELATED_TO")
+        # Only the placement module defines upward IS_A links at ingestion.
+        if relation == _DEFERRED_TYPING_RELATION:
+            return {"action": "deferred_typing"}
+        if not isinstance(relation, str) or not relation.strip():
+            return {"action": "unresolved"}
+        source = names.get(edge.get("source_name"))
+        target = names.get(edge.get("target_name"))
+        if not source or not target:
+            return {"action": "unresolved"}
+        edge_uuid = None
+        if strict:
+            # HCG reifies one edge per source/target/relation. Allocate its
+            # identity before mutation, or retain the existing identity.
+            matches = [
+                candidate
+                for candidate in self._hcg.query_edges_from(source)
+                if candidate.get("target") == target
+                and candidate.get("relation") == relation
+            ]
+            if len(matches) > 1:
+                raise ProposalProcessingError(
+                    "ambiguous existing proposal edge identity"
+                )
+            if matches:
+                edge_uuid = matches[0].get("id")
+                if not edge_uuid:
+                    raise ProposalProcessingError(
+                        "existing proposal edge lacks identity"
+                    )
+            else:
+                edge_uuid = str(uuid4())
+        return {
+            "action": "write",
+            "source": source,
+            "target": target,
+            "relation": relation,
+            "uuid": edge_uuid,
+        }
+
+    def _write_edge(
+        self,
+        proposal: dict,
+        edge: dict,
+        decision: dict,
+        attempt: _ProcessingAttempt | None,
+        step: str,
+    ) -> dict:
+        properties = dict(edge.get("properties") or {})
+        properties["confidence"] = edge.get("confidence", 0.5)
+        for key in _RESERVED_EDGE_KEYS:
+            properties.pop(key, None)
+        allocated = decision["uuid"]
+        extra: dict[str, Any] = {}
+        if attempt is not None:
+            derivation, provenance = _claim_provenance(proposal)
+            properties.update(provenance)
+            properties.update(
+                {
+                    **attempt.marker(step),
+                    "source_service": proposal.get("source_service", "hermes"),
+                    "derivation": derivation,
+                }
+            )
+            extra["edge_uuid"] = allocated
+            existing = self._hcg.get_edge(allocated)
+            if existing is not None:
+                if not self._edge_matches(existing, decision):
+                    raise ProposalProcessingError(
+                        "allocated proposal edge identity is occupied"
+                    )
+                if attempt.verifies(existing, step):
+                    return {"uuid": allocated}
+        try:
+            edge_uuid = self._hcg.add_edge(
+                source_uuid=decision["source"],
+                target_uuid=decision["target"],
+                relation=decision["relation"],
+                bidirectional=edge.get("bidirectional", False),
+                properties=properties,
+                **extra,
+            )
+        except Exception as error:
+            if attempt is not None and not (
+                isinstance(error, ValueError)
+                and str(error).startswith("Edge validation failed:")
+            ):
+                raise
+            logger.warning("Proposal edge rejected: %s", type(error).__name__)
+            return {"uuid": None}
+        if attempt is not None:
+            if edge_uuid != allocated:
+                raise ProposalProcessingError("proposal edge resolution changed")
+            retained = self._hcg.get_edge(allocated)
+            if (
+                not retained
+                or not self._edge_matches(retained, decision)
+                or not attempt.verifies(retained, step)
+            ):
+                raise ProposalProcessingError("proposal edge write was not verified")
+        return {"uuid": edge_uuid}
+
+    @staticmethod
+    def _edge_matches(edge: dict, decision: dict) -> bool:
+        return all(
+            edge.get(key) == decision[key] for key in ("source", "target", "relation")
+        )
+
+    def _flush_embeddings(self, collection: str, batch: list[dict]) -> dict:
+        self._milvus.batch_upsert_embeddings(node_type=collection, embeddings=batch)
+        return {"persisted": True}
+
+    def _process(self, proposal: dict, attempt: _ProcessingAttempt | None) -> dict:
+        stored_ids: list[str] = []
+        stored_edge_ids: list[str] = []
+        resolved_mentions: list[dict[str, Any]] = []
+        pending: dict[str, list[dict]] = {}
+        strict = attempt is not None
 
         with tracer.start_as_current_span(
             "proposal_processor.process",
             attributes={"proposal.id": proposal.get("proposal_id", "")},
         ):
-            # 1. Search for relevant existing context using document embedding
-            doc_emb = proposal.get("document_embedding")
-            if doc_emb and doc_emb.get("embedding"):
-                with tracer.start_as_current_span("proposal_processor.context_search"):
-
-                    def _search_collection(
-                        coll: str,
-                    ) -> tuple[str, list[dict[str, Any]]]:
-                        try:
-                            return coll, self._milvus.search_similar(
-                                node_type=coll,
-                                query_embedding=doc_emb["embedding"],
-                                top_k=5,
-                            )
-                        except Exception as e:
-                            logger.debug(f"Search in {coll} failed: {e}")
-                            return coll, []
-
-                    all_matches = []
-                    with ThreadPoolExecutor(
-                        max_workers=len(SEARCHABLE_COLLECTIONS)
-                    ) as executor:
-                        futures = {
-                            executor.submit(_search_collection, c): c
-                            for c in SEARCHABLE_COLLECTIONS
-                        }
-                        for future in as_completed(futures):
-                            _coll, matches = future.result()
-                            all_matches.extend(matches)
-
-                    match_uuids = [m["uuid"] for m in all_matches]
-                    nodes_by_uuid = {}
-                    if match_uuids:
-                        batch_nodes = self._hcg.get_nodes_batch(match_uuids)
-                        nodes_by_uuid = {n["uuid"]: n for n in batch_nodes}
-
-                    for match in all_matches:
-                        node = nodes_by_uuid.get(match["uuid"])
-                        if node:
-                            relevant_context.append(
-                                {
-                                    "node_uuid": match["uuid"],
-                                    "name": node.get("name", ""),
-                                    "type": node.get("type", ""),
-                                    "properties": node.get("properties", {}),
-                                    "score": match["score"],
-                                }
-                            )
-                            if node.get("name"):
-                                if node["name"] in name_to_uuid:
-                                    logger.warning(
-                                        "Name collision in context: '%s' already mapped "
-                                        "to %s, overwriting with %s",
-                                        node["name"],
-                                        name_to_uuid[node["name"]],
-                                        match["uuid"],
-                                    )
-                                name_to_uuid[node["name"]] = match["uuid"]
-
-                    relevant_context.sort(key=lambda x: x.get("score", float("inf")))
-                    relevant_context = relevant_context[:10]
-
-            # 2. Ingest proposed nodes
-            # Resolve the seeded realm roots (entity/concept/process) BY NODE
-            # NAME so each new instance is parked under its realm with an IS_A
-            # edge -- the same act as stamping its realm `type`. Resolve by name,
-            # NOT via the positional type catalog (get_all_type_definitions):
-            # that catalog omits a realm root until something already IS_A's it,
-            # so on a cold/quiet graph every fresh instance was stranded unparked
-            # while its `type` stamp still landed -- the two halves of "put it in
-            # the realm pool" came apart (regression from the positional-type
-            # layer). Fail-soft: if the lookup fails, proceed with an empty map
-            # -- nodes are created but left unparked (the reconcile loop re-parks).
-            try:
-                uuid_by_name = {
-                    name: node["uuid"]
-                    for name, node in self._hcg.find_nodes_by_names(
-                        ["entity", "concept", "process"]
-                    ).items()
-                }
-            except Exception:
-                logger.exception(
-                    "ingest: failed to resolve realm roots by name; nodes will "
-                    "be created unparked and re-parked by the reconcile loop"
-                )
-                uuid_by_name = {}
+            context = _step(
+                attempt,
+                "context",
+                lambda: self._initial_context(proposal, strict=strict),
+            )
+            relevant_context = list(context["relevant_context"])
+            names = dict(context["names"])
+            roots = _step(
+                attempt, "realm_roots", lambda: self._realm_roots(strict=strict)
+            )
 
             with tracer.start_as_current_span("proposal_processor.ingest_nodes"):
-                for proposed in proposal.get("proposed_nodes", []):
-                    name = proposed.get("name", "").strip()
-                    if not name:
+                for index, proposed in enumerate(proposal.get("proposed_nodes") or []):
+                    key = f"node:{index}"
+                    decision = _step(
+                        attempt,
+                        key,
+                        lambda: self._resolve_node(
+                            proposed, pending, roots, strict=strict
+                        ),
+                    )
+                    if decision["action"] == "skip":
                         continue
-
+                    name = decision["name"]
+                    if decision["action"] == "reuse":
+                        names[name] = decision["uuid"]
+                        resolved_mentions.append(
+                            {
+                                "index": index,
+                                "name": name,
+                                "node_uuid": decision["uuid"],
+                            }
+                        )
+                        match = decision["context"]
+                        if match and not any(
+                            item["node_uuid"] == decision["uuid"]
+                            for item in relevant_context
+                        ):
+                            relevant_context.append(match)
+                        continue
+                    effect = self._graph_step(
+                        attempt,
+                        key + ":write",
+                        lambda: self._create_node(
+                            proposal, proposed, decision, attempt, key
+                        ),
+                    )
+                    node_uuid = effect["uuid"]
+                    if node_uuid is None:
+                        continue
+                    stored_ids.append(node_uuid)
+                    names[name] = node_uuid
+                    resolved_mentions.append(
+                        {"index": index, "name": name, "node_uuid": node_uuid}
+                    )
+                    self._graph_step(
+                        attempt,
+                        key + ":park",
+                        lambda: self._park_node(node_uuid, decision, strict=strict),
+                    )
                     embedding = proposed.get("embedding")
-                    model = proposed.get("model", "unknown")
-
-                    # Realm triage (#505, DESIGN s5): collapse the hermes NER
-                    # ontology type to one of the 3 realms, LLM-free (the NER
-                    # already ran). `node_type` is the realm -- an infra label for
-                    # Milvus collection routing, NOT a membership assertion. Fine
-                    # typing happens later in drainage, which reparents the IS_A edge.
-                    node_type = _realm_for(proposed.get("type"))
-
-                    collection = _collection_for(node_type)
-
-                    # 2a-pre. In-process dedup against siblings created earlier
-                    # in THIS ingest. The Milvus index (2a) is only flushed after
-                    # the node loop (see pending_embeddings, 2d), so the search
-                    # below cannot see a node created moments ago in the same
-                    # batch -- the same entity proposed twice would mint two
-                    # nodes (#148). Identity is embedding-based, never name-based:
-                    # compare this mention's embedding (squared L2) against the
-                    # pending embeddings of nodes already created this ingest and
-                    # reuse the closest sibling below ENTITY_MATCH_THRESHOLD. A
-                    # node with NO embedding carries no meaning signal, so it is
-                    # deliberately not deduped here -- the downstream resolver
-                    # handles that later.
                     if embedding:
-                        best_uuid: str | None = None
-                        best_dist = ENTITY_MATCH_THRESHOLD
-                        # Scope to THIS node's collection only. The persisted
-                        # Milvus dedup (2a) searches node_type=collection, so
-                        # cross-collection merges must not happen here either --
-                        # batch membership must not change whether two nodes
-                        # collapse into one (#151 review).
-                        for pending_node in pending_embeddings.get(collection, []):
-                            dist = _squared_l2_distance(
-                                embedding, pending_node["embedding"]
-                            )
-                            if dist < best_dist:
-                                best_dist = dist
-                                best_uuid = pending_node["uuid"]
-                        if best_uuid is not None:
-                            logger.info(
-                                "Entity '%s' matches a sibling created earlier in "
-                                "this ingest (%s, L2=%.3f); reusing, skipping "
-                                "creation",
-                                name,
-                                best_uuid,
-                                best_dist,
-                            )
-                            name_to_uuid[name] = best_uuid
-                            continue
-
-                    # 2a. Search for existing node with similar embedding
-                    if embedding:
-                        try:
-                            existing = self._milvus.search_similar(
-                                node_type=collection,
-                                query_embedding=embedding,
-                                top_k=1,
-                            )
-                            if (
-                                existing
-                                and existing[0]["score"] < ENTITY_MATCH_THRESHOLD
-                            ):
-                                existing_node = self._hcg.get_node(existing[0]["uuid"])
-                                if existing_node:
-                                    logger.info(
-                                        f"Entity '{name}' matches existing node "
-                                        f"'{existing_node.get('name')}' "
-                                        f"(L2={existing[0]['score']:.3f}), skipping creation"
-                                    )
-                                    name_to_uuid[name] = existing[0]["uuid"]
-                                    if not any(
-                                        c["node_uuid"] == existing[0]["uuid"]
-                                        for c in relevant_context
-                                    ):
-                                        relevant_context.append(
-                                            {
-                                                "node_uuid": existing[0]["uuid"],
-                                                "name": existing_node.get("name", ""),
-                                                "type": existing_node.get("type", ""),
-                                                "properties": existing_node.get(
-                                                    "properties", {}
-                                                ),
-                                                "score": existing[0]["score"],
-                                            }
-                                        )
-                                    continue
-                        except Exception as e:
-                            logger.debug(
-                                f"Entity match search failed for '{name}': {e}"
-                            )
-
-                    # 2b. No match -- create the node
-                    try:
-                        node_props = {
-                            "raw_text": proposal.get("raw_text", ""),
-                            **proposed.get("properties", {}),
-                        }
-                        # Preserve Hermes' initial NER type pick as provenance / a
-                        # weak prior for emergence (#505). The authoritative type is
-                        # read by walking the instance->type IS_A edge, never stored.
-                        node_props["hermes_type_hint"] = proposed.get("type")
-
-                        node_uuid = self._hcg.add_node(
-                            name=name,
-                            node_type=node_type,
-                            source=proposal.get("source_service", "hermes"),
-                            derivation="observed",
-                            confidence=proposal.get("confidence", 0.7),
-                            properties=node_props,
-                        )
-                        stored_ids.append(node_uuid)
-                        name_to_uuid[name] = node_uuid
-                        affected_node_uuids.append(node_uuid)
-                    except Exception as e:
-                        logger.error(f"Failed to create node '{name}': {e}")
-                        continue
-
-                    # 2c. Park the new instance under its realm root via a single
-                    # upward IS_A edge -- membership IS the edge now (#505, DESIGN
-                    # s3/s5). The realm root is resolved BY NAME from the type-def
-                    # catalog (never a `type_<name>` slug). Drainage later reparents
-                    # this edge to the fine type. Every membership write goes through
-                    # `placement` (the consolidation invariant), carrying placed_by.
-                    realm_root_uuid = uuid_by_name.get(node_type)
-                    if realm_root_uuid is not None:
-                        placement.attach(
-                            node_uuid,
-                            realm_root_uuid,
-                            hcg=self._hcg,
-                            children_of={},
-                            placed_by="root_fallback",
-                        )
-                    else:
-                        logger.warning(
-                            "ingest: realm %r has no catalog uuid; node %s left "
-                            "unparked",
-                            node_type,
-                            node_uuid,
-                        )
-
-                    # 2d. Collect embedding for batch upsert
-                    if embedding:
-                        pending_embeddings.setdefault(collection, []).append(
+                        pending.setdefault(decision["collection"], []).append(
                             {
                                 "uuid": node_uuid,
                                 "embedding": embedding,
-                                "model": model,
+                                "model": proposed.get("model", "unknown"),
                             }
                         )
 
-            # 3. Ingest proposed edges
             with tracer.start_as_current_span("proposal_processor.ingest_edges"):
-                stored_edge_ids: list[str] = []
-                dropped_count = 0
-                dropped_typing = 0
                 proposed_edges = proposal.get("proposed_edges") or []
-
-                # Pre-resolve unresolved edge names in batch
-                unresolved_names: set[str] = set()
-                for edge in proposed_edges:
-                    # Skip deferred IS_A typing edges (dropped below): no point
-                    # resolving names only they reference.
-                    if edge.get("relation", "RELATED_TO") == _DEFERRED_TYPING_RELATION:
-                        continue
-                    src_name = edge.get("source_name", "")
-                    tgt_name = edge.get("target_name", "")
-                    if src_name and src_name not in name_to_uuid:
-                        unresolved_names.add(src_name)
-                    if tgt_name and tgt_name not in name_to_uuid:
-                        unresolved_names.add(tgt_name)
-
-                if unresolved_names:
-                    try:
-                        resolved = self._hcg.find_nodes_by_names(list(unresolved_names))
-                        for name, node_data in resolved.items():
-                            if node_data and node_data.get("uuid"):
-                                name_to_uuid[name] = node_data["uuid"]
-                    except Exception as e:
-                        logger.debug("Batch name resolution failed: %s", e)
-
-                for edge in proposed_edges:
-                    relation = edge.get("relation", "RELATED_TO")
-                    # #217: defer specific typing to emergence -- never create an
-                    # IS_A edge at ingest (the realm-park already provides the one
-                    # upward IS_A to the realm root). Emergence is the sole typer.
-                    if relation == _DEFERRED_TYPING_RELATION:
+                names.update(
+                    _step(
+                        attempt,
+                        "edge_names",
+                        lambda: self._edge_names(proposed_edges, names, strict=strict),
+                    )
+                )
+                dropped_unresolved = dropped_typing = 0
+                for index, edge in enumerate(proposed_edges):
+                    key = f"edge:{index}"
+                    decision = _step(
+                        attempt,
+                        key,
+                        lambda: self._resolve_edge(edge, names, strict=strict),
+                    )
+                    if decision["action"] == "deferred_typing":
                         dropped_typing += 1
                         continue
-
-                    src_name = edge.get("source_name", "")
-                    tgt_name = edge.get("target_name", "")
-                    src_uuid = name_to_uuid.get(src_name)
-                    tgt_uuid = name_to_uuid.get(tgt_name)
-
-                    if not src_uuid or not tgt_uuid:
-                        dropped_count += 1
-                        # Do not log entity names: source/target names are derived
-                        # from arbitrary ingested documents (potential PII). Key the
-                        # diagnostic on the proposal id, the relation type, and which
-                        # endpoint failed to resolve.
-                        logger.debug(
-                            "Dropping edge in proposal %s: relation=%s "
-                            "unresolved src=%s tgt=%s",
-                            proposal.get("proposal_id", ""),
-                            relation,
-                            not src_uuid,
-                            not tgt_uuid,
-                        )
+                    if decision["action"] == "unresolved":
+                        dropped_unresolved += 1
                         continue
-
-                    bidirectional = edge.get("bidirectional", False)
-                    properties = dict(edge.get("properties") or {})
-                    properties["confidence"] = edge.get("confidence", 0.5)
-                    # Strip reserved keys so untrusted input cannot overwrite them
-                    for key in _RESERVED_EDGE_KEYS:
-                        properties.pop(key, None)
-
-                    try:
-                        edge_uuid = self._hcg.add_edge(
-                            source_uuid=src_uuid,
-                            target_uuid=tgt_uuid,
-                            relation=relation,
-                            bidirectional=bidirectional,
-                            properties=properties,
-                        )
-                        stored_edge_ids.append(edge_uuid)
-                    except Exception as e:
-                        logger.error(
-                            "Failed to create edge %s -[%s]-> %s: %s",
-                            src_name,
-                            relation,
-                            tgt_name,
-                            e,
-                        )
+                    effect = self._graph_step(
+                        attempt,
+                        key + ":write",
+                        lambda: self._write_edge(
+                            proposal, edge, decision, attempt, key
+                        ),
+                    )
+                    edge_uuid = effect["uuid"]
+                    if edge_uuid is None:
                         continue
-
-                    # Collect edge embedding for batch upsert
+                    stored_edge_ids.append(edge_uuid)
                     embedding = edge.get("embedding")
-                    model = edge.get("model", "unknown")
                     if embedding:
-                        pending_embeddings.setdefault("Edge", []).append(
+                        pending.setdefault("Edge", []).append(
                             {
                                 "uuid": edge_uuid,
                                 "embedding": embedding,
-                                "model": model,
+                                "model": edge.get("model", "unknown"),
                             }
                         )
-
-                # Only emit at INFO when something dropped (the signal we care
-                # about); the all-resolved case is already covered by the
-                # per-proposal summary logged in the API layer.
-                if dropped_count or dropped_typing:
-                    # received = created + dropped_unresolved + dropped_typing +
-                    # errored (every proposed edge takes exactly one of those
-                    # paths), so surface the errored term too — otherwise the
-                    # counts don't reconcile when an edge resolves but add_edge
-                    # raises. dropped_typing counts IS_A edges deferred to
-                    # emergence (#217).
-                    errored_count = (
-                        len(proposed_edges)
-                        - dropped_count
-                        - dropped_typing
-                        - len(stored_edge_ids)
-                    )
+                if dropped_unresolved or dropped_typing:
                     logger.info(
                         "Edge ingestion for proposal %s: received=%d created=%d "
                         "dropped_unresolved=%d dropped_typing=%d errored=%d",
                         proposal.get("proposal_id", ""),
                         len(proposed_edges),
                         len(stored_edge_ids),
-                        dropped_count,
+                        dropped_unresolved,
                         dropped_typing,
-                        errored_count,
+                        len(proposed_edges)
+                        - dropped_unresolved
+                        - dropped_typing
+                        - len(stored_edge_ids),
                     )
 
-            # Flush all pending embeddings in batch.
-            #
-            # A failed Milvus write must NOT be silently swallowed: when it is,
-            # ingestion reports success while the hcg_*_embeddings collections
-            # stay empty, starving the type classifier and emergent type
-            # discovery. We attempt every collection (so one bad collection
-            # does not mask the others), collect any failures, and raise so the
-            # caller sees the error instead of a false success.
-            embedding_failures: dict[str, str] = {}
-            for collection_type, batch in pending_embeddings.items():
+            failures = {}
+            for collection, batch in pending.items():
                 if batch:
                     try:
-                        self._milvus.batch_upsert_embeddings(
-                            node_type=collection_type, embeddings=batch
+                        _step(
+                            attempt,
+                            f"embedding:{collection}",
+                            lambda: self._flush_embeddings(collection, batch),
                         )
-                    except Exception as e:
+                    except Exception as error:
                         logger.error(
                             "Batch embedding upsert failed for %s: %s",
-                            collection_type,
-                            e,
+                            collection,
+                            error,
                         )
-                        embedding_failures[collection_type] = str(e)
-
-            if embedding_failures:
-                # The Neo4j nodes/edges (steps 2-3) already committed, but their
-                # embeddings did not land in Milvus. Orphaned nodes are invisible
-                # to the dedup search (search_similar), so a retry would re-create
-                # duplicates -- and no batch event is emitted for writes that
-                # half-landed. Data is wipeable down to the type baseline, so
-                # best-effort roll the partial graph writes back; a retry then
-                # re-creates cleanly. (Centroid drift is left as-is: regenerable.)
-                rolled_back = 0
-                for uuid in stored_ids:
-                    try:
-                        # delete_node also removes edge-nodes touching this node.
-                        self._hcg.delete_node(uuid)
-                        rolled_back += 1
-                    except Exception:
-                        logger.exception(
-                            "Rollback: failed to delete node %s after "
-                            "embedding-persistence failure",
-                            uuid,
-                        )
-                # Edges are reified as Node entities. Deleting stored_ids drops the
-                # edges touching them, but an edge added this batch between two
-                # PRE-EXISTING nodes must be deleted by its own uuid too, or it
-                # survives the rollback (gemini asked to roll back stored_edge_ids).
-                for edge_uuid in stored_edge_ids:
-                    try:
-                        self._hcg.delete_node(edge_uuid)
-                        rolled_back += 1
-                    except Exception:
-                        logger.exception(
-                            "Rollback: failed to delete edge %s after "
-                            "embedding-persistence failure",
-                            edge_uuid,
-                        )
-                logger.critical(
-                    "Embedding persistence failed for %s; rolled back %d/%d graph "
-                    "node(s)+edge(s) so the batch is cleanly retryable.",
-                    sorted(embedding_failures),
-                    rolled_back,
-                    len(stored_ids) + len(stored_edge_ids),
-                )
+                        failures[collection] = str(error)
+            if failures:
+                if attempt is None:
+                    # Legacy direct callers have no durable resolutions to replay.
+                    # Preserve their historical rollback behavior.
+                    self._rollback(stored_ids, stored_edge_ids)
                 raise EmbeddingPersistenceError(
                     "Failed to persist embeddings to Milvus for "
-                    f"{sorted(embedding_failures)}; ingestion did not complete and "
-                    "the partially-written graph nodes were rolled back.",
-                    failures=embedding_failures,
+                    f"{sorted(failures)}; ingestion did not complete",
+                    failures=failures,
                 )
 
-            # Write type snapshot BEFORE publishing event so subscribers
-            # see up-to-date data when they react to the event.
-            if new_types or updated_types:
-                self._write_type_snapshot()
-
-            # Publish batch event summarising what changed.
-            if stored_ids or stored_edge_ids or new_types or updated_types:
-                self._publish_batch_event(
-                    stored_node_ids=stored_ids,
-                    stored_edge_ids=stored_edge_ids,
-                    new_types=new_types,
-                    updated_types=updated_types,
-                    affected_node_uuids=affected_node_uuids,
-                )
-
-            return {
+            result = {
                 "stored_node_ids": stored_ids,
                 "stored_edge_ids": stored_edge_ids,
                 "relevant_context": relevant_context,
             }
+            if attempt is not None:
+                result["resolved_mentions"] = resolved_mentions
+                if attempt.check is not None:
+                    attempt.check()
+                result = attempt.store.complete(attempt.processing_id, result)
+                self._notify_completed(attempt.store, attempt.processing_id, result)
+            elif stored_ids or stored_edge_ids:
+                self._publish_batch_event(
+                    stored_ids, stored_edge_ids, [], [], stored_ids
+                )
+            return result
+
+    def _rollback(self, stored_ids: list[str], stored_edge_ids: list[str]) -> None:
+        for uuid in (*stored_ids, *stored_edge_ids):
+            try:
+                self._hcg.delete_node(uuid)
+            except Exception:
+                logger.exception("Rollback: failed to delete graph object %s", uuid)

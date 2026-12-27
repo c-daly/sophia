@@ -22,14 +22,15 @@ Python: `>=3.12`. Package manager: **Poetry**.
 Key upstream dependency: `logos-foundry` (provides `logos_config`, `logos_hcg`,
 `logos_test_utils`, `logos_tools`).
 
-Optional: `poetry install --with ml` for PyTorch/JEPA features.
+Optional: `poetry install --with ml` for CPU Torchvision/JEPA features. The
+GPU runtime uses the separate lock in `deployment/ml`.
 
 ## Key Commands
 
 ```bash
 # Install
 poetry install                         # core deps
-poetry install --with ml               # + PyTorch/JEPA
+poetry install --with ml               # + CPU Torchvision/JEPA
 
 # Test
 ./scripts/run_tests.sh unit            # unit tests (no services)

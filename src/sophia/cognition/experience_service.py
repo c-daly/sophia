@@ -1,0 +1,210 @@
+"""Application-facing experience admission and lifespan ownership."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Callable
+from typing import Any, TypeVar
+
+import torch
+from neo4j import ManagedTransaction
+from opentelemetry import trace
+from opentelemetry.trace import StatusCode
+
+from sophia.cognition.continuing_memory import ContinuingMemory
+from sophia.cognition.experience import (
+    AdmissionReceipt,
+    DecodedExperience,
+    Experience,
+    ExperienceDecoder,
+    ExperienceEncoder,
+    RecalledOccurrence,
+)
+from sophia.cognition.experience_store import (
+    CorruptExperienceStore,
+    JournalReadRecord,
+    Neo4jExperienceStore,
+    OwnershipError,
+)
+from sophia.operational_inspection import OperationalInspectionRecorder
+
+logger = logging.getLogger(__name__)
+tracer = trace.get_tracer(__name__)
+_T = TypeVar("_T")
+
+
+class ExperienceCoordinator:
+    """Coordinate the typed experience path through encoder, owner and decoder."""
+
+    def __init__(
+        self,
+        memory: ContinuingMemory,
+        encoder: ExperienceEncoder,
+        decoder: ExperienceDecoder,
+    ) -> None:
+        self._memory = memory
+        self._encoder = encoder
+        self._decoder = decoder
+
+    @property
+    def life_id(self) -> str:
+        return self._memory.life_id
+
+    @property
+    def available(self) -> bool:
+        return self._memory.available
+
+    def ensure_ready(self) -> None:
+        self._memory.ensure_ready()
+
+    def run_owned_transaction(
+        self, operation: Callable[[ManagedTransaction], _T]
+    ) -> _T:
+        return self._memory.run_owned_transaction(operation)
+
+    def admit(
+        self, experience: Experience, cues: torch.Tensor | None = None
+    ) -> AdmissionReceipt:
+        with tracer.start_as_current_span(
+            "sophia.memory.admit",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            span.set_attribute("logos.event_id", experience.event_id)
+            span.set_attribute("logos.request_id", experience.request_id[:128])
+            try:
+                return self._memory.admit(self._encoder.encode(experience, cues))
+            except Exception as error:
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                raise
+
+    def recall(self, cues: torch.Tensor) -> tuple[DecodedExperience, ...]:
+        with tracer.start_as_current_span(
+            "sophia.memory.recall",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            try:
+                occurrences = self._memory.recall(cues)
+            except Exception as error:
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                raise
+            span.set_attribute("memory.recalled_count", len(occurrences))
+        with tracer.start_as_current_span(
+            "sophia.memory.decode",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            try:
+                return tuple(self._decoder.decode(item) for item in occurrences)
+            except Exception as error:
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                raise
+
+    def readback(self, receipt: AdmissionReceipt) -> DecodedExperience:
+        """Decode the actual retained occurrence addressed by a durable receipt."""
+        return self._decoder.decode(self._memory.readback(receipt))
+
+    def read_committed_occurrence(
+        self, entry: JournalReadRecord
+    ) -> tuple[Experience, AdmissionReceipt]:
+        """Verify journal identity and actual retained material in the active life."""
+        if entry.receipt is None or entry.payload is None:
+            raise CorruptExperienceStore("required occurrence is not committed")
+        try:
+            receipt = AdmissionReceipt.model_validate_json(entry.receipt)
+            journal_experience = Experience.from_wire_text(
+                json.loads(entry.payload)["experience"]
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise CorruptExperienceStore(
+                "invalid retained experience record"
+            ) from error
+        if (receipt.life_id, receipt.event_id, receipt.sequence) != (
+            self.life_id,
+            entry.event_id,
+            entry.sequence,
+        ):
+            raise CorruptExperienceStore("retained receipt identity disagrees")
+        decoded = self.readback(receipt)
+        if decoded.experience != journal_experience:
+            raise CorruptExperienceStore("retained experience disagrees with journal")
+        return decoded.experience, receipt
+
+    def readback_with_vectors(
+        self, receipt: AdmissionReceipt
+    ) -> tuple[DecodedExperience, RecalledOccurrence]:
+        """Decode the same verified retained occurrence whose vectors are inspected."""
+        retained = self._memory.readback(receipt)
+        return self._decoder.decode(retained), retained
+
+
+class ExperienceService:
+    """Retain and shut down the continuing owner across the service lifespan."""
+
+    def __init__(self, memory: ContinuingMemory) -> None:
+        self._memory = memory
+        self.coordinator = ExperienceCoordinator(
+            memory, ExperienceEncoder(), ExperienceDecoder()
+        )
+        self._closing: asyncio.Task[None] | None = None
+
+    @classmethod
+    async def start(
+        cls,
+        driver: Any,
+        database: str,
+        life_id: str,
+        *,
+        checkpoint_interval: int = 64,
+        inspection: OperationalInspectionRecorder | None = None,
+    ) -> ExperienceService:
+        store = Neo4jExperienceStore(driver, database)
+        # A crashed process leaves a lease until the database clock expires it.
+        # Permit a replacement to restore the same life without manual intervention.
+        deadline = asyncio.get_running_loop().time() + store.lease_seconds + 1
+        while True:
+            opening = asyncio.create_task(
+                asyncio.to_thread(
+                    ContinuingMemory,
+                    store,
+                    life_id,
+                    checkpoint_interval=checkpoint_interval,
+                    inspection=inspection,
+                )
+            )
+            try:
+                memory = await asyncio.shield(opening)
+            except OwnershipError:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise
+                logger.info("Waiting for previous experiential memory writer lease")
+                await asyncio.sleep(min(1.0, remaining))
+            except asyncio.CancelledError:
+                # Do not strand a claimed life if startup is cancelled during restore.
+                try:
+                    memory = await opening
+                    await asyncio.to_thread(memory.close)
+                finally:
+                    raise
+            else:
+                return cls(memory)
+
+    async def _shutdown(self) -> None:
+        await asyncio.to_thread(self._memory.close)
+
+    async def close(self) -> None:
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._shutdown())
+        elif self._closing.done():
+            return
+        try:
+            await asyncio.shield(self._closing)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(self._closing)
+            finally:
+                raise

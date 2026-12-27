@@ -41,7 +41,10 @@ def _default_env_path() -> Path:
     if override:
         return Path(override)
     repo_root = get_repo_root()
-    # Standard location for generated stack env file
+    generated = repo_root / "containers" / ".env.test"
+    if generated.is_file():
+        return generated
+    # Older checkouts kept stack configuration under tests or the repo root.
     candidate = repo_root / "tests" / "e2e" / "stack" / "sophia" / ".env.test"
     if candidate.exists():
         return candidate

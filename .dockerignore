@@ -56,6 +56,14 @@ Thumbs.db
 tmp/
 temp/
 *.tmp
+# Local credentials and qualification evidence must never become image layers.
+.env
+.env.*
+*.log
+.worktrees/
+media_storage/
+test_media_storage/
+vendor/
 
 # Documentation
 *.md

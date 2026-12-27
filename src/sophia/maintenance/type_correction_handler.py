@@ -28,8 +28,8 @@ logger = logging.getLogger(__name__)
 
 _BIG = 100000
 
-# Node ``type`` values that are NOT emergent types (base ontology + plan
-# scaffold). Correction only fires when two members share a *non-base* type.
+# Parent names that are NOT emergent types (base ontology + plan scaffold).
+# Correction only fires when two members share a *non-base* IS_A parent.
 # `_cognition` is the underscore-namespaced cognition realm root (seeder fold
 # 54b49d2); keep the bare `cognition` too for the pre-reseed transition window so
 # the 4th realm root stays protected from correction either way.
@@ -95,32 +95,49 @@ class TypeCorrectionHandler:
         if not anti:
             return
 
-        uuids = {e["source"] for e in anti} | {e["target"] for e in anti}
+        # The node's type field describes its base category. Co-membership in
+        # a refined type comes from the upward IS_A edge. Read those parents
+        # separately from the bounded anti-link scan.
+        endpoints = {edge["source"] for edge in anti} | {
+            edge["target"] for edge in anti
+        }
         try:
-            rows = self._hcg.get_nodes_batch(list(uuids)) or []
+            parent_of = self._hcg.get_unique_is_a_parents(list(endpoints))
+        except Exception:
+            logger.exception("type_correction: membership lookup failed")
+            return
+        parent_ids = {parent_of[uuid] for uuid in endpoints if uuid in parent_of}
+        if not parent_ids:
+            return
+        try:
+            rows = self._hcg.get_nodes_batch(list(parent_ids)) or []
         except Exception:
             logger.exception("type_correction: get_nodes_batch failed")
             return
-        # Co-membership is detected from the `type` slug two members share on a
-        # retype. Membership itself is the instance->type IS_A edge now, not a
-        # `type_uuid` stamp; this detection scan is a read path left unconverted.
-        # TODO #35: read still infers membership from property; convert to IS_A walk
-        type_of: dict[str, str] = {
-            r.get("uuid"): r.get("type") for r in rows if r.get("uuid")
+        parent_names: dict[str, str] = {
+            row["uuid"]: row["name"]
+            for row in rows
+            if row.get("uuid") and row.get("name")
         }
 
         evicted = 0
         for e in anti:
             s, t = e["source"], e["target"]
-            st = type_of.get(s)
+            parent = parent_of.get(s)
+            name = parent_names.get(parent) if parent else None
             # Same emergent type on both ends -> one is a part/product, not a peer.
-            if not st or st != type_of.get(t) or st in _BASE_TYPES:
+            if (
+                not parent
+                or parent != parent_of.get(t)
+                or not name
+                or name in _BASE_TYPES
+            ):
                 continue
             victim = s if e["relation"] in _EVICT_SOURCE else t
-            if self._evict(victim, st, e["relation"]):
+            if self._evict(victim, e, parent, name):
                 evicted += 1
                 # A second anti-link edge to the same victim is now a no-op.
-                type_of[victim] = "entity"
+                parent_of.pop(victim, None)
 
         if evicted:
             logger.info("type_correction: evicted %d part/product member(s)", evicted)
@@ -143,7 +160,9 @@ class TypeCorrectionHandler:
                 logger.exception("type_correction: failed to resolve entity uuid")
         return self._entity_uuid
 
-    def _evict(self, uuid: str, from_type: str, rel: str) -> bool:
+    def _evict(
+        self, uuid: str, edge: dict[str, Any], from_parent: str, from_type: str
+    ) -> bool:
         """Re-point the member's membership edge back to the junk-drawer.
 
         Membership is the instance->type IS_A edge now (B2/B3, DESIGN sec 3), not
@@ -159,6 +178,26 @@ class TypeCorrectionHandler:
             )
             return False
         try:
+            # Revalidate the current membership and the actual relation
+            # before relying on the earlier scan.
+            source, target, rel = edge["source"], edge["target"], edge["relation"]
+            current_parents = self._hcg.get_unique_is_a_parents([source, target])
+            source_edges = self._hcg.query_edges_from(source) or []
+            edge_id = edge.get("id") or edge.get("uuid")
+            if (
+                current_parents.get(source) != from_parent
+                or current_parents.get(target) != from_parent
+                or from_parent == entity_uuid
+                or not edge_id
+                or not any(
+                    (current.get("id") or current.get("uuid")) == edge_id
+                    and current.get("source") == source
+                    and current.get("target") == target
+                    and current.get("relation") == rel
+                    for current in source_edges
+                )
+            ):
+                return False
             placement.reparent(
                 uuid,
                 entity_uuid,
@@ -166,6 +205,9 @@ class TypeCorrectionHandler:
                 children_of={},
                 placed_by="root_fallback",
             )
+            if self._hcg.get_unique_is_a_parents([uuid]).get(uuid) != entity_uuid:
+                logger.warning("type_correction: eviction not observed for %s", uuid)
+                return False
             logger.info(
                 "type_correction: evicted %s from %s (intra-type %s edge)",
                 uuid,

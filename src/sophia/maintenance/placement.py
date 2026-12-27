@@ -131,7 +131,9 @@ def reparent(
     hcg: Any,
     children_of: dict[str, list[str]],
     placed_by: str,
-) -> None:
+    edge_uuid: str | None = None,
+    strict_initial: bool = False,
+) -> str | None:
     """Re-point the top element single upward IS_A edge: +1 edge, -1 edge.
 
     The cost is O(1) in the moved top regardless of subtree size -- nothing below
@@ -142,15 +144,23 @@ def reparent(
     if placed_by not in PLACED_BY_REASONS:
         raise ValueError(f"invalid placed_by: {placed_by!r}")
     if child_uuid == new_parent_uuid:
-        return
+        if strict_initial:
+            raise ValueError("cannot park a node under itself")
+        return None
     if creates_cycle(child_uuid, new_parent_uuid, children_of):
+        if strict_initial:
+            raise ValueError("initial realm placement would create a cycle")
         # Both directions claimed: the two types are too alike to order. Keep the
         # signal as AMBIGUOUS_SUBSUMPTION instead of forcing (or dropping) it.
         record_ambiguous(child_uuid, new_parent_uuid, hcg=hcg)
-        return
-    cur_parent, cur_edge = _current_is_a(child_uuid, hcg=hcg)
+        return None
+    cur_parent, cur_edge = _current_is_a(child_uuid, hcg=hcg, strict=strict_initial)
+    if strict_initial and cur_parent is not None:
+        # A previous attempt or later type refinement already established the
+        # single parent. Reliable ingestion must never move it back to the root.
+        return cur_edge
     if cur_parent == new_parent_uuid:
-        return  # already correct -> true no-op
+        return None  # already correct -> true no-op
     if cur_parent is not None:
         # Drop the stale parent edge by its own id when we have one; fall back to
         # a (source, target, relation) match otherwise. delete_edge(None) would
@@ -169,19 +179,28 @@ def reparent(
             # single-upward-pointer invariant (DESIGN sec 3). Fail safe: keep the
             # old parent rather than create a fork.
             logger.exception("placement: delete stale IS_A failed for %s", child_uuid)
-            return
+            return None
     try:
-        hcg.add_edge(
+        added = hcg.add_edge(
             child_uuid,
             new_parent_uuid,
             "IS_A",
             properties={"placed_by": placed_by},
+            **({"edge_uuid": edge_uuid} if edge_uuid is not None else {}),
         )  # MERGE -> idempotent
+        if strict_initial:
+            parent, persisted = _current_is_a(child_uuid, hcg=hcg, strict=True)
+            if parent != new_parent_uuid or persisted != added:
+                raise RuntimeError("initial realm placement was not persisted")
         children_of.setdefault(new_parent_uuid, [])
         if child_uuid not in children_of[new_parent_uuid]:
             children_of[new_parent_uuid].append(child_uuid)
+        return added if strict_initial else None
     except Exception:
+        if strict_initial:
+            raise
         logger.exception("placement: add IS_A failed for %s", child_uuid)
+        return None
 
 
 def attach(
@@ -191,18 +210,22 @@ def attach(
     hcg: Any,
     children_of: dict[str, list[str]],
     placed_by: str,
-) -> None:
+    edge_uuid: str | None = None,
+    strict_initial: bool = False,
+) -> str | None:
     """Create the first upward IS_A edge for a loose node -- the degenerate
     re-parent with no stale edge to remove. General signature (child may be any
     node): used for entity->type membership (B2) and type->type placement. The
     IS_A EDGE is the membership/typing fact -- there is no ``type_uuid`` property.
     """
-    reparent(
+    return reparent(
         child_uuid,
         parent_uuid,
         hcg=hcg,
         children_of=children_of,
         placed_by=placed_by,
+        edge_uuid=edge_uuid,
+        strict_initial=strict_initial,
     )
 
 
@@ -279,7 +302,9 @@ def record_ambiguous(a_uuid: str, b_uuid: str, *, hcg: Any) -> None:
         )
 
 
-def _current_is_a(child_uuid: str, *, hcg: Any) -> tuple[str | None, str | None]:
+def _current_is_a(
+    child_uuid: str, *, hcg: Any, strict: bool = False
+) -> tuple[str | None, str | None]:
     """Return ``(parent_uuid, edge_id)`` for the single upward IS_A edge of
     ``child_uuid``, or ``(None, None)``. ``edge_id`` may be ``None`` when the
     edge was persisted without an id.
@@ -298,10 +323,17 @@ def _current_is_a(child_uuid: str, *, hcg: Any) -> tuple[str | None, str | None]
                 child_uuid,
                 len(is_a),
             )
+            if strict:
+                raise RuntimeError("node has more than one upward IS_A edge")
         if is_a:
             e = is_a[0]
-            return e.get("target"), (e.get("id") or e.get("uuid"))
+            parent, identity = e.get("target"), (e.get("id") or e.get("uuid"))
+            if strict and (not parent or not identity):
+                raise RuntimeError("incomplete upward IS_A edge")
+            return parent, identity
     except Exception:
+        if strict:
+            raise
         logger.exception("placement: query_edges_from failed for %s", child_uuid)
     return None, None
 

@@ -271,7 +271,8 @@ def main() -> None:
     except Exception as e:
         print(f"\n  Error: {e}")
         print("\n  If using PoC backend, ensure:")
-        print("    - PyTorch is installed: poetry install --with ml")
+        print("    - GPU runtime: poetry --directory deployment/ml install")
+        print("    - CPU runtime: poetry install --with ml")
         print("    - JEPA_WEIGHTS_PATH points to a valid checkpoint")
         print("    - GPU is available (or set JEPA_DEVICE=cpu)")
         sys.exit(1)

@@ -5,6 +5,8 @@ import logging
 from datetime import datetime
 
 import httpx
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from sophia.feedback.queue import FeedbackQueue
 
@@ -49,7 +51,16 @@ class FeedbackWorker:
     async def _process_one(self, client: httpx.AsyncClient) -> None:
         """Process single message from queue."""
         # Run blocking Redis call in thread to avoid blocking event loop
-        message = await asyncio.to_thread(self.queue.dequeue, timeout=1)
+        try:
+            message = await asyncio.to_thread(self.queue.dequeue, timeout=1)
+        except (RedisConnectionError, RedisTimeoutError):
+            logger.warning(
+                "Feedback queue unavailable during dequeue; retrying in one second",
+                exc_info=True,
+            )
+            if self._running:
+                await asyncio.sleep(1)
+            return
         if not message:
             return
 
