@@ -6,6 +6,7 @@ import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from functools import partial
+from threading import Lock
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -119,10 +120,10 @@ from sophia.feedback import (
     StepResult,
 )
 
-# Configure structured logging for sophia
 if TYPE_CHECKING:
     from logos_hcg.sync import HCGMilvusSync
 
+# Configure structured logging for sophia
 logger = setup_logging("sophia")
 
 # Max uuids per Milvus `uuid in [...]` query in the snapshot embedding lookup.
@@ -131,7 +132,7 @@ logger = setup_logging("sophia")
 _SNAPSHOT_EMB_BATCH = 512
 
 
-def _connect_proposal_milvus(config: MilvusConfig) -> "HCGMilvusSync":
+def _connect_graph_milvus(config: MilvusConfig) -> "HCGMilvusSync":
     """Publish a sync client only after connection and collection setup succeed."""
     from logos_hcg.sync import HCGMilvusSync
 
@@ -163,6 +164,84 @@ def _connect_proposal_milvus(config: MilvusConfig) -> "HCGMilvusSync":
             logger.exception("Failed to disconnect partially initialized Milvus client")
         raise
     return sync
+
+
+def _build_maintenance_handlers(
+    config: MaintenanceConfig,
+    hcg: HCGClient,
+    graph_milvus: Callable[[], "HCGMilvusSync"],
+    event_bus: EventBus | None,
+    hermes_url: str,
+) -> dict[str, Callable[..., None]]:
+    """Keep dispatch available while proposal intake and maintenance reconnect."""
+    from sophia.maintenance.emergence_handler import build_emergence_handler
+    from sophia.maintenance.type_correction_handler import build_type_correction_handler
+    from sophia.maintenance.type_rollup_handler import build_type_rollup_handler
+
+    token = get_env_value("SOPHIA_API_TOKEN") or ""
+
+    def handle_type_emergence(
+        type_uuid: str = "", scan: str = "", **kwargs: object
+    ) -> None:
+        if scan != "full" and not type_uuid:
+            logger.warning("type_emergence job missing type_uuid param")
+            return
+        run_one = build_emergence_handler(
+            config=config,
+            hcg=hcg,
+            milvus=graph_milvus(),
+            event_bus=event_bus,
+            hermes_url=hermes_url,
+            token=token,
+        )
+        if scan == "full":
+            _run_full_type_emergence_scan(hcg, run_one)
+        else:
+            run_one(type_uuid)
+
+    def handle_type_rollup() -> None:
+        run_rollup = build_type_rollup_handler(
+            config=config,
+            hcg=hcg,
+            milvus=graph_milvus(),
+            event_bus=event_bus,
+            hermes_url=hermes_url,
+            token=token,
+        )
+        run_rollup()
+
+    def handle_relationship_discovery(
+        node_uuids: list | None = None, **kwargs: object
+    ) -> None:
+        """Adapter: scheduler params -> RelationshipDiscoverer.find_candidates.
+
+        The underlying ``find_candidates`` requires per-node embedding
+        and type info. Embedding lookup infrastructure (e.g.
+        ``HCGMilvusSync.get_node_embedding``) does not exist yet, so
+        this adapter logs and skips until that API is available.
+        """
+        if not node_uuids:
+            logger.warning("relationship_discovery job missing node_uuids")
+            return
+        # TODO: Implement when HCGMilvusSync exposes a
+        # get_node_embedding(uuid) -> {embedding, node_type} method.
+        logger.info(
+            "relationship_discovery: skipping %d node(s) — "
+            "per-node embedding lookup not yet available",
+            len(node_uuids),
+        )
+
+    # Structural correction needs only the graph. Register all adapters before
+    # subscriptions start so an unavailable vector store can never lose a job
+    # through the scheduler's missing-handler path.
+    return {
+        "type_emergence": handle_type_emergence,
+        "relationship_discovery": handle_relationship_discovery,
+        "type_correction": build_type_correction_handler(
+            config=config, hcg=hcg, event_bus=event_bus
+        ),
+        "type_rollup": handle_type_rollup,
+    }
 
 
 def _run_full_type_emergence_scan(
@@ -564,7 +643,18 @@ async def _service_lifespan(
             f"Media ingestion service initialized with storage root: {storage_root}"
         )
 
-    _milvus_sync = None
+    # Scheduler jobs and graph intake run on different worker threads. Publish
+    # one fully initialized client per lifespan, even after a startup outage.
+    milvus_lock = Lock()
+    milvus_sync: HCGMilvusSync | None = None
+
+    def graph_milvus() -> "HCGMilvusSync":
+        nonlocal milvus_sync
+        with milvus_lock:
+            if milvus_sync is None:
+                milvus_sync = _connect_graph_milvus(milvus_config)
+            return milvus_sync
+
     _proposal_processor = None
     if _hcg_client is not None:
         # Initialize EventBus for pub/sub
@@ -600,12 +690,9 @@ async def _service_lifespan(
             ownership_check = experience_service.coordinator.ensure_ready
 
         def build_processor() -> ProposalProcessor:
-            nonlocal _milvus_sync
-            if _milvus_sync is None:
-                _milvus_sync = _connect_proposal_milvus(milvus_config)
             return ProposalProcessor(
                 hcg_client=_hcg_client,
-                milvus_sync=_milvus_sync,
+                milvus_sync=graph_milvus(),
                 event_bus=_event_bus,
                 redis_client=_redis_direct,
                 processing_store=processing_store,
@@ -760,108 +847,17 @@ async def _service_lifespan(
             _maint_redis = redis.from_url(_maint_redis_config.url)
             _maint_queue = MaintenanceQueue(_maint_redis)
 
-            # Register available handlers — adapters bridge scheduler params
-            # to the signatures expected by the underlying detectors.
-            from sophia.maintenance.emergence_handler import build_emergence_handler
-            from sophia.ingestion.relationship_discoverer import RelationshipDiscoverer
-
-            _handlers: dict = {}
-            if _milvus_sync and _hcg_client:
-                _emergence_run = build_emergence_handler(
-                    config=_maintenance_config,
-                    hcg=_hcg_client,
-                    milvus=_milvus_sync,
-                    event_bus=_event_bus,
-                    hermes_url=feedback_config.hermes_url,
-                    token=get_env_value("SOPHIA_API_TOKEN") or "",
+            _handlers = {}
+            if _hcg_client is not None:
+                _handlers = _build_maintenance_handlers(
+                    _maintenance_config,
+                    _hcg_client,
+                    graph_milvus,
+                    _event_bus,
+                    feedback_config.hermes_url,
                 )
-                _relationship_discoverer = RelationshipDiscoverer(
-                    milvus=_milvus_sync, hcg=_hcg_client
-                )
-
-                def _handle_type_emergence(
-                    type_uuid: str = "", scan: str = "", **kwargs: object
-                ) -> None:
-                    """Adapter: scheduler params -> TypeEmergenceDetector.check_type.
-
-                    The scheduler enqueues jobs with ``type_uuid`` (from event
-                    payloads) or ``scan='full'`` (periodic). The underlying
-                    ``check_type`` accepts a type UUID directly.
-                    """
-                    assert _hcg_client is not None  # guarded by outer if
-                    if scan == "full":
-                        # Full scan: check every type definition, isolating
-                        # per-type failures so one bad type can't abort the
-                        # rest of the scan (greptile #149).
-                        _run_full_type_emergence_scan(_hcg_client, _emergence_run)
-                        return
-                    if not type_uuid:
-                        logger.warning("type_emergence job missing type_uuid param")
-                        return
-                    try:
-                        _emergence_run(type_uuid)
-                    except Exception:
-                        logger.exception("type_emergence failed for %r", type_uuid)
-
-                def _handle_relationship_discovery(
-                    node_uuids: list | None = None, **kwargs: object
-                ) -> None:
-                    """Adapter: scheduler params -> RelationshipDiscoverer.find_candidates.
-
-                    The underlying ``find_candidates`` requires per-node embedding
-                    and type info. Embedding lookup infrastructure (e.g.
-                    ``HCGMilvusSync.get_node_embedding``) does not exist yet, so
-                    this adapter logs and skips until that API is available.
-                    """
-                    if not node_uuids:
-                        logger.warning("relationship_discovery job missing node_uuids")
-                        return
-                    # TODO: Implement when HCGMilvusSync exposes a
-                    # get_node_embedding(uuid) -> {embedding, node_type} method.
-                    logger.info(
-                        "relationship_discovery: skipping %d node(s) — "
-                        "per-node embedding lookup not yet available",
-                        len(node_uuids),
-                    )
-
-                from sophia.maintenance.type_rollup_handler import (
-                    build_type_rollup_handler,
-                )
-
-                _rollup_run = build_type_rollup_handler(
-                    config=_maintenance_config,
-                    hcg=_hcg_client,
-                    milvus=_milvus_sync,
-                    event_bus=_event_bus,
-                    hermes_url=feedback_config.hermes_url,
-                    token=get_env_value("SOPHIA_API_TOKEN") or "",
-                )
-
-                from sophia.maintenance.type_correction_handler import (
-                    build_type_correction_handler,
-                )
-
-                # Deterministic structural correction (#504): evict a member that
-                # is a PART/PRODUCT of a same-type peer. Embedding-free, so it
-                # needs no Milvus/Hermes. Runs before type_rollup each cycle.
-                _correction_run = build_type_correction_handler(
-                    config=_maintenance_config,
-                    hcg=_hcg_client,
-                    event_bus=_event_bus,
-                )
-
-                _handlers = {
-                    "type_emergence": _handle_type_emergence,
-                    "relationship_discovery": _handle_relationship_discovery,
-                    "type_correction": _correction_run,
-                    "type_rollup": _rollup_run,
-                }
-
-            if not _handlers:
-                logger.warning(
-                    "Maintenance scheduler started with no handlers "
-                    "(Milvus/HCG unavailable?); all jobs will be skipped"
-                )
+            else:
+                logger.warning("HCG unavailable. Maintenance jobs have no handlers.")
 
             _maintenance_scheduler = MaintenanceScheduler(
                 queue=_maint_queue,
