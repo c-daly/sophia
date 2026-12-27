@@ -1378,7 +1378,8 @@ class HCGClient(LogosHCGClient):
 
         milvus_ok = False
         if milvus_connections is not None and self._milvus_host and self._milvus_port:
-            alias = f"sophia-health-{id(self)}"
+            # Concurrent thread-pool probes must own distinct connection aliases.
+            alias = f"sophia-health-{uuid4().hex}"
             try:
                 milvus_connections.connect(
                     alias=alias,
@@ -1391,7 +1392,7 @@ class HCGClient(LogosHCGClient):
                 logger.warning("Milvus health check failed: %s", exc)
             finally:
                 with suppress(Exception):
-                    milvus_connections.disconnect(alias)
+                    milvus_connections.remove_connection(alias)
         elif self._milvus_host or self._milvus_port:
             logger.debug(
                 "Skipping Milvus health check (pymilvus unavailable: %s)",
