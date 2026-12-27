@@ -6,7 +6,16 @@ import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from functools import partial
-from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Optional,
+)
 
 from dotenv import load_dotenv
 
@@ -111,12 +120,49 @@ from sophia.feedback import (
 )
 
 # Configure structured logging for sophia
+if TYPE_CHECKING:
+    from logos_hcg.sync import HCGMilvusSync
+
 logger = setup_logging("sophia")
 
 # Max uuids per Milvus `uuid in [...]` query in the snapshot embedding lookup.
 # Batching keeps the filter expression well under Milvus's expression-length cap
 # (a single unbatched list of 10k 36-char uuids is ~400 KB and gets rejected).
 _SNAPSHOT_EMB_BATCH = 512
+
+
+def _connect_proposal_milvus(config: MilvusConfig) -> "HCGMilvusSync":
+    """Publish a sync client only after connection and collection setup succeed."""
+    from logos_hcg.sync import HCGMilvusSync
+
+    sync = HCGMilvusSync(
+        milvus_host=config.host,
+        milvus_port=str(config.port),
+    )
+
+    try:
+        sync.connect()
+        # Defer collection creation until the measured width is known unless
+        # the deployment explicitly pins the embedding dimension (logos#542).
+        from logos_config import get_embedding_dim_override
+
+        dimension = get_embedding_dim_override()
+        if dimension is not None:
+            for node_type in ALL_MILVUS_COLLECTIONS:
+                sync.ensure_collection(node_type, dimension)
+        else:
+            logger.info(
+                "LOGOS_EMBEDDING_DIM unset — HCG embedding collections will be "
+                "created lazily at the measured dimension on first write "
+                "(logos#542)."
+            )
+    except Exception:
+        try:
+            sync.disconnect()
+        except Exception:
+            logger.exception("Failed to disconnect partially initialized Milvus client")
+        raise
+    return sync
 
 
 def _run_full_type_emergence_scan(
@@ -518,68 +564,46 @@ async def _service_lifespan(
             f"Media ingestion service initialized with storage root: {storage_root}"
         )
 
-    # Initialize ProposalProcessor (requires HCG client + Milvus)
     _milvus_sync = None
     _proposal_processor = None
-    if _hcg_client:
+    if _hcg_client is not None:
+        # Initialize EventBus for pub/sub
         try:
-            from logos_hcg.sync import HCGMilvusSync
+            import redis
 
-            _milvus_sync = HCGMilvusSync(
-                milvus_host=milvus_config.host,
-                milvus_port=str(milvus_config.port),
-            )
-            _milvus_sync.connect()
-            # Ensure HCG collections exist for proposal processing. Post-logos#542
-            # ensure_collection() requires the embedding dim: pre-create at an
-            # explicit LOGOS_EMBEDDING_DIM when set, otherwise defer to lazy
-            # creation at the *measured* dim on first write (HCGMilvusSync
-            # self-corrects), mirroring infra/init_milvus_collections.py.
-            from logos_config import get_embedding_dim_override
-
-            _dim_override = get_embedding_dim_override()
-            if _dim_override is not None:
-                for _nt in ALL_MILVUS_COLLECTIONS:
-                    _milvus_sync.ensure_collection(_nt, _dim_override)
-            else:
-                logger.info(
-                    "LOGOS_EMBEDDING_DIM unset — HCG embedding collections will be "
-                    "created lazily at the measured dimension on first write "
-                    "(logos#542)."
-                )
-            # Initialize EventBus for pub/sub
+            _redis_config = RedisConfig()
+            _event_bus = EventBus(_redis_config)
             try:
-                import redis
+                _redis_direct = redis.from_url(_redis_config.url)
+            except Exception:
+                _event_bus.close()
+                raise
+            logger.info("EventBus initialized for pub/sub")
+        except Exception as e:
+            logger.warning(f"EventBus unavailable: {e}")
+            _event_bus = None
+            _redis_direct = None
 
-                _redis_config = RedisConfig()
-                _event_bus = EventBus(_redis_config)
-                try:
-                    _redis_direct = redis.from_url(_redis_config.url)
-                except Exception:
-                    _event_bus.close()
-                    raise
-                logger.info("EventBus initialized for pub/sub")
-            except Exception as e:
-                logger.warning(f"EventBus unavailable: {e}")
-                _event_bus = None
-                _redis_direct = None
+        processing_store = None
+        ownership_check = None
+        if experience_service is not None:
+            from sophia.ingestion.proposal_processing_store import (
+                Neo4jProposalProcessingStore,
+            )
 
-            processing_store = None
-            ownership_check = None
-            if experience_service is not None:
-                from sophia.ingestion.proposal_processing_store import (
-                    Neo4jProposalProcessingStore,
-                )
+            processing_store = Neo4jProposalProcessingStore(
+                _hcg_client.driver,
+                experience_service.coordinator.life_id,
+                _hcg_client.database,
+                owned_transaction=experience_service.coordinator.run_owned_transaction,
+            )
+            ownership_check = experience_service.coordinator.ensure_ready
 
-                processing_store = Neo4jProposalProcessingStore(
-                    _hcg_client.driver,
-                    experience_service.coordinator.life_id,
-                    _hcg_client.database,
-                    owned_transaction=experience_service.coordinator.run_owned_transaction,
-                )
-                ownership_check = experience_service.coordinator.ensure_ready
-
-            _proposal_processor = ProposalProcessor(
+        def build_processor() -> ProposalProcessor:
+            nonlocal _milvus_sync
+            if _milvus_sync is None:
+                _milvus_sync = _connect_proposal_milvus(milvus_config)
+            return ProposalProcessor(
                 hcg_client=_hcg_client,
                 milvus_sync=_milvus_sync,
                 event_bus=_event_bus,
@@ -588,10 +612,15 @@ async def _service_lifespan(
                 ownership_check=ownership_check,
                 require_notification=processing_store is not None,
             )
+
+        try:
+            _proposal_processor = build_processor()
             logger.info("ProposalProcessor initialized")
-        except Exception as e:
-            logger.warning(f"ProposalProcessor unavailable (Milvus not ready): {e}")
-            _proposal_processor = None
+        except Exception as error:
+            logger.warning(
+                "Proposal setup unavailable at startup (%s). Graph deliveries will retry.",
+                type(error).__name__,
+            )
 
     if experience_service is not None and _hcg_client is not None:
         from sophia.cognition.conversation_transcript import ConversationTranscript
@@ -693,6 +722,7 @@ async def _service_lifespan(
             AssociationDelivery(experiences, binding_registry, association_plans),
             language_selection,
             followup_selector,
+            processor_factory=build_processor,
         )
 
     # Raw experience admission remains possible when graph processing is unavailable.

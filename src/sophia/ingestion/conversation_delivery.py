@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from uuid import uuid4
 
 from logos_events.language import assistant_output_id, user_observation_id
@@ -360,9 +360,12 @@ class ConversationDeliveryCoordinator:
         associations: AssociationDelivery | None = None,
         language_selection: LanguageSelection | None = None,
         followup_selector: FollowupCommunicationSelector | None = None,
+        *,
+        processor_factory: Callable[[], ProposalProcessor] | None = None,
     ) -> None:
         self._experiences = experiences
         self._processor = processor
+        self._processor_factory = processor_factory
         self._associations = associations
         self._language_selection = language_selection
         self._followup_selector = followup_selector
@@ -472,7 +475,11 @@ class ConversationDeliveryCoordinator:
     ) -> DeliveryOutcome:
         try:
             if self._processor is None:
-                raise RuntimeError("graph processing unavailable")
+                if self._processor_factory is None:
+                    raise RuntimeError("graph processing unavailable")
+                # Direct and queued deliveries share the intake lock. Cache only
+                # a successful initialization so the retained claim can retry.
+                self._processor = self._processor_factory()
             result = self._processor.process(
                 delivery.payload, processing_id=delivery.event_id
             )

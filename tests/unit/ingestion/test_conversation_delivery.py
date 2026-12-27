@@ -214,7 +214,7 @@ def test_followup_is_considered_after_committed_decision_or_original_output(inta
 
 
 @pytest.fixture
-def intake():
+def admission():
     experiences = MagicMock(spec=ExperienceCoordinator)
     experiences.life_id = "life"
     retained = {}
@@ -241,6 +241,12 @@ def intake():
         return receipt
 
     experiences.admit.side_effect = admit
+    return experiences, retained
+
+
+@pytest.fixture
+def intake(admission):
+    experiences, retained = admission
     processor = MagicMock(spec=ProposalProcessor)
     processor.process.return_value = {
         "stored_node_ids": ["owl-uuid"],
@@ -250,6 +256,39 @@ def intake():
         "processing_completed_at": NOW,
     }
     return ConversationDeliveryCoordinator(experiences, processor), retained, processor
+
+
+def test_worker_retries_graph_setup_then_advances_to_next_observation(
+    admission, intake
+):
+    experiences, retained = admission
+    _, _, processor = intake
+    initialize = MagicMock(side_effect=[ConnectionError("Milvus offline"), processor])
+    coordinator = ConversationDeliveryCoordinator(
+        experiences, None, processor_factory=initialize
+    )
+    proposal = proposal_message()
+    later = envelope("later", "observation", {"text": "A later observation"})
+    claims = [Claim(json.dumps(item).encode(), item) for item in (proposal, later)]
+    queue = MagicMock(spec=ProposalQueue)
+    queue.claim.side_effect = [claims[0], claims[0], claims[1]]
+    queue.store_context.return_value = True
+    queue.ack.return_value = True
+    worker = ProposalWorker(queue, coordinator)
+
+    with pytest.raises(ConnectionError, match="Milvus offline"):
+        worker._process_claim()
+    assert "proposal-a" in retained
+    queue.ack.assert_not_called()
+    queue.reject.assert_not_called()
+    processor.process.assert_not_called()
+
+    worker._process_claim()
+    worker._process_claim()
+    assert [call.args[0] for call in queue.ack.call_args_list] == claims
+    assert "later" in retained
+    assert initialize.call_count == 2
+    processor.process.assert_called_once()
 
 
 def test_admits_raw_input_context_and_output_independently(intake):
