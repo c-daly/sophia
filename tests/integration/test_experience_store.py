@@ -1276,7 +1276,6 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
         "_feedback_dispatcher",
         "_feedback_worker",
         "_feedback_worker_task",
-        "_proposal_processor",
         "_proposal_worker",
         "_proposal_worker_task",
         "_maintenance_scheduler",
@@ -1364,7 +1363,9 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
     monkeypatch.setattr(
         milvus,
         "HCGMilvusSync",
-        lambda **kwargs: SimpleNamespace(connect=no_op, ensure_collection=no_op),
+        lambda **kwargs: SimpleNamespace(
+            connect=no_op, ensure_collection=no_op, disconnect=no_op
+        ),
     )
     monkeypatch.setattr(
         api, "EventBus", lambda *args, **kwargs: SimpleNamespace(close=no_op)

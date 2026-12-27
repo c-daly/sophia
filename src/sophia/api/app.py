@@ -6,7 +6,6 @@ import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from functools import partial
-from threading import Lock
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -105,6 +104,7 @@ from sophia.jepa.models import (
 )
 from sophia.storage import MediaStorageService
 from sophia.ingestion import MediaIngestionService
+from sophia.ingestion.graph_startup import GraphNotReady, GraphServices, GraphStartup
 from sophia.ingestion.delivery_errors import ConflictingDelivery, InvalidDelivery
 from sophia.ingestion.proposal_processor import (
     ALL_MILVUS_COLLECTIONS,
@@ -399,7 +399,6 @@ _cwm_persistence: Optional[CWMPersistence] = None
 _feedback_dispatcher: Optional[FeedbackDispatcher] = None
 _feedback_worker: Optional[FeedbackWorker] = None
 _feedback_worker_task: Optional[Any] = None
-_proposal_processor: Optional[ProposalProcessor] = None
 _proposal_worker: Optional[Any] = None
 _proposal_worker_task: Optional[Any] = None
 _maintenance_scheduler: Optional[MaintenanceScheduler] = None
@@ -423,6 +422,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.delivery_coordinator = None
         app.state.cognitive_inspector = None
         app.state.conversation_transcript = None
+        app.state.graph_startup = None
         await asyncio.to_thread(flush_telemetry)
 
 
@@ -462,7 +462,7 @@ async def _service_lifespan(
     global _planner, _executor, _hcg_client, _cwm_g, _cwm_a, _cwm_a_state, _kg
     global _jepa_runner, _media_storage, _media_ingestion, _cwm_persistence
     global _feedback_dispatcher, _feedback_worker, _feedback_worker_task
-    global _proposal_processor, _proposal_worker, _proposal_worker_task
+    global _proposal_worker, _proposal_worker_task
     global _maintenance_scheduler, _maintenance_task, _maint_redis, _maint_event_bus
     global _event_bus, _redis_direct
 
@@ -643,19 +643,7 @@ async def _service_lifespan(
             f"Media ingestion service initialized with storage root: {storage_root}"
         )
 
-    # Scheduler jobs and graph intake run on different worker threads. Publish
-    # one fully initialized client per lifespan, even after a startup outage.
-    milvus_lock = Lock()
-    milvus_sync: HCGMilvusSync | None = None
-
-    def graph_milvus() -> "HCGMilvusSync":
-        nonlocal milvus_sync
-        with milvus_lock:
-            if milvus_sync is None:
-                milvus_sync = _connect_graph_milvus(milvus_config)
-            return milvus_sync
-
-    _proposal_processor = None
+    app.state.graph_startup = None
     if _hcg_client is not None:
         # Initialize EventBus for pub/sub
         try:
@@ -689,25 +677,26 @@ async def _service_lifespan(
             )
             ownership_check = experience_service.coordinator.ensure_ready
 
-        def build_processor() -> ProposalProcessor:
-            return ProposalProcessor(
-                hcg_client=_hcg_client,
-                milvus_sync=graph_milvus(),
-                event_bus=_event_bus,
-                redis_client=_redis_direct,
-                processing_store=processing_store,
-                ownership_check=ownership_check,
-                require_notification=processing_store is not None,
-            )
+        def initialize_graph() -> GraphServices:
+            sync = _connect_graph_milvus(milvus_config)
+            try:
+                processor = ProposalProcessor(
+                    hcg_client=_hcg_client,
+                    milvus_sync=sync,
+                    event_bus=_event_bus,
+                    redis_client=_redis_direct,
+                    processing_store=processing_store,
+                    ownership_check=ownership_check,
+                    require_notification=processing_store is not None,
+                )
+            except Exception:
+                sync.disconnect()
+                raise
+            return GraphServices(sync, processor)
 
-        try:
-            _proposal_processor = build_processor()
-            logger.info("ProposalProcessor initialized")
-        except Exception as error:
-            logger.warning(
-                "Proposal setup unavailable at startup (%s). Graph deliveries will retry.",
-                type(error).__name__,
-            )
+        graph = GraphStartup(initialize_graph)
+        app.state.graph_startup = graph
+        resources.push_async_callback(graph.close)
 
     if experience_service is not None and _hcg_client is not None:
         from sophia.cognition.conversation_transcript import ConversationTranscript
@@ -722,8 +711,21 @@ async def _service_lifespan(
         decision_journal = Neo4jExperienceStore(
             _hcg_client.driver, _hcg_client.database
         )
+        # Foreground replay can retry from its cursor on the next poll. Keep
+        # the writer's longer transaction retry policy for durable admissions.
+        from neo4j import GraphDatabase
+
+        replay_driver = GraphDatabase.driver(
+            get_env_value("NEO4J_URI") or neo4j_config.uri,
+            auth=(neo4j_config.user, neo4j_config.password),
+            max_transaction_retry_time=0.0,
+            connection_acquisition_timeout=1.0,
+            connection_timeout=1.0,
+            max_connection_pool_size=4,
+        )
+        resources.callback(replay_driver.close)
         app.state.conversation_transcript = ConversationTranscript(
-            experiences, decision_journal
+            experiences, Neo4jExperienceStore(replay_driver, _hcg_client.database)
         )
         binding_registry = Neo4jGraphBindingRegistry(
             _hcg_client,
@@ -805,11 +807,11 @@ async def _service_lifespan(
                 )
         app.state.delivery_coordinator = ConversationDeliveryCoordinator(
             experiences,
-            _proposal_processor,
+            None,
             AssociationDelivery(experiences, binding_registry, association_plans),
             language_selection,
             followup_selector,
-            processor_factory=build_processor,
+            processor_factory=lambda: graph.require().processor,
         )
 
     # Raw experience admission remains possible when graph processing is unavailable.
@@ -852,7 +854,7 @@ async def _service_lifespan(
                 _handlers = _build_maintenance_handlers(
                     _maintenance_config,
                     _hcg_client,
-                    graph_milvus,
+                    lambda: graph.require().milvus,
                     _event_bus,
                     feedback_config.hermes_url,
                 )
@@ -922,6 +924,8 @@ async def _service_lifespan(
         _maint_event_bus.close(timeout=0.0)
     if _maint_redis is not None:
         _maint_redis.close()
+    if app.state.graph_startup is not None:
+        await app.state.graph_startup.close()
     if _event_bus is not None:
         try:
             await asyncio.to_thread(_event_bus.close)
@@ -986,14 +990,25 @@ def create_app() -> FastAPI:
         dependencies = {}
 
         if _hcg_client:
-            hcg_health = _hcg_client.health_check()
+            startup = getattr(app.state, "graph_startup", None)
+            phase = startup.phase if startup is not None else "ready"
+            hcg_health = await asyncio.to_thread(
+                _hcg_client.health_check, probe_milvus=phase == "ready"
+            )
             dependencies["neo4j"] = DependencyStatus(
                 status="healthy" if hcg_health.get("neo4j") else "unavailable",
                 connected=hcg_health.get("neo4j", False),
             )
+            if phase == "ready" and not hcg_health.get("milvus"):
+                phase = "unavailable"
             dependencies["milvus"] = DependencyStatus(
-                status="healthy" if hcg_health.get("milvus") else "unavailable",
-                connected=hcg_health.get("milvus", False),
+                status=(
+                    "healthy"
+                    if phase == "ready"
+                    else "degraded" if phase == "warming_up" else "unavailable"
+                ),
+                connected=phase == "ready",
+                details={"phase": phase},
             )
         else:
             dependencies["neo4j"] = DependencyStatus(
@@ -1901,6 +1916,12 @@ def create_app() -> FastAPI:
             result = outcome.graph_result
             if result is None:
                 raise RuntimeError("proposal did not produce a durable graph outcome")
+        except GraphNotReady as error:
+            raise HTTPException(
+                status_code=503,
+                detail="Graph processing pending. Retry the same proposal ID.",
+                headers={"Retry-After": "2"},
+            ) from error
         except ConflictingDelivery as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except InvalidDelivery as error:

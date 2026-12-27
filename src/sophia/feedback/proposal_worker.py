@@ -21,6 +21,7 @@ from opentelemetry.trace import StatusCode
 
 from sophia.operational_inspection import OperationalInspectionRecorder
 from sophia.feedback.proposal_queue import Claim, ProposalQueue
+from sophia.ingestion.graph_startup import GraphNotReady
 from sophia.ingestion.delivery_errors import InvalidDelivery
 
 if TYPE_CHECKING:
@@ -288,6 +289,20 @@ class ProposalWorker:
                 await operation
             finally:
                 raise
+        except GraphNotReady as pending:
+            # The FIFO claim stays in Redis. Resume on setup completion without
+            # waiting for the general delivery retry timer or another request.
+            self._observe_delivery("retry_scheduled", type(pending).__name__)
+            waits = [
+                asyncio.create_task(pending.ready.wait()),
+                asyncio.create_task(self._stopping.wait()),
+            ]
+            try:
+                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in waits:
+                    task.cancel()
+                await asyncio.gather(*waits, return_exceptions=True)
         except Exception as error:
             self._failures += 1
             delay = min(30.0, self._error_backoff * 2 ** min(self._failures - 1, 5))

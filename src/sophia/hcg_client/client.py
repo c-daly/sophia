@@ -1362,7 +1362,7 @@ class HCGClient(LogosHCGClient):
     # Diagnostics
     # ------------------------------------------------------------------
 
-    def health_check(self) -> Dict[str, bool]:
+    def health_check(self, *, probe_milvus: bool = True) -> Dict[str, bool]:
         """Return a simple component health summary."""
         neo4j_ok = False
         try:
@@ -1372,6 +1372,9 @@ class HCGClient(LogosHCGClient):
                 neo4j_ok = bool(record and record["ok"] == 1)
         except Exception as exc:  # pragma: no cover - defensive logging
             logger.warning("Neo4j health check failed: %s", exc)
+
+        if not probe_milvus:
+            return {"neo4j": neo4j_ok, "milvus": False}
 
         milvus_ok = False
         if milvus_connections is not None and self._milvus_host and self._milvus_port:

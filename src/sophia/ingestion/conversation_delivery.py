@@ -43,6 +43,7 @@ from sophia.ingestion.association_delivery import (
     graph_annotation_event_id,
 )
 from sophia.ingestion.delivery_errors import ConflictingDelivery, InvalidDelivery
+from sophia.ingestion.graph_startup import GraphNotReady
 from sophia.ingestion.proposal_processing_store import ProposalProcessingConflict
 from sophia.ingestion.proposal_processor import ProposalProcessor
 
@@ -477,14 +478,16 @@ class ConversationDeliveryCoordinator:
             if self._processor is None:
                 if self._processor_factory is None:
                     raise RuntimeError("graph processing unavailable")
-                # Direct and queued deliveries share the intake lock. Cache only
-                # a successful initialization so the retained claim can retry.
+                # A retained claim can retry once background setup publishes the processor.
                 self._processor = self._processor_factory()
             result = self._processor.process(
                 delivery.payload, processing_id=delivery.event_id
             )
         except ProposalProcessingConflict as error:
             raise ConflictingDelivery("conflicting logical graph proposal") from error
+        except GraphNotReady:
+            # No graph attempt took place. Keep the admission and its queue claim.
+            raise
         except InvalidDelivery:
             # Only explicitly classified source validation failures are permanent.
             # Do not manufacture a failed graph attempt for one rejected delivery.
