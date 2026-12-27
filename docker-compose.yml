@@ -31,7 +31,7 @@ services:
       neo4j:
         condition: service_healthy
       milvus-standalone:
-        condition: service_healthy
+        condition: service_started
     networks:
       - sophia-network
     restart: unless-stopped

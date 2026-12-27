@@ -1,5 +1,6 @@
 """Contract and coordinator behavior for correlated conversation intake."""
 
+import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
@@ -21,6 +22,7 @@ from sophia.ingestion.conversation_delivery import (
     ConversationDeliveryCoordinator,
 )
 from sophia.ingestion.delivery_errors import ConflictingDelivery, InvalidDelivery
+from sophia.ingestion.graph_startup import GraphNotReady
 from sophia.ingestion.proposal_processor import ProposalProcessor
 
 pytestmark = pytest.mark.unit
@@ -289,6 +291,59 @@ def test_worker_retries_graph_setup_then_advances_to_next_observation(
     assert "later" in retained
     assert initialize.call_count == 2
     processor.process.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [True, False])
+async def test_retained_claim_waits_for_setup_or_shutdown(admission, intake, recover):
+    experiences, retained = admission
+    _, _, processor = intake
+    ready = asyncio.Event()
+    held = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def initialize():
+        if not ready.is_set():
+            loop.call_soon_threadsafe(held.set)
+            raise GraphNotReady(ready)
+        return processor
+
+    coordinator = ConversationDeliveryCoordinator(
+        experiences, None, processor_factory=initialize
+    )
+    proposal = proposal_message()
+    later = envelope("later", "observation", {"text": "A later observation"})
+    claims = [Claim(json.dumps(item).encode(), item) for item in (proposal, later)]
+    queue = MagicMock(spec=ProposalQueue)
+    queue.claim.side_effect = [claims[0], claims[0], claims[1]]
+    queue.store_context.return_value = True
+    queue.ack.return_value = True
+    worker = ProposalWorker(queue, coordinator)
+
+    active = asyncio.create_task(worker._process_one())
+    try:
+        await asyncio.wait_for(held.wait(), timeout=2)
+        assert list(retained) == ["proposal-a"]
+        queue.ack.assert_not_called()
+        processor.process.assert_not_called()
+        if recover:
+            ready.set()
+        else:
+            worker.stop()
+        await asyncio.wait_for(active, timeout=2)
+        if recover:
+            await worker._process_one()
+            await worker._process_one()
+            assert [call.args[0] for call in queue.ack.call_args_list] == claims
+            assert "later" in retained
+            processor.process.assert_called_once()
+        else:
+            queue.ack.assert_not_called()
+            processor.process.assert_not_called()
+        queue.reject.assert_not_called()
+    finally:
+        worker.stop()
+        await active
 
 
 def test_admits_raw_input_context_and_output_independently(intake):

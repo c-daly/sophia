@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from threading import Barrier
 from typing import Iterator
 from unittest.mock import MagicMock
 
@@ -377,6 +379,22 @@ def test_delete_edge_delegates_to_delete_node(
 
     assert client.delete_edge("edge-1") is True
     assert seen == ["edge-1"]
+
+
+def test_overlapping_probes_release_only_their_own_alias(client, monkeypatch):
+    overlap = Barrier(2)
+    probes = MagicMock()
+    probes.connect.side_effect = lambda **kwargs: overlap.wait(timeout=3)
+    monkeypatch.setattr("sophia.hcg_client.client.milvus_connections", probes)
+    monkeypatch.setattr(client, "_milvus_host", "fixture")
+    monkeypatch.setattr(client, "_milvus_port", 19530)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: client.health_check(), range(2)))
+    assert all(result["milvus"] for result in results)
+    aliases = {call.kwargs["alias"] for call in probes.connect.call_args_list}
+    assert len(aliases) == 2
+    assert probes.remove_connection.call_count == 2
+    assert {call.args[0] for call in probes.remove_connection.call_args_list} == aliases
 
 
 def test_health_check_uses_session(

@@ -1362,7 +1362,7 @@ class HCGClient(LogosHCGClient):
     # Diagnostics
     # ------------------------------------------------------------------
 
-    def health_check(self) -> Dict[str, bool]:
+    def health_check(self, *, probe_milvus: bool = True) -> Dict[str, bool]:
         """Return a simple component health summary."""
         neo4j_ok = False
         try:
@@ -1373,9 +1373,13 @@ class HCGClient(LogosHCGClient):
         except Exception as exc:  # pragma: no cover - defensive logging
             logger.warning("Neo4j health check failed: %s", exc)
 
+        if not probe_milvus:
+            return {"neo4j": neo4j_ok, "milvus": False}
+
         milvus_ok = False
         if milvus_connections is not None and self._milvus_host and self._milvus_port:
-            alias = f"sophia-health-{id(self)}"
+            # Concurrent thread-pool probes must own distinct connection aliases.
+            alias = f"sophia-health-{uuid4().hex}"
             try:
                 milvus_connections.connect(
                     alias=alias,
@@ -1388,7 +1392,7 @@ class HCGClient(LogosHCGClient):
                 logger.warning("Milvus health check failed: %s", exc)
             finally:
                 with suppress(Exception):
-                    milvus_connections.disconnect(alias)
+                    milvus_connections.remove_connection(alias)
         elif self._milvus_host or self._milvus_port:
             logger.debug(
                 "Skipping Milvus health check (pymilvus unavailable: %s)",

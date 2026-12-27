@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from datetime import timedelta
 from threading import Event
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -302,6 +303,7 @@ async def test_authenticated_transcript_endpoint_and_scope(selected, monkeypatch
     app = FastAPI()
     app.include_router(router)
     app.state.conversation_transcript = ConversationTranscript(service, journal)
+    app.state.graph_startup = SimpleNamespace(phase="warming_up")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://fixture"
     ) as client:
@@ -313,6 +315,7 @@ async def test_authenticated_transcript_endpoint_and_scope(selected, monkeypatch
             "/conversations/messages", params=params, headers=headers
         )
         assert response.status_code == 200
+        assert response.headers["X-Sophia-Graph-Startup"] == "warming_up"
         assert [row["role"] for row in response.json()["messages"]] == [
             "user",
             "user",
@@ -330,6 +333,13 @@ async def test_authenticated_transcript_endpoint_and_scope(selected, monkeypatch
             headers=headers,
         )
         assert response.status_code == 422
+        app.state.graph_startup.phase = "ready"
+        app.state.conversation_transcript = None
+        response = await client.get(
+            "/conversations/messages", params=params, headers=headers
+        )
+        assert response.status_code == 503
+        assert response.headers["X-Sophia-Graph-Startup"] == "ready"
 
 
 async def test_worker_cancellation_joins_owner_admission(selected, monkeypatch):
