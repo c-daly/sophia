@@ -65,6 +65,27 @@ The proposal worker records delivery event and request identifiers, processing
 duration, context publication, and associative-memory admission, recall and
 decoding spans.
 
+### Conversation recovery
+
+The Sophia writer admits conversation events in queue order. For graph
+proposals it retains the receipt, then atomically transfers the original
+Redis claim to a second FIFO. This preserves the embedding payload needed for
+recovery. While graph processing retries, later observations and delivered
+replies can enter the same continuing life. A transcript can therefore be
+current while recall and conversation context still describe an earlier turn.
+
+Monitor both pairs of Redis lists under `sophia:proposals:` —
+`pending` and `processing` for intake, `graph:pending` and
+`graph:processing` for proposals awaiting graph effects. Check `dead-letter`
+for permanent rejections. Both consumers recover abandoned claims on startup.
+Keep Redis and the original life together across restarts. Graph completion
+reuses the original processing ID and publishes context under its original
+conversation and generation.
+
+Before rolling back to a version that only reads the intake lists, pause
+producers and let the current owner drain both pairs. Verify all four lengths
+are zero. Older workers cannot discover the separate graph lists.
+
 ## Development
 
 See [AGENTS.md](AGENTS.md) for development guidelines.

@@ -1,8 +1,10 @@
 """Contract and coordinator behavior for correlated conversation intake."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
+from threading import Event
 from unittest.mock import MagicMock
 import json
 
@@ -344,6 +346,48 @@ async def test_retained_claim_waits_for_setup_or_shutdown(admission, intake, rec
     finally:
         worker.stop()
         await active
+
+
+def test_stalled_graph_preserves_admission_order_and_claim_identity(intake):
+    coordinator, retained, processor = intake
+    proposal = proposal_message()
+    admitted = coordinator.process_message(proposal, defer_graph=True)
+    assert list(retained) == ["proposal-a"]
+    assert admitted.context is None and admitted.graph_result is None
+    processor.process.assert_not_called()
+
+    entered = Event()
+    release = Event()
+
+    def blocked(payload, *, processing_id):
+        entered.set()
+        assert release.wait(8)
+        return processor.process.return_value
+
+    processor.process.side_effect = blocked
+    other = envelope("later", "observation", {"text": "Another conversation"})
+    other.update(conversation_id="conversation-b", request_id="request-b")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        graph = pool.submit(coordinator.process_message, proposal)
+        try:
+            assert entered.wait(5)
+            intake_job = pool.submit(
+                coordinator.process_message, other, defer_graph=True
+            )
+            receipt = intake_job.result(timeout=3).receipt
+            assert receipt.sequence == admitted.receipt.sequence + 1
+            assert list(retained) == ["proposal-a", "later"]
+            assert not graph.done()
+        finally:
+            release.set()
+        complete = graph.result(timeout=5)
+
+    assert complete.receipt == admitted.receipt
+    assert complete.context == processor.process.return_value["relevant_context"]
+    assert len(retained) == 3
+    processor.process.assert_called_once_with(
+        proposal["payload"], processing_id=admitted.delivery.event_id
+    )
 
 
 def test_admits_raw_input_context_and_output_independently(intake):

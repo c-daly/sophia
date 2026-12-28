@@ -12,7 +12,7 @@ import pytest
 import redis
 
 from logos_config import RedisConfig
-from sophia.feedback.proposal_queue import ProposalQueue
+from sophia.feedback.proposal_queue import GraphProposalQueue, ProposalQueue
 
 pytestmark = pytest.mark.integration
 
@@ -39,6 +39,8 @@ def delivery_queue():
     keys = (
         queue.QUEUE_KEY,
         queue.PROCESSING_KEY,
+        GraphProposalQueue.QUEUE_KEY,
+        GraphProposalQueue.PROCESSING_KEY,
         queue.DEAD_LETTER_KEY,
         queue.CONTEXT_PREFIX + conversation,
         queue.GENERATION_PREFIX + conversation,
@@ -329,3 +331,57 @@ def test_upgrade_legacy_graph_context_without_stage_fragments(delivery_queue):
         queue.redis.get(queue.GENERATION_PREFIX + conversation)
         == assistant_generation.encode()
     )
+
+
+def test_handoff_preserves_vectors_and_fifo_after_lost_reply_and_restart(
+    delivery_queue, monkeypatch
+):
+    intake, config, conversation = delivery_queue
+    first = intake.enqueue({"embedding": [0.1, 0.9]}, conversation)
+    second = intake.enqueue({"embedding": [0.2, 0.8]}, conversation)
+    a = intake.claim()
+    assert a and a.message["id"] == first
+    original = intake.redis.eval
+
+    def commit_then_disconnect(*args):
+        assert original(*args) == 1
+        raise redis.ConnectionError("lost response to handoff")
+
+    with monkeypatch.context() as m:
+        m.setattr(intake.redis, "eval", commit_then_disconnect)
+        with pytest.raises(redis.ConnectionError):
+            intake.handoff(a)
+
+    b = intake.claim()
+    assert b and b.message["id"] == second
+    assert not intake.handoff(a)
+    assert intake.claim() == b
+    assert intake.handoff(b)
+    graph = GraphProposalQueue(intake)
+    assert graph.claim() == a
+    # Replace the consumer after a move and a claim, before graph completion.
+    successor = ProposalQueue(config)
+    try:
+        assert successor.pending_count() == 0
+        assert successor.redis.llen(successor.PROCESSING_KEY) == 0
+        recovered = GraphProposalQueue(successor)
+        assert recovered.recover_abandoned() == 1
+        for original_claim in (a, b):
+            assert recovered.claim() == original_claim
+            assert recovered.ack(original_claim)
+        assert recovered.pending_count() == 0
+        assert successor.redis.llen(recovered.PROCESSING_KEY) == 0
+    finally:
+        successor.redis.close()
+
+
+def test_failed_handoff_keeps_exact_intake_claim(delivery_queue):
+    intake, _, conversation = delivery_queue
+    intake.enqueue({"name": "retained"}, conversation)
+    claim = intake.claim()
+    assert claim
+    intake.redis.set(GraphProposalQueue.QUEUE_KEY, b"bad destination type")
+    with pytest.raises(redis.ResponseError, match="WRONGTYPE"):
+        intake.handoff(claim)
+    assert intake.claim() == claim
+    assert intake.redis.get(GraphProposalQueue.QUEUE_KEY) == b"bad destination type"

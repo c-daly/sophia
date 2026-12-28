@@ -1334,6 +1334,7 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
             super().__init__(**kwargs)
             assert active.state.experience_coordinator.life_id == life
             assert kwargs["coordinator"] is active.state.delivery_coordinator
+            assert kwargs["graph_queue"].redis is kwargs["queue"].redis
             order.append("proposal-created-after-restore")
 
         async def start(self):
@@ -1346,7 +1347,7 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
             super().stop()
 
     def queue(*args, **kwargs):
-        return SimpleNamespace(pending_count=lambda: 0)
+        return SimpleNamespace(pending_count=lambda: 0, redis=object())
 
     def no_op(*args, **kwargs):
         return None
