@@ -6,7 +6,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import logging
-import math
 from typing import Any, Protocol
 
 from neo4j import ManagedTransaction
@@ -20,12 +19,13 @@ from sophia.cognition.experience import (
     vector_bytes,
     vector_rows,
 )
+from sophia.cognition.experience_content import content_cue
 from sophia.cognition.tensors import content_digest
 from sophia.hcg_client import HCGClient
 
 logger = logging.getLogger(__name__)
 
-GRAPH_BINDING_REPRESENTATION = "hcg-opaque-phasor-v1"
+GRAPH_BINDING_REPRESENTATION = "hcg-name-type-utf8-v2"
 GRAPH_BINDING_PROPERTY = "cliste_bindings"
 
 
@@ -96,20 +96,9 @@ def _binding_id(
     )
 
 
-def _identity_phasor(node_uuid: str, meaning_digest: str) -> torch.Tensor:
-    """Archived conversation prototype's deterministic opaque phase generator.
-
-    The input includes the current name/type fingerprint in place of the old
-    name-only binding. No linguistic samples or graph labels inform the vector.
-    """
-    digest = hashlib.sha256(f"{meaning_digest}:{node_uuid}".encode("utf-8")).digest()
-    generator = torch.Generator(device="cpu").manual_seed(
-        int.from_bytes(digest[:8], "big")
-    )
-    phase = torch.rand(
-        WIDTH, generator=generator, dtype=torch.float32, device="cpu"
-    ) * (2 * math.pi)
-    return torch.polar(torch.ones_like(phase), phase)
+def _meaning_cue(name: str, node_type: str) -> torch.Tensor:
+    """Only resolved content crosses the encoding boundary."""
+    return content_cue({"name": name, "type": node_type}, WIDTH)
 
 
 def _node_meaning(node: Mapping[str, Any], node_uuid: str) -> tuple[str, str] | None:
@@ -118,7 +107,7 @@ def _node_meaning(node: Mapping[str, Any], node_uuid: str) -> tuple[str, str] | 
     name, node_type = node.get("name"), node.get("type")
     if not isinstance(name, str) or not isinstance(node_type, str):
         return None
-    if not name.strip() or not node_type.strip():
+    if not name.strip() or not node_type.strip() or name.strip() == node_uuid:
         return None
     return name.strip(), node_type.strip()
 
@@ -262,7 +251,7 @@ class Neo4jGraphBindingRegistry:
         meaning_digest: str,
         binding_id: str,
     ) -> GraphBinding | None:
-        cue = _identity_phasor(node_uuid, meaning_digest)
+        cue = _meaning_cue(name, node_type)
         raw = vector_bytes(cue[None])
         digest = content_digest(cue)
         match = tx.run(

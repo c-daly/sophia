@@ -193,7 +193,7 @@ def test_vector_collision_and_corrupt_payload_fail_closed(binding_graph, monkeyp
     left, right, life_id = create("Left"), create("Right"), life()
     registry = Neo4jGraphBindingRegistry(hcg, life_id)
     forced = torch.ones(2048, dtype=torch.complex64)
-    monkeypatch.setattr(graph_bindings, "_identity_phasor", lambda *_: forced.clone())
+    monkeypatch.setattr(graph_bindings, "_meaning_cue", lambda *_: forced.clone())
     first = registry.establish(left, "Left", "first")
     assert first is not None
     assert registry.establish(right, "Right", "collision") is None

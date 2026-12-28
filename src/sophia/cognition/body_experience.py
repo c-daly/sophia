@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import hashlib
 import logging
 import math
 from statistics import mean
@@ -18,6 +17,7 @@ from sophia.cognition.experience import (
     ExperienceKind,
     canonical_json,
 )
+from sophia.cognition.experience_content import content_cue, separate
 from sophia.cognition.experience_service import ExperienceCoordinator
 
 logger = logging.getLogger(__name__)
@@ -33,15 +33,8 @@ class BodySession(Protocol):
 
 
 def action_cue(interface: dict[str, Any], command: dict[str, Any]) -> torch.Tensor:
-    """Associate an action identity with its experienced outcome."""
-    digest = hashlib.sha256(
-        canonical_json({"interface": interface, "command": command}).encode()
-    ).digest()
-    generator = torch.Generator(device="cpu").manual_seed(
-        int.from_bytes(digest[:8], "big")
-    )
-    phase = torch.rand(WIDTH, generator=generator) * math.tau
-    return torch.polar(torch.ones_like(phase), phase).unsqueeze(0)
+    """Use the experienced interface and command as the action cue."""
+    return content_cue({"interface": interface, "command": command}, WIDTH)[None]
 
 
 class BodyEffectLoop:
@@ -119,13 +112,14 @@ class BodyEffectLoop:
         """Recover actual action outcomes and the occurrences supporting a prediction."""
         samples = []
         events = []
+        expected, _ = separate(command)
         for decoded in self.memory.recall(action_cue(self.interface, command)):
             event = decoded.experience
             content = event.content
             if (
                 event.role != "body_action_result"
                 or not isinstance(content, dict)
-                or content.get("command") != command
+                or separate(content.get("command"))[0] != expected
                 or content.get("status") != "observed"
             ):
                 continue

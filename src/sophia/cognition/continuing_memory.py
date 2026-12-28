@@ -18,10 +18,12 @@ from neo4j import ManagedTransaction
 
 from sophia.cognition.experience import (
     CODEC_VERSION,
+    READABLE_CODECS,
     WIDTH,
     AdmissionReceipt,
     EncodedExperience,
     Experience,
+    ExperienceDecoder,
     RecalledOccurrence,
     vector_rows,
 )
@@ -29,6 +31,7 @@ from sophia.cognition.experience_store import (
     Checkpoint,
     CorruptExperienceStore,
     ExperienceStore,
+    JournalConflictError,
     JournalEntry,
     JournalMetadata,
     OwnershipError,
@@ -215,6 +218,11 @@ class ContinuingMemory:
             event_id=encoded.experience.event_id,
             sequence=sequence,
             codec_version=encoded.codec_version,
+            provenance=(
+                encoded.experience.split_material()[1]
+                if encoded.codec_version == CODEC_VERSION
+                else None
+            ),
             whole_digest=content_digest(whole),
             material_digest=content_digest(material),
             material_members_digest=content_digest(material_rows),
@@ -227,12 +235,17 @@ class ContinuingMemory:
         self, sequence: int, event_id: str, payload: bytes
     ) -> AdmissionReceipt:
         receipt = AdmissionReceipt.model_validate_json(payload)
+        if (receipt.codec_version == CODEC_VERSION) != (receipt.provenance is not None):
+            raise ValueError("receipt provenance disagrees with the experience codec")
         if (
             receipt.life_id,
             receipt.event_id,
             receipt.sequence,
-            receipt.codec_version,
-        ) != (self._life_id, event_id, sequence, CODEC_VERSION):
+        ) != (
+            self._life_id,
+            event_id,
+            sequence,
+        ) or receipt.codec_version not in READABLE_CODECS:
             raise ValueError("journal receipt identity or representation is invalid")
         return receipt
 
@@ -318,6 +331,13 @@ class ContinuingMemory:
 
             self._memory = memory
             self._receipts = receipts
+            # A redelivery across an upgrade must join the old occurrence instead
+            # of appending the same event with a different material codec.
+            self._legacy_events = {
+                receipt.event_id: receipt
+                for receipt in receipts.values()
+                if receipt.codec_version != CODEC_VERSION
+            }
             self._sequence = sequence
             self._checkpoint_sequence = checkpoint_sequence
             if state.recovered:
@@ -382,9 +402,27 @@ class ContinuingMemory:
         """Commit an event exactly once, resolving ambiguous failures on the next call."""
         if encoded.experience.life_id != self._life_id:
             raise ValueError("experience belongs to a different life")
+        if encoded.codec_version != CODEC_VERSION:
+            raise ValueError("legacy experiences are only valid for replay")
         encoded.validate()
         with self._lock:
             self._ensure_ready()
+            prior = self._legacy_events.get(encoded.experience.event_id)
+            if prior is not None:
+                retained = ExperienceDecoder().decode(self.readback(prior))
+                # Pending legacy graph deliveries no longer submit the old ID cues.
+                retired_graph_cues = (
+                    encoded.experience.role == "graph_bound_annotation"
+                    and not encoded.cues
+                )
+                if retained.experience != encoded.experience or (
+                    not retired_graph_cues
+                    and not byte_equal(
+                        retained.cues, vector_rows(encoded.cues, allow_empty=True)
+                    )
+                ):
+                    raise JournalConflictError("conflicting replay of a legacy event")
+                return prior
             self._dirty = True
             entry = self._store.append(
                 self._life_id,
