@@ -226,9 +226,20 @@ class _Decline(Exception):
 
 
 def _distinct(references: tuple[GraphBindingRef, ...]) -> None:
-    for key in ("binding_id", "node_uuid", "vector_digest"):
-        if len({getattr(ref, key) for ref in references}) != len(references):
-            raise _Decline("invalid", "duplicate or colliding graph bindings")
+    if len({ref.binding_id for ref in references}) != len(references) or len(
+        {ref.node_uuid for ref in references}
+    ) != len(references):
+        raise _Decline("invalid", "duplicate graph bindings")
+
+    # Different nodes can share an exact content cue. A single vector must
+    # still never stand for two different meanings in the same annotation.
+    meanings: dict[str, str] = {}
+    for ref in references:
+        if (
+            meanings.setdefault(ref.vector_digest, ref.meaning_digest)
+            != ref.meaning_digest
+        ):
+            raise _Decline("invalid", "colliding graph bindings")
 
 
 def _verify_binding(binding: GraphBinding, ref: GraphBindingRef) -> None:
