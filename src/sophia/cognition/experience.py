@@ -20,10 +20,14 @@ from pydantic import (
     field_validator,
 )
 
+from sophia.cognition.experience_content import restore, separate
 from sophia.cognition.tensors import content_digest
 
 WIDTH = 2048
-CODEC_VERSION = "cliste-utf8-0.2.0"
+LEGACY_CODEC_VERSION = "cliste-utf8-0.2.0"
+CONTENT_V2 = "cliste-utf8-content-v2"
+CODEC_VERSION = "cliste-utf8-content-v3"
+READABLE_CODECS = {LEGACY_CODEC_VERSION, CONTENT_V2, CODEC_VERSION}
 VECTOR_BYTES = WIDTH * np.dtype("<c8").itemsize
 
 
@@ -78,9 +82,47 @@ class Experience(BaseModel):
         return json.loads(self.content_json)  # type: ignore[no-any-return]
 
     def wire_text(self) -> str:
+        """Lossless journal envelope. Only the legacy codec encodes this as a state."""
         data = self.model_dump(mode="json", exclude={"content_json"})
         data["content"] = self.content
         return canonical_json(data)
+
+    def split_material(self, codec_version: str = CODEC_VERSION) -> tuple[str, str]:
+        """Keep event identity and provenance in Sophia's durable receipt."""
+        if codec_version not in (CONTENT_V2, CODEC_VERSION):
+            raise ValueError("incompatible content codec")
+        content, omitted = separate(
+            self.content, retain_generation=codec_version == CONTENT_V2
+        )
+        material = canonical_json(
+            {"kind": self.kind.value, "role": self.role, "content": content}
+        )
+        header = self.model_dump(mode="json", exclude={"kind", "role", "content_json"})
+        return material, canonical_json({"header": header, "omitted": omitted})
+
+    def provenance_for(self, text: str, codec_version: str) -> str:
+        """Match the retained material exactly before reconstructing its header."""
+        material, provenance = self.split_material(codec_version)
+        if material != text and codec_version == CONTENT_V2:
+            # Two v2 writers shipped on the branch. The second detached
+            # experience_generation before the representation was versioned.
+            material, provenance = self.split_material()
+        if text != material:
+            raise ValueError("encoded material does not recover its experience")
+        return provenance
+
+    @classmethod
+    def from_material(
+        cls, text: str, provenance: str, codec_version: str = CODEC_VERSION
+    ) -> Experience:
+        data = json.loads(text)
+        detached = json.loads(provenance)
+        restore(data["content"], detached["omitted"])
+        data.update(detached["header"])
+        experience = cls.from_wire_text(canonical_json(data))
+        if experience.provenance_for(text, codec_version) != provenance:
+            raise ValueError("invalid experience material or provenance")
+        return experience
 
     @classmethod
     def from_wire_text(cls, text: str) -> Experience:
@@ -132,7 +174,7 @@ def vector_rows(data: bytes, *, allow_empty: bool = False) -> torch.Tensor:
 
 @dataclass(frozen=True)
 class EncodedExperience:
-    """Exact ordered vectors for a nested material whole and independent cue members."""
+    """Journal record. Only material and cues are supplied to Cliste."""
 
     experience: Experience
     material: bytes
@@ -140,6 +182,7 @@ class EncodedExperience:
     codec_version: str = CODEC_VERSION
 
     def to_bytes(self) -> bytes:
+        """Persist the complete source envelope separately from its vector rows."""
         return canonical_json(
             {
                 "codec_version": self.codec_version,
@@ -154,10 +197,11 @@ class EncodedExperience:
         data = json.loads(payload)
         if (
             set(data) != {"codec_version", "experience", "material", "cues"}
-            or data["codec_version"] != CODEC_VERSION
+            or data["codec_version"] not in READABLE_CODECS
         ):
             raise ValueError("incompatible experience representation")
         encoded = cls(
+            codec_version=data["codec_version"],
             experience=Experience.from_wire_text(data["experience"]),
             material=base64.b64decode(data["material"], validate=True),
             cues=base64.b64decode(data["cues"], validate=True),
@@ -166,11 +210,19 @@ class EncodedExperience:
         return encoded
 
     def validate(self) -> None:
-        if self.codec_version != CODEC_VERSION:
+        if self.codec_version not in READABLE_CODECS:
             raise ValueError("incompatible experience representation")
-        if read_utf8(vector_rows(self.material)) != self.experience.wire_text():
-            raise ValueError("encoded material does not recover its experience")
+        self.verified_provenance()
         vector_rows(self.cues, allow_empty=True)
+
+    def verified_provenance(self) -> str | None:
+        """Recover the exact original split for receipt reconstruction."""
+        text = read_utf8(vector_rows(self.material))
+        if self.codec_version == LEGACY_CODEC_VERSION:
+            if self.experience.wire_text() != text:
+                raise ValueError("encoded material does not recover its experience")
+            return None
+        return self.experience.provenance_for(text, self.codec_version)
 
 
 class ExperienceEncoder:
@@ -181,7 +233,9 @@ class ExperienceEncoder:
     ) -> EncodedExperience:
         encoded = EncodedExperience(
             experience=experience,
-            material=vector_bytes(utf8_vectors(experience.wire_text(), dim=WIDTH)),
+            material=vector_bytes(
+                utf8_vectors(experience.split_material()[0], dim=WIDTH)
+            ),
             cues=vector_bytes(cues, allow_empty=True) if cues is not None else b"",
         )
         encoded.validate()
@@ -202,9 +256,15 @@ class AdmissionReceipt(BaseModel):
     time_digest: str
     occurred_at: AwareDatetime
     status: Literal["committed"] = "committed"
+    # Stored alongside the journal receipt. Never an input to Cliste or a public projection.
+    provenance: str | None = Field(default=None, repr=False, exclude=True)
 
     def to_bytes(self) -> bytes:
-        return self.model_dump_json().encode("utf-8")
+        if self.provenance is None:
+            return self.model_dump_json().encode("utf-8")
+        return canonical_json(
+            {**self.model_dump(mode="json"), "provenance": self.provenance}
+        ).encode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -231,14 +291,22 @@ class ExperienceDecoder:
 
     def decode(self, recalled: RecalledOccurrence) -> DecodedExperience:
         receipt = recalled.receipt
-        if receipt.codec_version != CODEC_VERSION:
+        if receipt.codec_version not in READABLE_CODECS:
             raise ValueError("incompatible experience representation")
         if (
             content_digest(recalled.material) != receipt.material_members_digest
             or content_digest(recalled.cues) != receipt.cue_members_digest
         ):
             raise ValueError("recalled members disagree with their durable receipt")
-        experience = Experience.from_wire_text(read_utf8(recalled.material))
+        text = read_utf8(recalled.material)
+        if receipt.codec_version == LEGACY_CODEC_VERSION:
+            experience = Experience.from_wire_text(text)
+        else:
+            if receipt.provenance is None:
+                raise ValueError("missing experience provenance")
+            experience = Experience.from_material(
+                text, receipt.provenance, receipt.codec_version
+            )
         if (experience.life_id, experience.event_id, experience.occurred_at) != (
             receipt.life_id,
             receipt.event_id,

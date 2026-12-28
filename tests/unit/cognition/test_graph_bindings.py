@@ -1,7 +1,4 @@
-"""Verify the archived opaque encoding and immutable graph-binding references."""
-
-import hashlib
-import math
+"""Verify content cues and immutable graph-binding references."""
 
 import pytest
 import torch
@@ -12,8 +9,9 @@ from sophia.cognition.graph_bindings import (
     GraphBinding,
     GraphBindingRef,
     _binding_id,
-    _identity_phasor,
+    _meaning_cue,
     _meaning_digest,
+    _node_meaning,
 )
 from sophia.cognition.experience import WIDTH
 from sophia.cognition.tensors import byte_equal, content_digest
@@ -21,30 +19,35 @@ from sophia.cognition.tensors import byte_equal, content_digest
 pytestmark = pytest.mark.unit
 
 
-def test_opaque_graph_cue_reuses_archived_generator():
+def test_graph_cue_uses_name_and_type_while_storage_keys_distinguish_nodes():
     meaning = _meaning_digest("Paris", "entity")
-    identity = f"{meaning}:test-node"
-    seed = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big")
-    phase = torch.rand(
-        WIDTH, generator=torch.Generator().manual_seed(seed), dtype=torch.float32
-    ) * (2 * math.pi)
-    expected = torch.polar(torch.ones_like(phase), phase)
-    observed = _identity_phasor("test-node", meaning)
+    observed = _meaning_cue("Paris", "entity")
     assert observed.shape == (WIDTH,) and observed.dtype == torch.complex64
-    assert byte_equal(observed, expected)
-    assert byte_equal(observed, _identity_phasor("test-node", meaning))
-    assert not byte_equal(observed, _identity_phasor("other-node", meaning))
-    assert not byte_equal(
-        observed, _identity_phasor("test-node", _meaning_digest("Paris", "concept"))
-    )
+    assert byte_equal(observed, _meaning_cue("Paris", "entity"))
+    assert not byte_equal(observed, _meaning_cue("Lyon", "entity"))
+    assert not byte_equal(observed, _meaning_cue("Paris", "concept"))
+    assert _binding_id(
+        "life-a", "test-node", meaning, GRAPH_BINDING_REPRESENTATION
+    ) != _binding_id("life-a", "other-node", meaning, GRAPH_BINDING_REPRESENTATION)
     assert _binding_id(
         "life-a", "test-node", meaning, GRAPH_BINDING_REPRESENTATION
     ) != _binding_id("life-b", "test-node", meaning, GRAPH_BINDING_REPRESENTATION)
 
 
+def test_graph_uses_resolved_content_across_node_ids_and_rejects_id_as_label():
+    def cue(node_uuid):
+        node = {"uuid": node_uuid, "type": "entity", "name": "Paris"}
+        meaning = _node_meaning(node, node_uuid)
+        assert meaning is not None
+        assert _node_meaning({**node, "name": node_uuid}, node_uuid) is None
+        return _meaning_cue(*meaning)
+
+    assert byte_equal(cue("node-one"), cue("node-two"))
+
+
 def test_graph_binding_reference_round_trip_and_shape_validation():
     meaning = _meaning_digest("Paris", "entity")
-    cue = _identity_phasor("test-node", meaning)
+    cue = _meaning_cue("Paris", "entity")
     reference = GraphBindingRef(
         binding_id="reference",
         node_uuid="test-node",

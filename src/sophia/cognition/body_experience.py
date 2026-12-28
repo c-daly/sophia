@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+from itertools import chain
 import logging
 import math
 from statistics import mean
@@ -13,11 +14,13 @@ from uuid import uuid4
 import torch
 
 from sophia.cognition.experience import (
+    LEGACY_CODEC_VERSION,
     WIDTH,
     Experience,
     ExperienceKind,
     canonical_json,
 )
+from sophia.cognition.experience_content import content_cue, separate
 from sophia.cognition.experience_service import ExperienceCoordinator
 
 logger = logging.getLogger(__name__)
@@ -33,7 +36,14 @@ class BodySession(Protocol):
 
 
 def action_cue(interface: dict[str, Any], command: dict[str, Any]) -> torch.Tensor:
-    """Associate an action identity with its experienced outcome."""
+    """Use the experienced interface and command as the action cue."""
+    return content_cue({"interface": interface, "command": command}, WIDTH)[None]
+
+
+def _legacy_action_cue(
+    interface: dict[str, Any], command: dict[str, Any]
+) -> torch.Tensor:
+    """Read-only lookup for cues retained by the original journal codec."""
     digest = hashlib.sha256(
         canonical_json({"interface": interface, "command": command}).encode()
     ).digest()
@@ -119,13 +129,29 @@ class BodyEffectLoop:
         """Recover actual action outcomes and the occurrences supporting a prediction."""
         samples = []
         events = []
-        for decoded in self.memory.recall(action_cue(self.interface, command)):
+        expected, _ = separate(command)
+        current = self.memory.recall(action_cue(self.interface, command))
+        # Replay retains the original bytes. Restrict the compatibility query
+        # to historical records so a shared hit cannot count twice.
+        historical = (
+            item
+            for item in self.memory.recall(_legacy_action_cue(self.interface, command))
+            if item.receipt.codec_version == LEGACY_CODEC_VERSION
+        )
+        for decoded in chain(
+            (
+                item
+                for item in current
+                if item.receipt.codec_version != LEGACY_CODEC_VERSION
+            ),
+            historical,
+        ):
             event = decoded.experience
             content = event.content
             if (
                 event.role != "body_action_result"
                 or not isinstance(content, dict)
-                or content.get("command") != command
+                or separate(content.get("command"))[0] != expected
                 or content.get("status") != "observed"
             ):
                 continue

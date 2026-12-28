@@ -28,7 +28,11 @@ from sophia.cognition.experience import (
 )
 from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.experience_store import OwnershipError
-from sophia.cognition.graph_bindings import GraphBinding, GraphBindingRegistry
+from sophia.cognition.graph_bindings import (
+    GRAPH_BINDING_REPRESENTATION,
+    GraphBinding,
+    GraphBindingRegistry,
+)
 from sophia.ingestion.association_store import (
     AssociationDeliveryPlan,
     AssociationPlanStore,
@@ -261,11 +265,12 @@ class AssociationDelivery:
     ) -> dict[str, Any] | None:
         """Retain the prepared representation and actual query outcome once."""
         bound, query = self._occurrences(plan, graph_annotation)
-        # Read persisted exact bytes, including historical bindings that have
-        # since ceased to be current. Publication reuses the original decision.
-        cues = [
-            self._bindings.read(reference).cue for reference in plan.annotation.bindings
-        ]
+        # A pre-upgrade plan may still carry opaque node identities. Preserve
+        # its original evidence for inspection without admitting them as cues.
+        bindings = plan.annotation.bindings
+        cues = []
+        if all(ref.representation == GRAPH_BINDING_REPRESENTATION for ref in bindings):
+            cues = [self._bindings.read(reference).cue for reference in bindings]
         self._experiences.admit(bound, torch.stack(cues) if cues else None)
         self._experiences.admit(query)
         return self._current_context(plan)

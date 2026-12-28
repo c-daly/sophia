@@ -188,12 +188,39 @@ def test_distinct_lives_retain_their_own_reference_on_shared_hcg_node(binding_gr
     assert second_life in hcg.get_node(node)["properties"][GRAPH_BINDING_PROPERTY]
 
 
+def test_shared_cue_preserves_both_node_identities_after_schema_upgrade(binding_graph):
+    hcg, create, life = binding_graph
+    first, second, life_id = create("Paris"), create("Paris"), life()
+    assert first != second
+    with hcg.driver.session(database=hcg.database) as session:
+        # Other tests may already have installed the replacement index.
+        session.run("DROP INDEX sophia_graph_binding_cue IF EXISTS").consume()
+        session.run(
+            "CREATE CONSTRAINT sophia_graph_binding_vector IF NOT EXISTS "
+            "FOR (b:SophiaGraphBinding) REQUIRE (b.life_id,b.vector_digest) IS UNIQUE"
+        ).consume()
+    registry = Neo4jGraphBindingRegistry(hcg, life_id)
+    left = registry.establish(first, "Paris", "earlier")
+    right = registry.establish(second, "Paris", "later")
+    assert left is not None and right is not None
+    assert byte_equal(left.cue, right.cue)
+    assert left.reference.binding_id != right.reference.binding_id
+    reopened = Neo4jGraphBindingRegistry(hcg, life_id)
+    for node, binding in ((first, left), (second, right)):
+        assert reopened.read(binding.reference).reference.node_uuid == node
+        current = reopened.resolve(binding.reference)
+        assert current is not None and current.reference == binding.reference
+    hcg.update_node(first, {"name": "Lyon"})
+    assert reopened.resolve(left.reference) is None
+    assert reopened.resolve(right.reference) is not None
+
+
 def test_vector_collision_and_corrupt_payload_fail_closed(binding_graph, monkeypatch):
     hcg, create, life = binding_graph
     left, right, life_id = create("Left"), create("Right"), life()
     registry = Neo4jGraphBindingRegistry(hcg, life_id)
     forced = torch.ones(2048, dtype=torch.complex64)
-    monkeypatch.setattr(graph_bindings, "_identity_phasor", lambda *_: forced.clone())
+    monkeypatch.setattr(graph_bindings, "_meaning_cue", lambda *_: forced.clone())
     first = registry.establish(left, "Left", "first")
     assert first is not None
     assert registry.establish(right, "Right", "collision") is None

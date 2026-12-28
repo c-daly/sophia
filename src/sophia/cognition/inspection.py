@@ -167,7 +167,7 @@ def _receipt_detail(
     if receipt is not None:
         properties.update(
             receipt.model_dump(
-                exclude={"life_id", "event_id", "sequence", "occurred_at"}
+                exclude={"life_id", "event_id", "sequence", "occurred_at", "provenance"}
             )
         )
     else:

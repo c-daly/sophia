@@ -161,6 +161,32 @@ def ask(query, memory, *bindings, before=None, complete=True):
     )
 
 
+def test_shared_content_cue_keeps_distinct_grounded_references(setup):
+    service, memory, registry, (a, b, c, x, y) = setup
+    other = GraphBinding(
+        a.reference.model_copy(
+            update={"binding_id": "another-A", "node_uuid": "another-node"}
+        ),
+        a.cue.clone(),
+    )
+    registry.historical[other.reference] = other
+    registry.current[other.reference.node_uuid] = other
+    admit(service, "prior", (a, other, x))
+    query = AssociationQuery(service, registry)
+    result = ask(query, memory, a, other)
+    assert result.status == "accepted"
+    assert result.cues == (a.reference, other.reference)
+    assert result.associated == x.reference
+    assert ask(query, memory, a, a).status == "invalid"
+    # Same bytes claimed for a different meaning must still fail closed.
+    collision = GraphBinding(
+        b.reference.model_copy(update={"vector_digest": a.reference.vector_digest}),
+        a.cue.clone(),
+    )
+    registry.current[b.reference.node_uuid] = collision
+    assert ask(query, memory, a, collision).status == "invalid"
+
+
 def test_actual_recall_changed_cues_exclusions_and_no_extra_tie(setup):
     service, memory, registry, (a, b, c, x, y) = setup
     query = AssociationQuery(service, registry)

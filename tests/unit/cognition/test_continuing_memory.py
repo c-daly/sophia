@@ -7,20 +7,27 @@ from threading import Event, current_thread
 
 import pytest
 import torch
-from cliste.codecs.text import utf8_vectors
+from cliste.codecs.text import read_utf8, utf8_vectors
 
 from sophia.cognition.body_experience import BodyEffectLoop, action_cue
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.experience import (
+    CONTENT_V2,
+    LEGACY_CODEC_VERSION,
+    AdmissionReceipt,
+    EncodedExperience,
     Experience,
     ExperienceDecoder,
     ExperienceEncoder,
     ExperienceKind,
     canonical_json,
+    vector_bytes,
+    vector_rows,
 )
 from sophia.cognition.experience_service import ExperienceCoordinator, ExperienceService
 from sophia.cognition.experience_store import (
     Checkpoint,
+    JournalConflictError,
     JournalEntry,
     OwnershipError,
     StoreState,
@@ -235,6 +242,58 @@ def test_body_policy_uses_observed_consequences_and_rejects_uncertain_feedback()
         memory.close()
 
 
+def test_old_action_outcomes_remain_available_after_upgrade():
+    import hashlib
+    import math
+
+    from sophia.cognition.experience import WIDTH
+
+    store = JournalDouble()
+    body = BodyDouble(store)
+    command = {"pulse": [0.5]}
+    interface = {k: body.describe()[k] for k in ("sensors", "actuators", "clock")}
+    # Frozen pre-upgrade encoding, independent of the active writer.
+    digest = hashlib.sha256(
+        canonical_json({"interface": interface, "command": command}).encode()
+    ).digest()
+    rng = torch.Generator(device="cpu").manual_seed(int.from_bytes(digest[:8], "big"))
+    phase = torch.rand(WIDTH, generator=rng) * math.tau
+    old_cue = torch.polar(torch.ones_like(phase), phase).unsqueeze(0)
+    event = experience("old").model_copy(
+        update={
+            "role": "body_action_result",
+            "kind": ExperienceKind.OBSERVATION,
+            "source": "body",
+            "content_json": canonical_json(
+                {"command": command, "status": "observed", "effect": 3.0}
+            ),
+        }
+    )
+    retained = EncodedExperience(
+        event,
+        vector_bytes(utf8_vectors(event.wire_text())),
+        vector_bytes(old_cue),
+        LEGACY_CODEC_VERSION,
+    )
+    store.entries.append(JournalEntry(1, event.event_id, retained.to_bytes(), None))
+    memory = ContinuingMemory(store, "test-life")
+    try:
+        loop = BodyEffectLoop(coordinator(memory), body)
+        assert loop.choose([command], 1) == {
+            "command": command,
+            "effect": 3.0,
+            "events": ["old"],
+        }
+        assert loop.choose([{"pulse": [-0.5]}], 1) is None
+        new = loop.execute(command, decision={})
+        prediction = loop.predict(command)
+        assert prediction["effect"] == 2.0
+        assert sorted(prediction["events"]) == sorted(["old", new["event_id"]])
+        assert store.entries[0].payload == retained.to_bytes()
+    finally:
+        memory.close()
+
+
 def test_body_command_is_not_dispatched_when_intent_admission_fails():
     journal = JournalDouble()
     memory = ContinuingMemory(journal, "test-life")
@@ -341,11 +400,234 @@ def test_process_restart_with_pending_journal_preserves_exact_clock_and_receipt(
     restarted.close()
 
 
+def identified_event(token: str) -> Experience:
+    return experience(token).model_copy(
+        update={
+            "conversation_id": f"conversation-{token}",
+            "request_id": f"request-{token}",
+            "related_event_ids": (f"prior-{token}",),
+            "content_json": canonical_json(
+                {
+                    "generation": token,
+                    "payload": {
+                        "text": "Please say ID 123.",
+                        "bindings": [
+                            {
+                                "node_uuid": token,
+                                "name": "owl",
+                                "properties": {"binding_id": token},
+                            }
+                        ],
+                        "decision": {
+                            "support_refs": [token],
+                            "claim_id": token,
+                            "attribution": f"the retained HCG edge record {token}",
+                            "user_generation": token,
+                            "subject": {"ref": token, "label": "river"},
+                        },
+                        "records": [
+                            {
+                                "origins": [token],
+                                "relation": "near",
+                                "source": token,
+                                "target": token,
+                            }
+                        ],
+                        "evidence": [{"text": "a fact", "event_id": token}],
+                        "embedding_reference": {"sha256": token},
+                        "events": [token],
+                        "evidence_digest": token,
+                        "stored_edge_ids": [token],
+                    },
+                }
+            ),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("properties", "digest"),
+    [
+        # Frozen material and full journal SHA-256 from the original v2
+        # writers (40c373d and 887c821). Regenerate only the generic UTF-8
+        # vectors to avoid checking in 175 KB of dense test data.
+        (
+            '{"experience_generation":"old-token"}',
+            "7d683ea59ca9de83c0084419c4b57946f9261e0e5f3a6bc7c8e85b58bade283e",
+        ),
+        ("{}", "79633e694d8216c4b2c9b8aa387cd2b09c23ef054d9ff2f35563e291c00e7bf8"),
+    ],
+)
+def test_both_v2_splits_survive_journal_and_checkpoint_replay(properties, digest):
+    import hashlib
+
+    store = JournalDouble()
+    event = experience("prior-graph").model_copy(
+        update={
+            "role": "graph_bound_annotation",
+            "content_json": canonical_json(
+                {"relations": [{"properties": {"experience_generation": "old-token"}}]}
+            ),
+        }
+    )
+    material = (
+        '{"content":{"relations":[{"properties":'
+        + properties
+        + '}]},"kind":"output","role":"graph_bound_annotation"}'
+    )
+    old = EncodedExperience(
+        event, vector_bytes(utf8_vectors(material)), b"", "cliste-utf8-content-v2"
+    ).to_bytes()
+    assert hashlib.sha256(old).hexdigest() == digest
+    assert "old-token" not in event.split_material()[0]
+    store.entries.append(JournalEntry(1, event.event_id, old, None))
+    for expected_checkpoint in (False, True):
+        assert (store.snapshot is not None) == expected_checkpoint
+        memory = ContinuingMemory(store, "test-life")
+        try:
+            service = coordinator(memory)
+            receipt = service.admit(event)
+            assert receipt.codec_version == CONTENT_V2
+            assert receipt.provenance is not None
+            assert ("old-token" in receipt.provenance) == (properties == "{}")
+            assert service.readback(receipt).experience == event
+            assert memory.sequence == 1
+            assert store.entries[0].payload == old
+            with pytest.raises(JournalConflictError):
+                service.admit(event.model_copy(update={"content_json": "{}"}))
+        finally:
+            memory.close()
+
+
+def test_claim_delivery_generation_is_provenance_only():
+    from sophia.ingestion.conversation_delivery import _generation
+    from sophia.ingestion.proposal_processor import _claim_provenance
+
+    def statement(token: str) -> Experience:
+        event = experience("graph")
+        delivery = {
+            "role": "user",
+            "conversation_id": token,
+            "request_id": token,
+            "generation": _generation(token, token, event.occurred_at, 1),
+        }
+        _, props = _claim_provenance({"metadata": {"experience_delivery": delivery}})
+        assert props["experience_generation"] == delivery["generation"]
+        return event.model_copy(
+            update={
+                "content_json": canonical_json(
+                    {
+                        "payload": {
+                            "relations": [{"relation": "near", "properties": props}]
+                        }
+                    }
+                )
+            }
+        )
+
+    a, b = statement("one"), statement("two")
+    first, second = ExperienceEncoder().encode(a), ExperienceEncoder().encode(b)
+    assert first.material == second.material
+    assert a.content != b.content
+    for event in (a, b):
+        assert Experience.from_material(*event.split_material()) == event
+
+
+def test_identifiers_affect_bookkeeping_only_even_in_nested_graph_material():
+    first, second = identified_event("unique-one"), identified_event("unique-two")
+    encoder = ExperienceEncoder()
+    a, b = encoder.encode(first), encoder.encode(second)
+    assert a.material == b.material
+    assert (
+        a.material
+        == encoder.encode(first.model_copy(update={"life_id": "other"})).material
+    )
+    assert a.to_bytes() != b.to_bytes()
+    text = read_utf8(vector_rows(a.material))
+    assert "unique-one" not in text
+    assert "Please say ID 123." in text and "river" in text and "owl" in text
+    assert "a fact" in text and "near" in text
+    assert (
+        encoder.encode(experience("1")).material
+        != encoder.encode(experience("1", "different")).material
+    )
+    assert EncodedExperience.from_bytes(a.to_bytes()).experience == first
+    assert Experience.from_material(text, first.split_material()[1]) == first
+
+
+def test_identical_content_keeps_distinct_occurrences_across_restart_and_recall():
+    store = JournalDouble()
+    cue = utf8_vectors("owl")
+    events = [identified_event("first"), identified_event("second")]
+    memory = ContinuingMemory(store, "test-life", checkpoint_interval=2)
+    try:
+        receipts = [coordinator(memory).admit(event, cue) for event in events]
+        assert (
+            receipts[0].material_members_digest == receipts[1].material_members_digest
+        )
+        assert receipts[0].whole_digest != receipts[1].whole_digest
+        assert "provenance" not in receipts[0].model_dump()
+    finally:
+        memory.close()
+    restored = ContinuingMemory(store, "test-life")
+    try:
+        service = coordinator(restored)
+        assert [service.readback(r).experience for r in receipts] == events
+        assert {item.experience for item in service.recall(cue)} == set(events)
+    finally:
+        restored.close()
+
+
+def test_legacy_journal_replays_without_enabling_legacy_writes():
+    store = JournalDouble()
+    event = experience("old").model_copy(update={"role": "graph_bound_annotation"})
+    legacy = EncodedExperience(
+        event,
+        vector_bytes(utf8_vectors(event.wire_text())),
+        vector_bytes(utf8_vectors("historic")),
+        LEGACY_CODEC_VERSION,
+    )
+    store.entries.append(JournalEntry(1, event.event_id, legacy.to_bytes(), None))
+    memory = ContinuingMemory(store, "test-life", checkpoint_interval=2)
+    try:
+        service = coordinator(memory)
+        receipt = AdmissionReceipt.model_validate_json(store.entries[0].receipt)
+        assert service.readback(receipt).experience == event
+        assert service.admit(event) == receipt
+        with pytest.raises(JournalConflictError):
+            service.admit(event, utf8_vectors("different cue"))
+        with pytest.raises(JournalConflictError):
+            service.admit(
+                event.model_copy(update={"content_json": canonical_json("changed")})
+            )
+        with pytest.raises(ValueError, match="legacy"):
+            memory.admit(legacy)
+        current = service.admit(experience("new"))
+    finally:
+        memory.close()
+    reopened = ContinuingMemory(store, "test-life")
+    try:
+        assert coordinator(reopened).readback(current).experience == experience("new")
+    finally:
+        reopened.close()
+
+
+def test_action_cue_uses_command_and_interface_content_across_sessions():
+    first = action_cue(
+        {"entity_id": "a", "clock": "realtime"}, {"pulse": [0.5], "command_id": "one"}
+    )
+    second = action_cue(
+        {"entity_id": "b", "clock": "realtime"}, {"pulse": [0.5], "command_id": "two"}
+    )
+    assert torch.equal(first, second)
+    assert not torch.equal(first, action_cue({"clock": "realtime"}, {"pulse": [-0.5]}))
+
+
 def test_encoded_material_rejects_mismatched_payload_and_invalid_vectors():
     encoder = ExperienceEncoder()
     encoded = encoder.encode(experience("1"))
     with pytest.raises(ValueError, match="does not recover"):
-        replace(encoded, experience=experience("2")).validate()
+        replace(encoded, experience=experience("2", "different content")).validate()
     with pytest.raises(ValueError, match="finite complex64"):
         encoder.encode(experience("1"), torch.ones(1, 2048))
 
