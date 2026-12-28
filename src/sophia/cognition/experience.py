@@ -100,6 +100,17 @@ class Experience(BaseModel):
         header = self.model_dump(mode="json", exclude={"kind", "role", "content_json"})
         return material, canonical_json({"header": header, "omitted": omitted})
 
+    def provenance_for(self, text: str, codec_version: str) -> str:
+        """Match the retained material exactly before reconstructing its header."""
+        material, provenance = self.split_material(codec_version)
+        if material != text and codec_version == CONTENT_V2:
+            # Two v2 writers shipped on the branch. The second detached
+            # experience_generation before the representation was versioned.
+            material, provenance = self.split_material()
+        if text != material:
+            raise ValueError("encoded material does not recover its experience")
+        return provenance
+
     @classmethod
     def from_material(
         cls, text: str, provenance: str, codec_version: str = CODEC_VERSION
@@ -109,7 +120,7 @@ class Experience(BaseModel):
         restore(data["content"], detached["omitted"])
         data.update(detached["header"])
         experience = cls.from_wire_text(canonical_json(data))
-        if experience.split_material(codec_version) != (text, provenance):
+        if experience.provenance_for(text, codec_version) != provenance:
             raise ValueError("invalid experience material or provenance")
         return experience
 
@@ -201,14 +212,17 @@ class EncodedExperience:
     def validate(self) -> None:
         if self.codec_version not in READABLE_CODECS:
             raise ValueError("incompatible experience representation")
-        expected = (
-            self.experience.wire_text()
-            if self.codec_version == LEGACY_CODEC_VERSION
-            else self.experience.split_material(self.codec_version)[0]
-        )
-        if read_utf8(vector_rows(self.material)) != expected:
-            raise ValueError("encoded material does not recover its experience")
+        self.verified_provenance()
         vector_rows(self.cues, allow_empty=True)
+
+    def verified_provenance(self) -> str | None:
+        """Recover the exact original split for receipt reconstruction."""
+        text = read_utf8(vector_rows(self.material))
+        if self.codec_version == LEGACY_CODEC_VERSION:
+            if self.experience.wire_text() != text:
+                raise ValueError("encoded material does not recover its experience")
+            return None
+        return self.experience.provenance_for(text, self.codec_version)
 
 
 class ExperienceEncoder:

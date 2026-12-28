@@ -219,11 +219,7 @@ class ContinuingMemory:
             event_id=encoded.experience.event_id,
             sequence=sequence,
             codec_version=encoded.codec_version,
-            provenance=(
-                encoded.experience.split_material(encoded.codec_version)[1]
-                if encoded.codec_version != LEGACY_CODEC_VERSION
-                else None
-            ),
+            provenance=encoded.verified_provenance(),
             whole_digest=content_digest(whole),
             material_digest=content_digest(material),
             material_members_digest=content_digest(material_rows),

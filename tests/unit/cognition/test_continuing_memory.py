@@ -445,7 +445,22 @@ def identified_event(token: str) -> Experience:
     )
 
 
-def test_generation_in_v2_material_survives_journal_and_checkpoint_replay():
+@pytest.mark.parametrize(
+    ("properties", "digest"),
+    [
+        # Frozen material and full journal SHA-256 from the original v2
+        # writers (40c373d and 887c821). Regenerate only the generic UTF-8
+        # vectors to avoid checking in 175 KB of dense test data.
+        (
+            '{"experience_generation":"old-token"}',
+            "7d683ea59ca9de83c0084419c4b57946f9261e0e5f3a6bc7c8e85b58bade283e",
+        ),
+        ("{}", "79633e694d8216c4b2c9b8aa387cd2b09c23ef054d9ff2f35563e291c00e7bf8"),
+    ],
+)
+def test_both_v2_splits_survive_journal_and_checkpoint_replay(properties, digest):
+    import hashlib
+
     store = JournalDouble()
     event = experience("prior-graph").model_copy(
         update={
@@ -455,13 +470,17 @@ def test_generation_in_v2_material_survives_journal_and_checkpoint_replay():
             ),
         }
     )
-    material, provenance = event.split_material(CONTENT_V2)
-    assert "old-token" in material and "old-token" not in provenance
-    assert "old-token" not in event.split_material()[0]
-    old = EncodedExperience(
-        event, vector_bytes(utf8_vectors(material)), b"", CONTENT_V2
+    material = (
+        '{"content":{"relations":[{"properties":'
+        + properties
+        + '}]},"kind":"output","role":"graph_bound_annotation"}'
     )
-    store.entries.append(JournalEntry(1, event.event_id, old.to_bytes(), None))
+    old = EncodedExperience(
+        event, vector_bytes(utf8_vectors(material)), b"", "cliste-utf8-content-v2"
+    ).to_bytes()
+    assert hashlib.sha256(old).hexdigest() == digest
+    assert "old-token" not in event.split_material()[0]
+    store.entries.append(JournalEntry(1, event.event_id, old, None))
     for expected_checkpoint in (False, True):
         assert (store.snapshot is not None) == expected_checkpoint
         memory = ContinuingMemory(store, "test-life")
@@ -469,10 +488,11 @@ def test_generation_in_v2_material_survives_journal_and_checkpoint_replay():
             service = coordinator(memory)
             receipt = service.admit(event)
             assert receipt.codec_version == CONTENT_V2
-            assert receipt.provenance == provenance
+            assert receipt.provenance is not None
+            assert ("old-token" in receipt.provenance) == (properties == "{}")
             assert service.readback(receipt).experience == event
             assert memory.sequence == 1
-            assert store.entries[0].payload == old.to_bytes()
+            assert store.entries[0].payload == old
             with pytest.raises(JournalConflictError):
                 service.admit(event.model_copy(update={"content_json": "{}"}))
         finally:
