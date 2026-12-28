@@ -834,3 +834,169 @@ def test_checkpoint_inspection_reports_observed_write_and_restore():
         assert record.correlation.event_id is None
     finally:
         restored.close()
+
+
+def test_direct_cues_depend_only_on_current_utterance():
+    encoder = ExperienceEncoder()
+
+    def encode(token, text):
+        item = experience(token).model_copy(
+            update={
+                "conversation_id": token,
+                "request_id": token,
+                "content_json": canonical_json(
+                    {
+                        "payload": {
+                            "text": text,
+                            "request": {"messages": [{"content": token}]},
+                            "request_id": token,
+                        }
+                    }
+                ),
+            }
+        )
+        return encoder.encode(item)
+
+    assert encode("one", "Nóinín 🦉").cues == encode("two", "Nóinín 🦉").cues
+    assert encode("one", "Nóinín 🦉").cues != encode("one", "Orchid 🦉").cues
+    assert encode("one", "").cues
+    assert not encoder.encode(experience("bare")).cues
+
+
+def test_turn_associations_survive_restart_and_exclude_self_and_later_turns():
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life", checkpoint_interval=2)
+
+    def observe(key, text):
+        return experience(key).model_copy(
+            update={"content_json": canonical_json({"payload": {"text": text}})}
+        )
+
+    earlier = observe("earlier", "Lichen on bronze")
+    reminder = observe("now", "Bronze leaf")
+    try:
+        service = coordinator(memory)
+        first = service.admit(earlier)
+        assert service.associate(first) == ()
+        service.admit(observe("distractor", "Unrelated"))
+        second = service.admit(reminder)
+        assert service.associate(second) == (first,)
+        later = service.admit(observe("later", "bronze"))
+        assert set(r.sequence for r in service.associate(later)) == {1, 3}
+        assert memory.sequence == 4
+    finally:
+        memory.close()
+    restored = ContinuingMemory(journal, "test-life")
+    try:
+        service = coordinator(restored)
+        assert service.admit(reminder) == second
+        assert service.associate(second) == (first,)
+        assert service.readback(first).experience == earlier
+        assert service.associate(first) == ()
+        assert restored.sequence == 4
+    finally:
+        restored.close()
+
+
+def test_redelivery_joins_original_unbounded_turn_before_and_after_checkpoint():
+    from sophia.cognition.experience_content import MAX_TEXT_CUES, text_cues
+    from sophia.cognition.experience import WIDTH
+
+    store = JournalDouble()
+    text = " ".join(f"word{i}" for i in range(MAX_TEXT_CUES + 5))
+    turn = experience("redelivered").model_copy(
+        update={"content_json": canonical_json({"payload": {"text": text}})}
+    )
+    old = EncodedExperience(
+        turn,
+        vector_bytes(utf8_vectors(turn.split_material(CONTENT_V2)[0])),
+        vector_bytes(text_cues(text, WIDTH, codec="text-regions-v1")),
+        CONTENT_V2,
+        text_cue_codec="text-regions-v1",
+    )
+    store.entries.append(JournalEntry(1, turn.event_id, old.to_bytes(), None))
+    assert old.cues != ExperienceEncoder().encode(turn).cues
+    for expected_checkpoint in (False, True):
+        assert (store.snapshot is not None) == expected_checkpoint
+        memory = ContinuingMemory(store, "test-life")
+        try:
+            service = coordinator(memory)
+            original = service.admit(turn)
+            assert original.codec_version == CONTENT_V2 and original.sequence == 1
+            assert vector_bytes(service.readback(original).cues) == old.cues
+            assert store.entries[0].payload == old.to_bytes()
+            with pytest.raises(JournalConflictError):
+                service.admit(turn, utf8_vectors("changed"))
+            with pytest.raises(JournalConflictError):
+                service.admit(turn.model_copy(update={"content_json": "{}"}))
+            assert memory.sequence == 1
+        finally:
+            memory.close()
+
+
+def test_local_cue_budget_preserves_the_full_utterance_and_replay():
+    from sophia.cognition.experience_content import MAX_TEXT_CUES
+    from sophia.cognition.experience import WIDTH
+
+    text = " ".join(f"word{i}" for i in range(10_000)) + " 🦉 end"
+    event = experience("long").model_copy(
+        update={"content_json": canonical_json({"payload": {"text": text}})}
+    )
+    encoded = ExperienceEncoder().encode(event)
+    assert len(vector_rows(encoded.cues)) == MAX_TEXT_CUES
+    assert len(encoded.cues) == MAX_TEXT_CUES * WIDTH * 8
+    material = read_utf8(vector_rows(encoded.material))
+    assert (
+        Experience.from_material(material, event.split_material()[1]).utterance()
+        == text
+    )
+    assert EncodedExperience.from_bytes(encoded.to_bytes()) == encoded
+
+
+def test_derived_text_cues_replay_exactly_and_reject_codec_drift():
+    import json
+
+    utterance = experience("spoken").model_copy(
+        update={
+            "content_json": canonical_json({"payload": {"text": "Café 東京 x x 🦉"}})
+        }
+    )
+    encoder = ExperienceEncoder()
+    episode = encoder.encode(utterance)
+    assert EncodedExperience.from_bytes(episode.to_bytes()) == episode
+    bare = encoder.encode(utterance, vector_rows(b"", allow_empty=True))
+    assert len(episode.to_bytes()) - len(bare.to_bytes()) < 256
+    explicit = encoder.encode(utterance, utf8_vectors("other"))
+    old = replace(episode, text_cue_codec="text-regions-v1")
+    assert EncodedExperience.from_bytes(old.to_bytes()) == old
+    assert not explicit.derived_text_cues
+    assert EncodedExperience.from_bytes(explicit.to_bytes()) == explicit
+    data = json.loads(episode.to_bytes())
+    data["cues"]["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="reconstructed"):
+        EncodedExperience.from_bytes(canonical_json(data).encode("utf-8"))
+
+
+def test_turn_derivation_retries_legacy_observation_without_changing_memory():
+    store = JournalDouble()
+    event = experience("early").model_copy(
+        update={"content_json": canonical_json({"payload": {"text": "early turn"}})}
+    )
+    old = EncodedExperience(
+        event,
+        vector_bytes(utf8_vectors(event.wire_text())),
+        b"",
+        LEGACY_CODEC_VERSION,
+    )
+    store.entries.append(JournalEntry(1, event.event_id, old.to_bytes(), None))
+    memory = ContinuingMemory(store, "test-life")
+    try:
+        service = coordinator(memory)
+        prior = service.admit(event)
+        assert prior.codec_version == LEGACY_CODEC_VERSION
+        assert service.associate(prior) == ()
+        assert memory.sequence == 1
+        with pytest.raises(JournalConflictError):
+            service.admit(event, utf8_vectors("new explicit cue"))
+    finally:
+        memory.close()

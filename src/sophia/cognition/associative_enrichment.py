@@ -34,6 +34,7 @@ AssociationCandidateDisposition = Literal[
     "excluded_conversation",
     "excluded_request",
     "excluded_role",
+    "excluded_binding",
     "not_assessed",
     "eligible_no_extra",
     "eligible_supporting",
@@ -360,6 +361,7 @@ class AssociationQuery:
         inspected: dict[str, int | float | str | None] = {}
         candidates: list[AssociationCandidateInspection] | None = None
         assessing_index: int | None = None
+        excluded_bindings: set[int] = set()
         cues = tuple(binding.reference for binding in bindings)
         evidence: tuple[AssociationEvidence, ...] = ()
         matched_count = 0
@@ -474,9 +476,19 @@ class AssociationQuery:
             supporting = 0
             for (index, match), observed in zip(applicable, evidence, strict=True):
                 assessing_index = index
-                extras, candidate = self._additional_bindings(
+                checked = self._additional_bindings(
                     match, observed, required, historical, current
                 )
+                if checked is None:
+                    excluded_bindings.add(index)
+                    update_candidate(
+                        index,
+                        disposition="excluded_binding",
+                        reason="same content cue belongs to a different graph node",
+                    )
+                    assessing_index = None
+                    continue
+                extras, candidate = checked
                 if candidates is not None and index < len(candidates):
                     update_candidate(
                         index,
@@ -533,6 +545,14 @@ class AssociationQuery:
         if assessing_index is not None:
             update_candidate(assessing_index, disposition=status, reason=reason)
 
+        if excluded_bindings:
+            evidence = tuple(
+                item
+                for (index, _), item in zip(applicable, evidence, strict=True)
+                if index not in excluded_bindings
+            )
+            inspected["eligible_count"] = len(evidence)
+
         result = AssociationResult(
             status=status,
             cues=cues,
@@ -568,7 +588,7 @@ class AssociationQuery:
         required: dict[GraphBindingRef, torch.Tensor],
         historical: dict[GraphBindingRef, GraphBinding],
         current: dict[GraphBindingRef, GraphBinding | None],
-    ) -> tuple[set[GraphBindingRef], AssociationContribution]:
+    ) -> tuple[set[GraphBindingRef], AssociationContribution] | None:
         experience = match.experience
         if (
             experience.kind != ExperienceKind.PROCESSING_RESULT
@@ -599,10 +619,23 @@ class AssociationQuery:
                 raise _Decline(
                     "invalid", "retained member differs from the exact query cue"
                 )
-        if not set(required).issubset(annotation.bindings):
-            raise _Decline(
-                "invalid", "a recalled annotation lacks the required exact graph cues"
-            )
+        # A content hit is a candidate. The graph still requires the actual
+        # reference. A verified namesake is irrelevant to this query, while
+        # unexplained mismatches must still fail validation.
+        missing = required.keys() - annotation.bindings
+        if missing:
+            for ref in missing:
+                if not any(
+                    other.node_uuid != ref.node_uuid
+                    and other.meaning_digest == ref.meaning_digest
+                    and other.vector_digest == ref.vector_digest
+                    for other in annotation.bindings
+                ):
+                    raise _Decline(
+                        "invalid",
+                        "a recalled annotation lacks the required exact graph cues",
+                    )
+            return None
         if not annotation.bindings_complete:
             raise _Decline(
                 "ambiguous", "a matching experience has unresolved graph bindings"

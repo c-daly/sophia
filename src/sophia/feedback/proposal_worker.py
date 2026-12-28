@@ -110,6 +110,29 @@ class ProposalWorker:
             event_id = _identifier(delivery.event_id)
             conversation_id = _identifier(delivery.conversation_id)
             request_id = _identifier(delivery.request_id)
+            # Inspection links are candidates for reflection, separate from answer context.
+            references = []
+            if event_id:
+                references.append(
+                    EvidenceReference(
+                        kind="occurrence",
+                        id=receipt.event_id,
+                        life_id=receipt.life_id,
+                        digest=receipt.whole_digest,
+                        relation="admitted",
+                    )
+                )
+                for earlier in outcome.associations[:3]:
+                    if _identifier(earlier.event_id):
+                        references.append(
+                            EvidenceReference(
+                                kind="occurrence",
+                                id=earlier.event_id,
+                                life_id=earlier.life_id,
+                                digest=earlier.whole_digest,
+                                relation="associated",
+                            )
+                        )
             self._observation = _DeliveryObservation(
                 correlation=CognitiveCorrelation(
                     life_id=receipt.life_id,
@@ -133,19 +156,7 @@ class ProposalWorker:
                     if event_id and conversation_id and request_id
                     else "partial"
                 ),
-                references=(
-                    (
-                        EvidenceReference(
-                            kind="occurrence",
-                            id=receipt.event_id,
-                            life_id=receipt.life_id,
-                            digest=receipt.whole_digest,
-                            relation="admitted",
-                        ),
-                    )
-                    if event_id
-                    else ()
-                ),
+                references=tuple(references),
             )
             self._observe_delivery("processed")
             publication = outcome.language_decision

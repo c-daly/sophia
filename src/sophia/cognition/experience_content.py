@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import re
 from typing import Any, cast
 
 import torch
@@ -129,3 +130,34 @@ def content_cue(content: Mapping[str, Any], width: int) -> torch.Tensor:
     return cast(
         torch.Tensor, bundle(torch.stack([row.roll(i) for i, row in enumerate(rows)]))
     )
+
+
+# 32 complex64 rows at width 2048 cost 512 KiB per utterance. The complete
+# utterance is independently encoded as material, even when this budget fills.
+MAX_TEXT_CUES = 32
+TEXT_CUE_CODEC = "text-regions-v2"
+
+
+def text_cues(text: str, width: int, *, codec: str = TEXT_CUE_CODEC) -> torch.Tensor:
+    """Encode distinct local regions for independent recall alongside the lossless whole.
+
+    These are literal text cues. Preserve the original spelling, order and
+    repetition in the material. Only the local boundary normalizes case.
+    """
+    if codec == "text-regions-v1":
+        # Earlier experimental journals require their exact original members.
+        regions = dict.fromkeys(re.findall(r"\w+|[^\w\s]", text.casefold()))
+        if not regions:
+            regions[text] = None
+    elif codec == TEXT_CUE_CODEC:
+        regions = {}
+        for match in re.finditer(r"\w+|[^\w\s]", text.casefold()):
+            # Bound a single unbroken token's temporary encoding too.
+            regions[match.group()[:128]] = None
+            if len(regions) == MAX_TEXT_CUES:
+                break
+        if not regions:
+            regions[text[:128]] = None
+    else:
+        raise ValueError("unknown local text cue codec")
+    return torch.stack([content_cue({"text": part}, width) for part in regions])

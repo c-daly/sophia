@@ -25,9 +25,11 @@ from sophia.cognition.experience import (
     EncodedExperience,
     Experience,
     ExperienceDecoder,
+    ExperienceEncoder,
     RecalledOccurrence,
     vector_rows,
 )
+from sophia.cognition.experience_content import text_cues
 from sophia.cognition.experience_store import (
     Checkpoint,
     CorruptExperienceStore,
@@ -415,14 +417,30 @@ class ContinuingMemory:
                     and encoded.experience.role == "graph_bound_annotation"
                     and not encoded.cues
                 )
-                if retained.experience != encoded.experience or (
-                    not retired_graph_cues
-                    and not byte_equal(
-                        retained.cues, vector_rows(encoded.cues, allow_empty=True)
+                if retained.experience != encoded.experience:
+                    raise JournalConflictError("conflicting replay of a legacy event")
+                if retired_graph_cues or byte_equal(
+                    retained.cues, vector_rows(encoded.cues, allow_empty=True)
+                ):
+                    return prior
+                # Turns may predate local cues or use the original region recipe.
+                # Preserve the retained occurrence only for an exact derived retry.
+                text = encoded.experience.utterance()
+                if (
+                    text is not None
+                    and encoded.derived_text_cues
+                    and ExperienceEncoder().encode(encoded.experience).cues
+                    == encoded.cues
+                    and (
+                        not len(retained.cues)
+                        or byte_equal(
+                            retained.cues,
+                            text_cues(text, WIDTH, codec="text-regions-v1"),
+                        )
                     )
                 ):
-                    raise JournalConflictError("conflicting replay of a legacy event")
-                return prior
+                    return prior
+                raise JournalConflictError("conflicting replay of a legacy event")
             self._dirty = True
             entry = self._store.append(
                 self._life_id,
@@ -482,6 +500,43 @@ class ContinuingMemory:
             return RecalledOccurrence(
                 receipt, material, members[1:], whole, inner, time_vector
             )
+
+    def associate(self, receipt: AdmissionReceipt) -> tuple[AdmissionReceipt, ...]:
+        """Recall earlier wholes sharing a cue, ordered by Cliste's joint evidence.
+
+        Preserve weak links and ties as candidates. Limit the history to the
+        original prefix even if a delivery is retried after other admissions.
+        """
+        with self._lock:
+            self._ensure_ready()
+            cues = self.readback(receipt).cues
+            if not len(cues):
+                return ()
+            view = self._memory.read_view()
+
+        # Cliste scores each question member against each experience. Each journal
+        # entry owns two occurrences, inner material followed by the outer whole.
+        # Score outside the writer lock so new observations can still enter.
+        scores = view.scores(cues, experiences=True)[
+            :, 1 : 2 * (receipt.sequence - 1) : 2
+        ]
+        positions = (
+            (scores >= ASSOCIATION_RECALL_MINIMUM).any(dim=0).nonzero().flatten()
+        )
+        strengths = scores.index_select(1, positions).mean(dim=0)
+        order = positions[strengths.argsort(descending=True, stable=True)].tolist()
+
+        with self._lock:
+            self._ensure_ready()
+            earlier = []
+            for index in order:
+                previous = view.whole_at(2 * index + 1)
+                prior = self._receipts[content_digest(previous)]
+                if prior.sequence != index + 1:
+                    raise ValueError("association disagrees with the retained sequence")
+                earlier.append(prior)
+            self._renew_lease()
+            return tuple(earlier)
 
     def recall(
         self, cues: torch.Tensor, *, minimum: float = ASSOCIATION_RECALL_MINIMUM
