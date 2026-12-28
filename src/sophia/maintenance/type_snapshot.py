@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+from threading import Lock
 from typing import Any
 
 from sophia.maintenance.realms import GRAFTABLE_REALMS, STRUCTURAL_ROOTS
@@ -27,6 +28,10 @@ logger = logging.getLogger(__name__)
 
 REDIS_KEY = "logos:ontology:types"
 RELATIONS_KEY = "logos:ontology:relations"
+
+# Ingestion and maintenance run on separate threads of the Sophia writer.
+# Take the lock before reading the graph so a slow refresh cannot publish last.
+_relation_publish_lock = Lock()
 
 
 def _write_snapshot(redis: Any, key: str, snapshot: dict, notify: bool) -> None:
@@ -42,8 +47,9 @@ def publish_relation_snapshot(hcg: Any, redis: Any, *, notify: bool = True) -> i
     if redis is None or hcg is None:
         return 0
     try:
-        snapshot = hcg.get_relation_vocabulary()
-        _write_snapshot(redis, RELATIONS_KEY, snapshot, notify)
+        with _relation_publish_lock:
+            snapshot = hcg.get_relation_vocabulary()
+            _write_snapshot(redis, RELATIONS_KEY, snapshot, notify)
         return len(snapshot)
     except Exception:
         logger.exception("Failed to publish relation snapshot to Redis")
