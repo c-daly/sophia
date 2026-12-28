@@ -205,8 +205,11 @@ class Neo4jGraphBindingRegistry:
             for statement in (
                 "CREATE CONSTRAINT sophia_graph_binding_id IF NOT EXISTS "
                 "FOR (b:SophiaGraphBinding) REQUIRE (b.life_id,b.binding_id) IS UNIQUE",
-                "CREATE CONSTRAINT sophia_graph_binding_vector IF NOT EXISTS "
-                "FOR (b:SophiaGraphBinding) REQUIRE (b.life_id,b.vector_digest) IS UNIQUE",
+                # Older stores treated the content cue as a node identity. Keep
+                # all records and the binding ID constraint when upgrading.
+                "DROP CONSTRAINT sophia_graph_binding_vector IF EXISTS",
+                "CREATE INDEX sophia_graph_binding_cue IF NOT EXISTS "
+                "FOR (b:SophiaGraphBinding) ON (b.life_id,b.vector_digest)",
             ):
                 session.run(statement).consume()
         self._schema_ready = True
@@ -256,9 +259,11 @@ class Neo4jGraphBindingRegistry:
         digest = content_digest(cue)
         match = tx.run(
             "MATCH (b:SophiaGraphBinding {life_id:$life,vector_digest:$digest}) "
-            "RETURN b.binding_id AS binding_id",
+            "WHERE b.meaning_digest IS NULL OR b.meaning_digest <> $meaning "
+            "RETURN b.binding_id AS binding_id LIMIT 1",
             life=self._life_id,
             digest=digest,
+            meaning=meaning_digest,
         ).single()
         if match is not None:
             logger.warning("Graph cue collision; no additional binding established")

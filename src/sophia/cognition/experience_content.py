@@ -31,6 +31,7 @@ _REFERENCES = frozenset(
         "sha256",
         "embedding_reference",
         "user_generation",
+        "experience_generation",
         "decision_key",
         "delivery_key",
         "idempotency_key",

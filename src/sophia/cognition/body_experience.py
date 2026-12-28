@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+from itertools import chain
 import logging
 import math
 from statistics import mean
@@ -12,6 +14,7 @@ from uuid import uuid4
 import torch
 
 from sophia.cognition.experience import (
+    LEGACY_CODEC_VERSION,
     WIDTH,
     Experience,
     ExperienceKind,
@@ -35,6 +38,20 @@ class BodySession(Protocol):
 def action_cue(interface: dict[str, Any], command: dict[str, Any]) -> torch.Tensor:
     """Use the experienced interface and command as the action cue."""
     return content_cue({"interface": interface, "command": command}, WIDTH)[None]
+
+
+def _legacy_action_cue(
+    interface: dict[str, Any], command: dict[str, Any]
+) -> torch.Tensor:
+    """Read-only lookup for cues retained by the original journal codec."""
+    digest = hashlib.sha256(
+        canonical_json({"interface": interface, "command": command}).encode()
+    ).digest()
+    generator = torch.Generator(device="cpu").manual_seed(
+        int.from_bytes(digest[:8], "big")
+    )
+    phase = torch.rand(WIDTH, generator=generator) * math.tau
+    return torch.polar(torch.ones_like(phase), phase).unsqueeze(0)
 
 
 class BodyEffectLoop:
@@ -113,7 +130,22 @@ class BodyEffectLoop:
         samples = []
         events = []
         expected, _ = separate(command)
-        for decoded in self.memory.recall(action_cue(self.interface, command)):
+        current = self.memory.recall(action_cue(self.interface, command))
+        # Replay retains the original bytes. Restrict the compatibility query
+        # to historical records so a shared hit cannot count twice.
+        historical = (
+            item
+            for item in self.memory.recall(_legacy_action_cue(self.interface, command))
+            if item.receipt.codec_version == LEGACY_CODEC_VERSION
+        )
+        for decoded in chain(
+            (
+                item
+                for item in current
+                if item.receipt.codec_version != LEGACY_CODEC_VERSION
+            ),
+            historical,
+        ):
             event = decoded.experience
             content = event.content
             if (

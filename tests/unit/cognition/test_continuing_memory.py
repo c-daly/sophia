@@ -241,6 +241,58 @@ def test_body_policy_uses_observed_consequences_and_rejects_uncertain_feedback()
         memory.close()
 
 
+def test_old_action_outcomes_remain_available_after_upgrade():
+    import hashlib
+    import math
+
+    from sophia.cognition.experience import WIDTH
+
+    store = JournalDouble()
+    body = BodyDouble(store)
+    command = {"pulse": [0.5]}
+    interface = {k: body.describe()[k] for k in ("sensors", "actuators", "clock")}
+    # Frozen pre-upgrade encoding, independent of the active writer.
+    digest = hashlib.sha256(
+        canonical_json({"interface": interface, "command": command}).encode()
+    ).digest()
+    rng = torch.Generator(device="cpu").manual_seed(int.from_bytes(digest[:8], "big"))
+    phase = torch.rand(WIDTH, generator=rng) * math.tau
+    old_cue = torch.polar(torch.ones_like(phase), phase).unsqueeze(0)
+    event = experience("old").model_copy(
+        update={
+            "role": "body_action_result",
+            "kind": ExperienceKind.OBSERVATION,
+            "source": "body",
+            "content_json": canonical_json(
+                {"command": command, "status": "observed", "effect": 3.0}
+            ),
+        }
+    )
+    retained = EncodedExperience(
+        event,
+        vector_bytes(utf8_vectors(event.wire_text())),
+        vector_bytes(old_cue),
+        LEGACY_CODEC_VERSION,
+    )
+    store.entries.append(JournalEntry(1, event.event_id, retained.to_bytes(), None))
+    memory = ContinuingMemory(store, "test-life")
+    try:
+        loop = BodyEffectLoop(coordinator(memory), body)
+        assert loop.choose([command], 1) == {
+            "command": command,
+            "effect": 3.0,
+            "events": ["old"],
+        }
+        assert loop.choose([{"pulse": [-0.5]}], 1) is None
+        new = loop.execute(command, decision={})
+        prediction = loop.predict(command)
+        assert prediction["effect"] == 2.0
+        assert sorted(prediction["events"]) == sorted(["old", new["event_id"]])
+        assert store.entries[0].payload == retained.to_bytes()
+    finally:
+        memory.close()
+
+
 def test_body_command_is_not_dispatched_when_intent_admission_fails():
     journal = JournalDouble()
     memory = ContinuingMemory(journal, "test-life")
@@ -390,6 +442,40 @@ def identified_event(token: str) -> Experience:
             ),
         }
     )
+
+
+def test_claim_delivery_generation_is_provenance_only():
+    from sophia.ingestion.conversation_delivery import _generation
+    from sophia.ingestion.proposal_processor import _claim_provenance
+
+    def statement(token: str) -> Experience:
+        event = experience("graph")
+        delivery = {
+            "role": "user",
+            "conversation_id": token,
+            "request_id": token,
+            "generation": _generation(token, token, event.occurred_at, 1),
+        }
+        _, props = _claim_provenance({"metadata": {"experience_delivery": delivery}})
+        assert props["experience_generation"] == delivery["generation"]
+        return event.model_copy(
+            update={
+                "content_json": canonical_json(
+                    {
+                        "payload": {
+                            "relations": [{"relation": "near", "properties": props}]
+                        }
+                    }
+                )
+            }
+        )
+
+    a, b = statement("one"), statement("two")
+    first, second = ExperienceEncoder().encode(a), ExperienceEncoder().encode(b)
+    assert first.material == second.material
+    assert a.content != b.content
+    for event in (a, b):
+        assert Experience.from_material(*event.split_material()) == event
 
 
 def test_identifiers_affect_bookkeeping_only_even_in_nested_graph_material():
