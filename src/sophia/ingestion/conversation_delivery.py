@@ -349,6 +349,8 @@ class DeliveryOutcome:
     graph_result: dict[str, Any] | None = None
     language_decision: LanguageDecisionPublication | None = None
     followup_communication: FollowupSelectionResult | None = None
+    # Internal candidates only. A shared cue does not establish a graph fact.
+    associations: tuple[AdmissionReceipt, ...] = ()
 
 
 class ConversationDeliveryCoordinator:
@@ -405,24 +407,30 @@ class ConversationDeliveryCoordinator:
                 if delivery.kind == "proposal"
                 else delivery.payload
             )
-            receipt = self._admit(
-                Experience(
-                    life_id=self._experiences.life_id,
-                    event_id=delivery.event_id,
-                    conversation_id=delivery.conversation_id,
-                    request_id=delivery.request_id,
-                    kind=delivery.experience_kind,
-                    source=delivery.source,
-                    role=delivery.role,
-                    occurred_at=delivery.occurred_at,
-                    produced_at=delivery.produced_at,
-                    related_event_ids=delivery.related_event_ids,
-                    content_json=canonical_json(
-                        {"payload": material, "generation": delivery.generation}
-                    ),
-                )
+            experience = Experience(
+                life_id=self._experiences.life_id,
+                event_id=delivery.event_id,
+                conversation_id=delivery.conversation_id,
+                request_id=delivery.request_id,
+                kind=delivery.experience_kind,
+                source=delivery.source,
+                role=delivery.role,
+                occurred_at=delivery.occurred_at,
+                produced_at=delivery.produced_at,
+                related_event_ids=delivery.related_event_ids,
+                content_json=canonical_json(
+                    {"payload": material, "generation": delivery.generation}
+                ),
             )
+            receipt = self._admit(experience)
             if delivery.kind == "experience":
+                associations = (
+                    self._experiences.associate(
+                        receipt, conversation_id=delivery.conversation_id
+                    )
+                    if experience.utterance() is not None
+                    else ()
+                )
                 # A failed extraction has no new graph result; its known outcome
                 # supersedes the earlier generation without asserting absence of facts.
                 raw_origin = (
@@ -474,6 +482,7 @@ class ConversationDeliveryCoordinator:
                     ),
                     language_decision=publication,
                     followup_communication=followup,
+                    associations=associations,
                 )
             if defer_graph:
                 return DeliveryOutcome(delivery, receipt)

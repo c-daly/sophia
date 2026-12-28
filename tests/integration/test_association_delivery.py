@@ -162,6 +162,68 @@ def services(hcg, life, nodes):
     )
 
 
+@pytest.mark.parametrize("names", [[], ["maria"]], ids=["no-graph-cue", "graph-cue"])
+def test_direct_turn_association_precedes_and_survives_graph_processing(
+    graph_life, names, monkeypatch
+):
+    graph, life, nodes = graph_life
+    memory, experiences, store, intake = services(graph, life, nodes)
+    seen = []
+    original = experiences.associate
+
+    def record(receipt, *, conversation_id):
+        seen.append(receipt.sequence)
+        return original(receipt, conversation_id=conversation_id)
+
+    monkeypatch.setattr(experiences, "associate", record)
+
+    def message(token, role, text):
+        return {
+            "version": 1,
+            "kind": "experience",
+            "id": f"transport-{token}",
+            "event_id": token,
+            "conversation_id": "chat",
+            "request_id": f"turn-{token}",
+            "source": "hermes",
+            "role": role,
+            "occurred_at": now,
+            "created_at": now,
+            "experience_kind": "observation" if role == "user" else "output",
+            "payload": {"text": text},
+        }
+
+    now = datetime.now(timezone.utc).isoformat()
+    first = message("first", "user", "Alabaster glows")
+    output = message("output", "assistant", "A passing thought")
+    later = message("later", "user", "Remember alabaster?")
+    try:
+        start = intake.process_message(first, defer_graph=True)
+        assert not start.associations and start.context is None
+        silent = intake.process_message(output, defer_graph=True)
+        assert silent.context is None
+        result = intake.process_message(later, defer_graph=True)
+        assert result.associations == (start.receipt,)
+        assert seen == [1, 2, 3]
+        assert memory.sequence == 3
+        assert result.context is None
+        assert result.language_decision is None
+
+        # Independently run the existing grounded path and check the graph outcome.
+        request = proposal("separate", names, text="Remember alabaster?")
+        graph_result = intake.process_proposal(request)
+        assert graph_result.graph_result is not None
+        assert store.load(request.proposal_id).result.status == (
+            "miss" if names else "no_cue"
+        )
+        assert seen == [1, 2, 3]
+        retained = memory.sequence
+        assert intake.process_message(later, defer_graph=True) == result
+        assert memory.sequence == retained
+    finally:
+        memory.close()
+
+
 def test_recalls_actual_prior_material_and_retries_original_decision(
     graph_life, monkeypatch
 ):

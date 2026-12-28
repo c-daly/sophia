@@ -80,6 +80,27 @@ class ExperienceCoordinator:
                 span.set_status(StatusCode.ERROR, type(error).__name__)
                 raise
 
+    def associate(
+        self, receipt: AdmissionReceipt, *, conversation_id: str | None = None
+    ) -> tuple[AdmissionReceipt, ...]:
+        """Keep spontaneous associations available separately from grounded evidence."""
+        with tracer.start_as_current_span(
+            "sophia.memory.associate",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            try:
+                related = self._memory.associate(receipt)
+            except Exception as error:
+                span.set_status(StatusCode.ERROR, type(error).__name__)
+                raise
+            span.set_attribute("memory.association_count", len(related))
+            if conversation_id is not None:
+                related = tuple(
+                    prior for prior in related if prior.in_conversation(conversation_id)
+                )
+            return related
+
     def recall(self, cues: torch.Tensor) -> tuple[DecodedExperience, ...]:
         with tracer.start_as_current_span(
             "sophia.memory.recall",

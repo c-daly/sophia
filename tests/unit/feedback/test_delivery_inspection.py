@@ -156,3 +156,33 @@ async def test_delivery_failures_leave_retry_evidence(delivery_parts, failure):
     records = recorder.records_for_event("event")
     assert records[-1].outcome == "acked"
     assert len({r.record_id for r in records}) == len(records)
+
+
+def test_turn_inspection_reports_bounded_associations_separately_from_context(
+    delivery_parts,
+):
+    worker, _, intake, recorder = delivery_parts
+    first = intake.process_message.return_value
+    observation = first.delivery.model_copy(
+        update={
+            "kind": "experience",
+            "experience_kind": ExperienceKind.OBSERVATION,
+            "generation": None,
+            "payload": {"text": "private utterance"},
+        }
+    )
+    related = tuple(
+        first.receipt.model_copy(update={"sequence": i, "event_id": f"earlier-{i}"})
+        for i in range(1, 6)
+    )
+    outcome = DeliveryOutcome(observation, first.receipt, associations=related)
+    worker._observe_processed(outcome)
+    processed = recorder.snapshot().records[-1]
+    assert [(r.relation, r.id) for r in processed.references] == [
+        ("admitted", "event"),
+        ("associated", "earlier-1"),
+        ("associated", "earlier-2"),
+        ("associated", "earlier-3"),
+    ]
+    assert "private utterance" not in processed.model_dump_json()
+    assert outcome.context is None
