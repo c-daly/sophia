@@ -12,6 +12,7 @@ from cliste.codecs.text import read_utf8, utf8_vectors
 from sophia.cognition.body_experience import BodyEffectLoop, action_cue
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.experience import (
+    CONTENT_V2,
     LEGACY_CODEC_VERSION,
     AdmissionReceipt,
     EncodedExperience,
@@ -442,6 +443,40 @@ def identified_event(token: str) -> Experience:
             ),
         }
     )
+
+
+def test_generation_in_v2_material_survives_journal_and_checkpoint_replay():
+    store = JournalDouble()
+    event = experience("prior-graph").model_copy(
+        update={
+            "role": "graph_bound_annotation",
+            "content_json": canonical_json(
+                {"relations": [{"properties": {"experience_generation": "old-token"}}]}
+            ),
+        }
+    )
+    material, provenance = event.split_material(CONTENT_V2)
+    assert "old-token" in material and "old-token" not in provenance
+    assert "old-token" not in event.split_material()[0]
+    old = EncodedExperience(
+        event, vector_bytes(utf8_vectors(material)), b"", CONTENT_V2
+    )
+    store.entries.append(JournalEntry(1, event.event_id, old.to_bytes(), None))
+    for expected_checkpoint in (False, True):
+        assert (store.snapshot is not None) == expected_checkpoint
+        memory = ContinuingMemory(store, "test-life")
+        try:
+            service = coordinator(memory)
+            receipt = service.admit(event)
+            assert receipt.codec_version == CONTENT_V2
+            assert receipt.provenance == provenance
+            assert service.readback(receipt).experience == event
+            assert memory.sequence == 1
+            assert store.entries[0].payload == old.to_bytes()
+            with pytest.raises(JournalConflictError):
+                service.admit(event.model_copy(update={"content_json": "{}"}))
+        finally:
+            memory.close()
 
 
 def test_claim_delivery_generation_is_provenance_only():

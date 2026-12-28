@@ -18,6 +18,7 @@ from neo4j import ManagedTransaction
 
 from sophia.cognition.experience import (
     CODEC_VERSION,
+    LEGACY_CODEC_VERSION,
     READABLE_CODECS,
     WIDTH,
     AdmissionReceipt,
@@ -219,8 +220,8 @@ class ContinuingMemory:
             sequence=sequence,
             codec_version=encoded.codec_version,
             provenance=(
-                encoded.experience.split_material()[1]
-                if encoded.codec_version == CODEC_VERSION
+                encoded.experience.split_material(encoded.codec_version)[1]
+                if encoded.codec_version != LEGACY_CODEC_VERSION
                 else None
             ),
             whole_digest=content_digest(whole),
@@ -235,7 +236,9 @@ class ContinuingMemory:
         self, sequence: int, event_id: str, payload: bytes
     ) -> AdmissionReceipt:
         receipt = AdmissionReceipt.model_validate_json(payload)
-        if (receipt.codec_version == CODEC_VERSION) != (receipt.provenance is not None):
+        if (receipt.codec_version != LEGACY_CODEC_VERSION) != (
+            receipt.provenance is not None
+        ):
             raise ValueError("receipt provenance disagrees with the experience codec")
         if (
             receipt.life_id,
@@ -412,7 +415,8 @@ class ContinuingMemory:
                 retained = ExperienceDecoder().decode(self.readback(prior))
                 # Pending legacy graph deliveries no longer submit the old ID cues.
                 retired_graph_cues = (
-                    encoded.experience.role == "graph_bound_annotation"
+                    prior.codec_version == LEGACY_CODEC_VERSION
+                    and encoded.experience.role == "graph_bound_annotation"
                     and not encoded.cues
                 )
                 if retained.experience != encoded.experience or (

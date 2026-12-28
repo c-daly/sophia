@@ -25,8 +25,9 @@ from sophia.cognition.tensors import content_digest
 
 WIDTH = 2048
 LEGACY_CODEC_VERSION = "cliste-utf8-0.2.0"
-CODEC_VERSION = "cliste-utf8-content-v2"
-READABLE_CODECS = {LEGACY_CODEC_VERSION, CODEC_VERSION}
+CONTENT_V2 = "cliste-utf8-content-v2"
+CODEC_VERSION = "cliste-utf8-content-v3"
+READABLE_CODECS = {LEGACY_CODEC_VERSION, CONTENT_V2, CODEC_VERSION}
 VECTOR_BYTES = WIDTH * np.dtype("<c8").itemsize
 
 
@@ -86,9 +87,13 @@ class Experience(BaseModel):
         data["content"] = self.content
         return canonical_json(data)
 
-    def split_material(self) -> tuple[str, str]:
+    def split_material(self, codec_version: str = CODEC_VERSION) -> tuple[str, str]:
         """Keep event identity and provenance in Sophia's durable receipt."""
-        content, omitted = separate(self.content)
+        if codec_version not in (CONTENT_V2, CODEC_VERSION):
+            raise ValueError("incompatible content codec")
+        content, omitted = separate(
+            self.content, retain_generation=codec_version == CONTENT_V2
+        )
         material = canonical_json(
             {"kind": self.kind.value, "role": self.role, "content": content}
         )
@@ -96,13 +101,15 @@ class Experience(BaseModel):
         return material, canonical_json({"header": header, "omitted": omitted})
 
     @classmethod
-    def from_material(cls, text: str, provenance: str) -> Experience:
+    def from_material(
+        cls, text: str, provenance: str, codec_version: str = CODEC_VERSION
+    ) -> Experience:
         data = json.loads(text)
         detached = json.loads(provenance)
         restore(data["content"], detached["omitted"])
         data.update(detached["header"])
         experience = cls.from_wire_text(canonical_json(data))
-        if experience.split_material() != (text, provenance):
+        if experience.split_material(codec_version) != (text, provenance):
             raise ValueError("invalid experience material or provenance")
         return experience
 
@@ -197,7 +204,7 @@ class EncodedExperience:
         expected = (
             self.experience.wire_text()
             if self.codec_version == LEGACY_CODEC_VERSION
-            else self.experience.split_material()[0]
+            else self.experience.split_material(self.codec_version)[0]
         )
         if read_utf8(vector_rows(self.material)) != expected:
             raise ValueError("encoded material does not recover its experience")
@@ -283,7 +290,9 @@ class ExperienceDecoder:
         else:
             if receipt.provenance is None:
                 raise ValueError("missing experience provenance")
-            experience = Experience.from_material(text, receipt.provenance)
+            experience = Experience.from_material(
+                text, receipt.provenance, receipt.codec_version
+            )
         if (experience.life_id, experience.event_id, experience.occurred_at) != (
             receipt.life_id,
             receipt.event_id,

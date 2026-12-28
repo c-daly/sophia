@@ -77,7 +77,9 @@ def _detached(key: str, parent: dict[str, JsonValue]) -> bool:
     return False
 
 
-def separate(value: JsonValue) -> tuple[JsonValue, list[JsonValue]]:
+def separate(
+    value: JsonValue, *, retain_generation: bool = False
+) -> tuple[JsonValue, list[JsonValue]]:
     """Keep omitted fields and their paths outside the state for lossless readback."""
     omitted: list[JsonValue] = []
 
@@ -85,7 +87,10 @@ def separate(value: JsonValue) -> tuple[JsonValue, list[JsonValue]]:
         if isinstance(item, dict):
             result: dict[str, JsonValue] = {}
             for key, child in item.items():
-                if _detached(key, item):
+                # Only the historical content-v2 journal included this field.
+                if _detached(key, item) and not (
+                    retain_generation and key == "experience_generation"
+                ):
                     omitted.append([path, key, child])
                 else:
                     result[key] = visit(child, [*path, key])
