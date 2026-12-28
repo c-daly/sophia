@@ -1,0 +1,135 @@
+"""Exercise the original REST payloads with a transactional scene double."""
+
+from copy import deepcopy
+from importlib import import_module
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from sophia.executor import Executor
+from sophia.planner import Planner
+from tests.data import get_initial_state, load_pick_and_place_scenario
+from tests.unit.cognition.test_placement_experience import life, scene  # noqa: F401
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def api(monkeypatch, life):  # noqa: F811
+    module = import_module("sophia.api.app")
+    graph = Mock()
+    nodes = {"current_state": {"properties": get_initial_state()}}
+    graph.get_node.side_effect = nodes.get
+    graph.get_nodes_batch.side_effect = lambda ids: [
+        nodes[key] for key in ids if key in nodes
+    ]
+
+    def add_node(**values):
+        nodes[values["uuid"]] = {**values, "type": values["node_type"]}
+
+    def transform(apply, **kwargs):
+        # Simulate a managed transaction retry before commit.
+        old = nodes["current_state"]["properties"]
+        apply(deepcopy(old))
+        new = apply(deepcopy(old))
+        if new is not None:
+            nodes["current_state"]["properties"] = new
+        return old, new
+
+    graph.add_node.side_effect = add_node
+    graph.update_current_state.side_effect = transform
+    monkeypatch.setenv("SOPHIA_API_TOKEN", "tabletop-test")
+    monkeypatch.setattr(module, "_hcg_client", graph)
+    monkeypatch.setattr(
+        module, "_planner", Planner(load_pick_and_place_scenario(), experience=life)
+    )
+    monkeypatch.setattr(module, "_executor", Executor())
+    monkeypatch.setattr(module, "_feedback_dispatcher", None)
+    client = TestClient(
+        module.create_app(), headers={"Authorization": "Bearer tabletop-test"}
+    )
+    yield client, nodes
+    client.close()
+
+
+def propose(client, target):
+    goal = {"target_state": target, "description": "pick and place"}
+    response = client.post("/plan", json={"goal": goal})
+    assert response.status_code == 201, response.text
+    assert response.json()["goal"] == goal
+    return response.json()
+
+
+def execute(client, plan, **kwargs):
+    response = client.post("/execute", json={"plan_id": plan["plan_id"], **kwargs})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_original_client_teaches_then_transfers_and_replans(api, life):  # noqa: F811
+    client, nodes = api
+    plan = propose(client, "red_block_in_bin")
+    assert len(plan["plan"]) == 4
+    # Reuse a plan already persisted by the original planner.
+    nodes[plan["plan_id"]]["properties"].pop("placement")
+    execute(client, plan, dry_run=True)
+    assert not life.routes()
+    assert nodes["current_state"]["properties"] == get_initial_state()
+    execute(client, plan, step_index=0)
+    assert nodes["current_state"]["properties"]["red_block"]["location"] == "table"
+    for index in range(1, 4):
+        result = execute(client, plan, step_index=index)
+        assert result["overall_status"] == "success"
+    assert nodes["current_state"]["properties"]["red_block"]["location"] == "bin"
+    assert len(life.routes()) == 4
+    assert (
+        life.memory._memory.sequence == 4
+    )  # One effect per committed command despite retries.
+    nodes["current_state"]["properties"] = scene()
+    target = "yellow_block_in_blue_bin"
+    adapted = propose(client, target)
+    assert nodes[adapted["plan_id"]]["properties"]["planning_method"] == "recall"
+    for step in adapted["plan"]:
+        assert nodes[step["id"]]["properties"]["target"] == step["target"]
+    nodes["current_state"]["properties"]["part_5"]["graspable"] = False
+    failed = execute(client, adapted)
+    assert failed["overall_status"] == "partial"
+    assert [r["status"] for r in failed["results"]] == ["success", "failed"]
+    assert nodes["current_state"]["properties"]["part_5"]["location"] == "table"
+    nodes["current_state"]["properties"]["part_5"]["graspable"] = True
+    again = propose(client, target)
+    assert again["plan"] == adapted["plan"][1:]
+    result = execute(client, again)
+    assert result["overall_status"] == "success"
+    assert result["results"][-1]["state_changes"]["part_5"]["location"] == "place_7"
+    assert nodes["current_state"]["properties"]["part_8"]["location"] == "table"
+    done = propose(client, target)
+    assert done["plan"] == []
+    assert execute(client, done)["overall_status"] == "success"
+
+
+def test_missing_experience_cannot_execute_an_empty_plan(api):
+    client, nodes = api
+    nodes["current_state"]["properties"] = scene()
+    plan = propose(client, "block_in_bin")
+    assert plan["plan"] == []
+    response = client.post("/execute", json={"plan_id": plan["plan_id"]})
+    assert response.status_code == 409
+    assert nodes["current_state"]["properties"] == scene()
+
+
+def test_legacy_object_only_snapshot_resumes_with_and_without_memory(api):
+    client, nodes = api
+    for _ in range(2):
+        nodes["current_state"]["properties"] = {
+            "red_block": {"location": "table", "grasped": True}
+        }
+        plan = propose(client, "red_block_in_bin")
+        assert [step["action_type"] for step in plan["plan"]] == ["MOVE", "RELEASE"]
+        assert plan["plan"][0]["target"] == "bin"
+        result = execute(client, plan)
+        assert result["results"][-1]["state_changes"]["red_block"] == {
+            "location": "bin",
+            "grasped": False,
+        }

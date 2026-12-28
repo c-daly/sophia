@@ -90,6 +90,8 @@ from sophia.models.media_models import (
 )
 from sophia.api.auth import verify_token
 from sophia.planner import Planner
+from sophia.executor.tabletop import execute_placement
+from sophia.planner.tabletop import Placement
 from sophia.executor import Executor
 from sophia.knowledge_graph import KnowledgeGraph, Node, Edge
 from sophia.hcg_client import HCGClient
@@ -593,6 +595,9 @@ async def _service_lifespan(
             )
             resources.push_async_callback(experience_service.close)
             app.state.experience_coordinator = experience_service.coordinator
+            from sophia.cognition.placement_experience import PlacementExperience
+
+            _planner.experience = PlacementExperience(experience_service.coordinator)
             logger.info(
                 "Continuing experiential memory restored", extra={"life_id": life_id}
             )
@@ -943,6 +948,30 @@ async def _service_lifespan(
     if _hcg_client:
         _hcg_client.close()
     logger.info("Sophia API service shut down")
+
+
+def _ground_recalled_actions(client: HCGClient, actions: list[PlanStep]) -> None:
+    """Give new targets resolvable action references without replacing demo nodes."""
+    nodes = {
+        node["uuid"]: node for node in client.get_nodes_batch([s.id for s in actions])
+    }
+    for action in actions:
+        props = {"action_type": action.action_type, "target": action.target}
+        existing = nodes.get(action.id)
+        if existing:
+            if existing["type"] == "action" and all(
+                existing["properties"].get(key) == value for key, value in props.items()
+            ):
+                continue
+            action.id = str(uuid.uuid4())
+        client.add_node(
+            uuid=action.id,
+            name=action.name,
+            node_type="action",
+            properties=props,
+            source="planner",
+            derivation="imagined",
+        )
 
 
 def create_app() -> FastAPI:
@@ -1408,9 +1437,8 @@ def create_app() -> FastAPI:
     async def plan(request: PlanRequest) -> PlanResponse:
         """Generate a plan to achieve a goal.
 
-        This endpoint uses backward chaining to decompose a goal into
-        actionable steps based on the knowledge graph stored in Neo4j HCG.
-        The generated plan is written back to Neo4j with SHACL validation.
+        Plans use the current scene and remembered consequences where supported.
+        The knowledge graph supplies established procedures and stores the result.
 
         Requires authentication via Bearer token.
         """
@@ -1434,12 +1462,22 @@ def create_app() -> FastAPI:
 
             # Read current state from Neo4j HCG
             state_node = _hcg_client.get_node("current_state")
-            if state_node:
-                current_state = state_node.get("properties", {})
-                _planner.update_state(current_state)
-
-            # Generate plan using backward chaining
-            plan_steps = _planner.plan(goal_payload)
+            current_state = state_node.get("properties", {}) if state_node else {}
+            proposal = await asyncio.to_thread(
+                _planner.propose, goal_payload, current_state
+            )
+            plan_steps = proposal.steps
+            span.set_attribute("plan.method", proposal.method)
+            placement_metadata = {}
+            if Placement.parse(goal_payload) is not None:
+                placement_metadata = {
+                    "planning_method": proposal.method,
+                    "placement": (
+                        {"block": proposal.binding.block, "bin": proposal.binding.bin}
+                        if proposal.binding
+                        else {}
+                    ),
+                }
 
             # Convert to response format
             plan_step_models = [
@@ -1455,6 +1493,9 @@ def create_app() -> FastAPI:
 
             plan_id = str(uuid.uuid4())
 
+            if proposal.method == "recall":
+                _ground_recalled_actions(_hcg_client, plan_step_models)
+
             # Write plan back to Neo4j HCG with SHACL validation
             _hcg_client.add_node(
                 uuid=plan_id,
@@ -1462,6 +1503,7 @@ def create_app() -> FastAPI:
                 node_type="plan",
                 properties={
                     "goal": goal_payload,
+                    **placement_metadata,
                     "steps": [
                         {
                             "id": step.id,
@@ -1479,7 +1521,7 @@ def create_app() -> FastAPI:
             # Link plan to goal if it exists in HCG
             goal_id = goal_payload.get("target_state", "")
             goal_node_id = f"goal_{goal_id}" if goal_id else None
-            if goal_node_id:
+            if goal_node_id and proposal.method != "unavailable":
                 try:
                     goal_node = _hcg_client.get_node(goal_node_id)
                     if goal_node:
@@ -2043,7 +2085,6 @@ def create_app() -> FastAPI:
             plan_props = plan_node.get("properties", {})
             plan_steps = plan_props.get("steps", [])
             goal = plan_props.get("goal", {})
-            target_state = goal.get("target_state", "")
 
             # Validate step_index if provided
             if request.step_index is not None:
@@ -2060,9 +2101,27 @@ def create_app() -> FastAPI:
                 else plan_steps
             )
 
-            state_changes: Dict[str, Any] = {}
+            changes: list[dict[str, Any]] = []
+            failure = None
+            if not request.dry_run and Placement.parse(goal):
+                if not _planner:
+                    raise HTTPException(
+                        status_code=409, detail="No grounded placement available"
+                    )
+                try:
+                    changes, failure = await asyncio.to_thread(
+                        execute_placement,
+                        _hcg_client,
+                        _planner,
+                        execution_id,
+                        plan_props,
+                        steps_to_execute,
+                        single_step=request.step_index is not None,
+                    )
+                except ValueError as error:
+                    raise HTTPException(status_code=409, detail=str(error)) from error
 
-            for step in steps_to_execute:
+            for index, step in enumerate(steps_to_execute):
                 step_model = PlanStep(
                     id=step.get("id", "unknown"),
                     name=step.get("name", "Unknown"),
@@ -2070,6 +2129,14 @@ def create_app() -> FastAPI:
                     action_type=step.get("action_type", "UNKNOWN"),
                     target=step.get("target", ""),
                 )
+
+                if failure and index == len(changes):
+                    results.append(
+                        ExecutionResult(
+                            step=step_model, status="failed", message=failure
+                        )
+                    )
+                    break
 
                 if request.dry_run:
                     result = ExecutionResult(
@@ -2084,7 +2151,7 @@ def create_app() -> FastAPI:
                         step=step_model,
                         status="success",
                         message=f"Executed {step_model.action_type} on {step_model.target}",
-                        state_changes={},
+                        state_changes=changes[index] if changes else {},
                     )
 
                     # Create process node for the executed step (parallel to imagined_process)
@@ -2112,39 +2179,6 @@ def create_app() -> FastAPI:
                     )
 
                 results.append(result)
-
-            # Apply state changes based on the goal's target_state
-            if not request.dry_run and target_state == "red_block_in_bin":
-                # The existing goal-specific transition reads and modifies the
-                # state under the same transaction that replaces it.
-                def apply_transition(
-                    current_state: Dict[str, Any],
-                ) -> Dict[str, Any] | None:
-                    if "red_block" not in current_state:
-                        return None
-                    current_state["red_block"]["location"] = "bin"
-                    current_state["red_block"]["grasped"] = False
-                    return current_state
-
-                _, current_state = _hcg_client.update_current_state(
-                    apply_transition,
-                    source="executor",
-                    execution_id=execution_id,
-                )
-                if current_state is not None:
-                    state_changes["red_block"] = current_state["red_block"]
-                    # Update planner state
-                    if _planner:
-                        _planner.update_state(current_state)
-
-                    # Update the last result with state changes
-                    if results:
-                        results[-1] = ExecutionResult(
-                            step=results[-1].step,
-                            status=results[-1].status,
-                            message=results[-1].message,
-                            state_changes=state_changes,
-                        )
 
             overall_status = (
                 "success" if all(r.status == "success" for r in results) else "partial"
