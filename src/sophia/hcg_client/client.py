@@ -847,6 +847,22 @@ class HCGClient(LogosHCGClient):
     # ------------------------------------------------------------------
     # Scoped / de-reified queries (apollo-cli + explorer ask sophia for these)
     # ------------------------------------------------------------------
+    def get_relation_vocabulary(self) -> dict[str, dict[str, int]]:
+        """Count descriptive graph edges for Hermes, excluding structural typing."""
+        rows = self._execute_read(
+            """
+            MATCH (e:Node {type: 'edge'})
+            WHERE e.relation IS NOT NULL AND NOT e.relation IN $reserved
+            RETURN e.relation AS relation, count(*) AS edge_count
+            """,
+            {"reserved": ["IS_A", "INSTANCE_OF", "SUBTYPE_OF"]},
+        )
+        return {
+            row["relation"]: {"edge_count": row["edge_count"]}
+            for row in rows
+            if row["relation"]
+        }
+
     def get_graph_stats(self) -> Dict[str, Any]:
         """Graph size: content nodes vs reified edge-nodes, types, predicates.
 

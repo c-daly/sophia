@@ -3,9 +3,34 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
-from sophia.maintenance.type_snapshot import REDIS_KEY, publish_type_snapshot
+from sophia.maintenance.type_snapshot import (
+    REDIS_KEY,
+    RELATIONS_KEY,
+    publish_relation_snapshot,
+    publish_type_snapshot,
+)
+
+
+def test_relations_reseed_clears_old_counts_and_notifies_after_write():
+    redis = MagicMock()
+    graph = MagicMock()
+    graph.get_relation_vocabulary.return_value = {}
+    publish_relation_snapshot(graph, redis)
+    assert redis.method_calls == [
+        call.set(RELATIONS_KEY, "{}"),
+        call.publish(RELATIONS_KEY, "{}"),
+    ]
+
+
+def test_relation_read_failure_preserves_last_snapshot():
+    redis = MagicMock()
+    graph = MagicMock()
+    graph.get_relation_vocabulary.side_effect = RuntimeError("graph unavailable")
+    assert publish_relation_snapshot(graph, redis) == 0
+    redis.set.assert_not_called()
+    redis.publish.assert_not_called()
 
 
 def _hcg(records, found=None):

@@ -1341,6 +1341,7 @@ class TestProposalProcessorRedisSnapshot:
         if mock_redis is None:
             mock_redis = MagicMock()
 
+        mock_hcg.get_relation_vocabulary.return_value = {}
         mock_hcg.add_node.return_value = "new-uuid"
         mock_hcg.add_edge.return_value = "edge-uuid"
         mock_hcg.get_node.return_value = {
@@ -1382,6 +1383,33 @@ class TestProposalProcessorRedisSnapshot:
             "confidence": 0.7,
         }
 
+    def test_graph_catalogs_written_before_notification(self):
+        import json
+
+        processor, graph, _, bus, redis = self._make_processor_with_redis()
+        graph.get_all_type_definitions.return_value = [
+            {"name": "planet", "uuid": "t", "properties": {"member_count": 8}}
+        ]
+        graph.get_relation_vocabulary.return_value = {"LARGEST_IN": {"edge_count": 2}}
+        redis.set.reset_mock()
+        redis.publish.reset_mock()
+
+        def check_snapshot(channel, event):
+            assert channel == "logos:sophia:proposal_processed"
+            snapshots = {
+                k: json.loads(raw)
+                for k, raw in (c.args for c in redis.set.call_args_list)
+            }
+            assert snapshots["logos:ontology:types"]["planet"]["member_count"] == 8
+            assert snapshots["logos:ontology:relations"] == {
+                "LARGEST_IN": {"edge_count": 2}
+            }
+
+        bus.publish.side_effect = check_snapshot
+        processor._publish_batch_event(["n"], ["e"], [], [], ["n"], strict=True)
+        bus.publish.assert_called_once()
+        redis.publish.assert_not_called()
+
     def test_process_writes_type_snapshot_to_redis(self):
         """process() writes full type list to Redis key logos:ontology:types."""
         import json
@@ -1402,12 +1430,9 @@ class TestProposalProcessorRedisSnapshot:
             },
         ]
 
-        # Ingest no longer mints types, so the snapshot is exercised directly
-        # rather than through process() (#505). Construction already published
-        # once with the then-unconfigured mock (sophia#195) — reset so the
-        # assertion sees only the call under test.
+        # Realm membership changes at ingest, even without minting a type.
         mock_redis.set.reset_mock()
-        processor._write_type_snapshot()
+        processor.process(self._make_proposal())
 
         # Verify Redis write
         mock_redis.set.assert_called_once()
@@ -1451,10 +1476,7 @@ class TestProposalProcessorRedisSnapshot:
         """If the Redis snapshot write fails, neither construction nor
         process() breaks.
 
-        The failing ``set`` is wired *before* construction so the init-time
-        publish (sophia#195) genuinely hits it — the per-batch publish gate
-        in process() is dead in production since ingest stopped minting
-        types (#505).
+        Both boot snapshots and the subsequent proposal refresh hit this failure.
         """
         mock_hcg = MagicMock()
         mock_hcg.get_all_type_definitions.return_value = [
@@ -1465,13 +1487,14 @@ class TestProposalProcessorRedisSnapshot:
             },
         ]
         mock_redis = MagicMock()
+        mock_hcg.get_relation_vocabulary.return_value = {}
         mock_redis.set.side_effect = RuntimeError("Redis connection lost")
 
         # Construction publishes the snapshot and must swallow the failure.
         processor, _, _, _, _ = self._make_processor_with_redis(
             mock_hcg=mock_hcg, mock_redis=mock_redis
         )
-        mock_redis.set.assert_called_once()
+        assert mock_redis.set.call_count == 2
 
         result = processor.process(self._make_proposal())
         assert "stored_node_ids" in result
@@ -1704,6 +1727,7 @@ class TestSnapshotPublishOnInit:
             },
         ]
         mock_redis = MagicMock()
+        mock_hcg.get_relation_vocabulary.return_value = {}
 
         ProposalProcessor(
             hcg_client=mock_hcg,
@@ -1712,10 +1736,12 @@ class TestSnapshotPublishOnInit:
             redis_client=mock_redis,
         )
 
-        mock_redis.set.assert_called_once()
-        key, raw = mock_redis.set.call_args[0]
-        assert key == "logos:ontology:types"
-        assert json.loads(raw)["entity"]["uuid"] == "type_entity"
+        snapshots = {
+            call.args[0]: json.loads(call.args[1])
+            for call in mock_redis.set.call_args_list
+        }
+        assert snapshots["logos:ontology:types"]["entity"]["uuid"] == "type_entity"
+        assert snapshots["logos:ontology:relations"] == {}
 
     def test_init_without_redis_does_not_publish_or_raise(self):
         from sophia.ingestion.proposal_processor import ProposalProcessor
