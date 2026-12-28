@@ -161,8 +161,7 @@ def ask(query, memory, *bindings, before=None, complete=True):
     )
 
 
-def test_shared_content_cue_keeps_distinct_grounded_references(setup):
-    service, memory, registry, (a, b, c, x, y) = setup
+def same_name_node(registry, a):
     other = GraphBinding(
         a.reference.model_copy(
             update={"binding_id": "another-A", "node_uuid": "another-node"}
@@ -171,6 +170,42 @@ def test_shared_content_cue_keeps_distinct_grounded_references(setup):
     )
     registry.historical[other.reference] = other
     registry.current[other.reference.node_uuid] = other
+    return other
+
+
+def test_same_name_match_cannot_block_or_supply_another_nodes_evidence(setup):
+    service, memory, registry, (a, _, _, x, y) = setup
+    other = same_name_node(registry, a)
+    query = AssociationQuery(service, registry)
+    admit(service, "other", (other, y))
+    miss = ask(query, memory, a)
+    assert miss.matched_count == 1
+    assert miss.status == "miss" and not miss.evidence
+    admit(service, "exact", (a, x))
+    inspections = []
+    result = query.query(
+        (a,),
+        bindings_complete=True,
+        conversation_id="chat",
+        request_id="current",
+        before_sequence=memory.sequence + 1,
+        inspection=inspections.append,
+    )
+    assert result.status == "accepted"
+    assert result.associated == x.reference
+    assert result.matched_count == 2 and result.supporting_count == 1
+    assert [item.event_id for item in result.evidence] == ["exact"]
+    assert inspections[0].eligible_count == 1
+    assert {row.event_id: row.disposition for row in inspections[0].candidates} == {
+        "other": "excluded_binding",
+        "exact": "selected_contribution",
+    }
+    assert ask(query, memory, other).associated == y.reference
+
+
+def test_shared_content_cue_keeps_distinct_grounded_references(setup):
+    service, memory, registry, (a, b, c, x, y) = setup
+    other = same_name_node(registry, a)
     admit(service, "prior", (a, other, x))
     query = AssociationQuery(service, registry)
     result = ask(query, memory, a, other)
