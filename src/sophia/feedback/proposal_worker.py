@@ -64,6 +64,7 @@ class ProposalWorker:
         error_backoff: float = 1.0,
         *,
         inspection: OperationalInspectionRecorder | None = None,
+        graph_queue: ProposalQueue | None = None,
     ) -> None:
         if error_backoff <= 0:
             raise ValueError("error backoff must be positive")
@@ -77,6 +78,7 @@ class ProposalWorker:
         self._recovered = False
         self._active_event_id: str | None = None
         self._inspection = inspection
+        self._graph_queue = graph_queue
         self._observation: _DeliveryObservation | None = None
 
     def _observe_claim(self, claim: Claim) -> None:
@@ -264,6 +266,29 @@ class ProposalWorker:
     async def start(self) -> None:
         if self._stopping.is_set():
             return
+        if self._graph_queue is None:
+            await self._consume()
+            return
+
+        # Separate retry clocks and inspection state. Both consumers must drain
+        # in-flight calls before the lifespan releases the single memory owner.
+        graph = ProposalWorker(
+            self._graph_queue,
+            self.coordinator,
+            self.context_ttl,
+            self._error_backoff,
+            inspection=self._inspection,
+        )
+        async with asyncio.TaskGroup() as workers:
+            workers.create_task(graph._consume())
+            try:
+                await self._consume()
+            finally:
+                graph.stop()
+
+    async def _consume(self) -> None:
+        if self._stopping.is_set():
+            return
         self._running = True
         self._recovered = False
         logger.info("Proposal delivery worker started")
@@ -369,7 +394,12 @@ class ProposalWorker:
         assert claim.message is not None
         claimed_at = datetime.now(UTC)
         try:
-            outcome = self.coordinator.process_message(claim.message)
+            if self._graph_queue is None:
+                outcome = self.coordinator.process_message(claim.message)
+            else:
+                outcome = self.coordinator.process_message(
+                    claim.message, defer_graph=True
+                )
         except InvalidDelivery as error:
             self.coordinator.ensure_ready()
             if not self._reject_claim(claim, str(error)):
@@ -378,6 +408,15 @@ class ProposalWorker:
                 ) from error
             logger.warning("Rejected invalid conversation delivery: %s", error)
             trace.get_current_span().set_status(StatusCode.ERROR, "InvalidDelivery")
+            return
+
+        if self._graph_queue is not None and outcome.delivery.kind == "proposal":
+            self.coordinator.ensure_ready()
+            if not self.queue.handoff(claim):
+                raise RuntimeError("admitted proposal no longer owns its intake claim")
+            # Graph processing records completion and publishes context only
+            # after the retained proposal and all its effects are verified.
+            trace.get_current_span().set_attribute("delivery.graph_deferred", True)
             return
 
         self._observe_processed(outcome)

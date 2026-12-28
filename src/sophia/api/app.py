@@ -819,12 +819,13 @@ async def _service_lifespan(
     _proposal_worker_task = None
     if feedback_config.enabled and app.state.delivery_coordinator is not None:
         try:
-            from sophia.feedback.proposal_queue import ProposalQueue
+            from sophia.feedback.proposal_queue import GraphProposalQueue, ProposalQueue
             from sophia.feedback.proposal_worker import ProposalWorker
 
             proposal_queue = ProposalQueue(feedback_config.redis)
             _proposal_worker = ProposalWorker(
                 queue=proposal_queue,
+                graph_queue=GraphProposalQueue(proposal_queue),
                 coordinator=app.state.delivery_coordinator,
                 inspection=operational_recorder,
             )

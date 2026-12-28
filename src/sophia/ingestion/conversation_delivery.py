@@ -370,7 +370,9 @@ class ConversationDeliveryCoordinator:
         self._associations = associations
         self._language_selection = language_selection
         self._followup_selector = followup_selector
+        # Never acquire the graph lock while holding the life intake lock.
         self._lock = RLock()
+        self._graph_lock = RLock()
 
     def ensure_ready(self) -> None:
         self._experiences.ensure_ready()
@@ -383,13 +385,20 @@ class ConversationDeliveryCoordinator:
                 "conflicting logical experience identity"
             ) from error
 
-    def process_message(self, message: dict[str, Any]) -> DeliveryOutcome:
-        return self._process(ConversationDelivery.from_message(message))
+    def process_message(
+        self, message: dict[str, Any], *, defer_graph: bool = False
+    ) -> DeliveryOutcome:
+        """Admit in arrival order. The graph consumer replays the same durable identity."""
+        return self._process(
+            ConversationDelivery.from_message(message), defer_graph=defer_graph
+        )
 
     def process_proposal(self, proposal: HermesProposalRequest) -> DeliveryOutcome:
         return self._process(ConversationDelivery.from_proposal(proposal))
 
-    def _process(self, delivery: ConversationDelivery) -> DeliveryOutcome:
+    def _process(
+        self, delivery: ConversationDelivery, *, defer_graph: bool = False
+    ) -> DeliveryOutcome:
         with self._lock:
             material = (
                 _proposal_material(delivery.payload)
@@ -466,6 +475,12 @@ class ConversationDeliveryCoordinator:
                     language_decision=publication,
                     followup_communication=followup,
                 )
+            if defer_graph:
+                return DeliveryOutcome(delivery, receipt)
+
+        # Serialize graph proposals, including direct calls, but let unrelated
+        # observations enter memory while a remote graph dependency is slow.
+        with self._graph_lock:
             return self._process_graph(delivery, receipt, material)
 
     def _process_graph(
@@ -496,6 +511,16 @@ class ConversationDeliveryCoordinator:
             self._record_graph_failure(delivery, error)
             raise
 
+        with self._lock:
+            return self._commit_graph(delivery, receipt, material, result)
+
+    def _commit_graph(
+        self,
+        delivery: ConversationDelivery,
+        receipt: AdmissionReceipt,
+        material: dict[str, JsonValue],
+        result: dict[str, Any],
+    ) -> DeliveryOutcome:
         timestamp = _source_time(result["processing_completed_at"])
         annotation_id = graph_annotation_event_id(delivery.event_id)
         annotation = Experience(

@@ -180,3 +180,78 @@ async def test_stop_before_start_does_not_claim(parts):
     worker.stop()
     await worker.start()
     queue.claim.assert_not_called()
+
+
+@pytest.mark.parametrize("moved", [True, False])
+def test_graph_handoff_owns_completion_and_context(parts, moved):
+    _, queue, coordinator = parts
+    graph = MagicMock(spec=ProposalQueue)
+    coordinator.process_message.return_value.delivery.kind = "proposal"
+    queue.handoff.return_value = moved
+    intake = ProposalWorker(queue, coordinator, graph_queue=graph)
+    if moved:
+        intake._process_claim()
+    else:
+        with pytest.raises(RuntimeError, match="intake claim"):
+            intake._process_claim()
+    coordinator.process_message.assert_called_once_with(MESSAGE, defer_graph=True)
+    queue.handoff.assert_called_once_with(CLAIM)
+    queue.ack.assert_not_called()
+    queue.store_context.assert_not_called()
+    graph.ack.assert_not_called()
+
+
+def test_owner_loss_between_admission_and_transfer_retains_claim(parts):
+    _, queue, coordinator = parts
+    coordinator.process_message.return_value.delivery.kind = "proposal"
+    coordinator.ensure_ready.side_effect = [None, RuntimeError("writer lost")]
+    intake = ProposalWorker(
+        queue, coordinator, graph_queue=MagicMock(spec=ProposalQueue)
+    )
+    with pytest.raises(RuntimeError, match="writer lost"):
+        intake._process_claim()
+    queue.handoff.assert_not_called()
+    queue.ack.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_graph_while_intake_advances(parts):
+    _, intake, coordinator = parts
+    graph = MagicMock(spec=ProposalQueue)
+    stalled, release, admitted = Event(), Event(), Event()
+    intake.ack.side_effect = lambda _: admitted.set() or True
+    worker = ProposalWorker(intake, coordinator, graph_queue=graph)
+    outcome = coordinator.process_message.return_value
+    outcome.delivery.kind = "experience"
+    outcome.context = None
+    graph.claim.side_effect = [CLAIM, None]
+    graph.ack.return_value = True
+
+    def claim(timeout):
+        if not stalled.wait(5) or admitted.is_set():
+            worker.stop()
+            return None
+        return CLAIM
+
+    def observe(msg, *, defer_graph=False):
+        if not defer_graph:
+            stalled.set()
+            assert release.wait(6)
+        return outcome
+
+    intake.claim.side_effect = claim
+    coordinator.process_message.side_effect = observe
+    task = asyncio.create_task(worker.start())
+    try:
+        assert await asyncio.to_thread(admitted.wait, 4)
+        worker.stop()
+        await asyncio.sleep(0)
+        assert not task.done()
+        graph.ack.assert_not_called()
+    finally:
+        release.set()
+        worker.stop()
+        await asyncio.wait_for(task, timeout=5)
+    graph.ack.assert_called_once_with(CLAIM)
+    graph.recover_abandoned.assert_called_once_with()
+    intake.recover_abandoned.assert_called_once_with()

@@ -147,6 +147,15 @@ def _parse_claim(raw: bytes | str) -> Claim:
     return Claim(raw, message)
 
 
+# A lost reply can leave the owner unsure whether the move committed.
+# Check the oldest exact bytes in the same command, before touching either list.
+_HANDOFF = """
+if redis.call('LINDEX', KEYS[1], -1) ~= ARGV[1] then return 0 end
+redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT')
+return 1
+"""
+
+
 class ProposalQueue:
     """Durable pending/processing lists consumed by the owned Sophia writer."""
 
@@ -184,6 +193,18 @@ class ProposalQueue:
     def recover_abandoned(self) -> int:
         """Recover earlier processing claims ahead of pending work after ownership."""
         return int(self.redis.eval(_RECOVER, 2, self.PROCESSING_KEY, self.QUEUE_KEY))
+
+    def handoff(self, claim: Claim) -> bool:
+        """Transfer the admitted proposal, keeping the full original vector payload."""
+        return bool(
+            self.redis.eval(
+                _HANDOFF,
+                2,
+                self.PROCESSING_KEY,
+                GraphProposalQueue.QUEUE_KEY,
+                claim.raw,
+            )
+        )
 
     def ack(self, claim: Claim) -> bool:
         """Remove exactly one matching oldest processing claim after durable completion."""
@@ -268,3 +289,13 @@ class ProposalQueue:
     def pending_count(self) -> int:
         count: int = self.redis.llen(self.QUEUE_KEY)
         return count
+
+
+class GraphProposalQueue(ProposalQueue):
+    """A separate FIFO for admitted proposals, sharing the owner's Redis pool."""
+
+    QUEUE_KEY = "sophia:proposals:graph:pending"
+    PROCESSING_KEY = "sophia:proposals:graph:processing"
+
+    def __init__(self, intake: ProposalQueue) -> None:
+        self.redis = intake.redis
