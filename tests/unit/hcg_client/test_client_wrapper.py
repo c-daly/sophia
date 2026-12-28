@@ -44,6 +44,17 @@ def client(monkeypatch: pytest.MonkeyPatch) -> HCGClient:
 # ---------------------------------------------------------------------------
 # Scoped / de-reified query methods
 # ---------------------------------------------------------------------------
+def test_relation_vocabulary_counts_only_descriptive_edges(client: HCGClient) -> None:
+    read = MagicMock(return_value=[{"relation": "LARGEST_IN", "edge_count": 2}])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(client, "_execute_read", read)
+        assert client.get_relation_vocabulary() == {"LARGEST_IN": {"edge_count": 2}}
+    query, params = read.call_args.args
+    assert "type: 'edge'" in query
+    assert "NOT e.relation IN $reserved" in query
+    assert set(params["reserved"]) == {"IS_A", "INSTANCE_OF", "SUBTYPE_OF"}
+
+
 def test_get_type_summaries_shapes_rows(
     monkeypatch: pytest.MonkeyPatch, client: HCGClient
 ) -> None:

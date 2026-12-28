@@ -23,7 +23,10 @@ from sophia.ingestion.proposal_processing_store import (
     ProposalProcessingStore,
 )
 from sophia.maintenance import placement
-from sophia.maintenance.type_snapshot import publish_type_snapshot
+from sophia.maintenance.type_snapshot import (
+    publish_relation_snapshot,
+    publish_type_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -274,12 +277,9 @@ class ProposalProcessor:
         self._processing_lock = RLock()
         self._ownership_check = ownership_check
         self._require_notification = require_notification
-        # Publish the current type snapshot immediately: ingest stopped
-        # minting types (#505), so the per-batch `new_types` gate below never
-        # fires in production and a freshly reseeded stack would leave
-        # logos:ontology:types absent — hermes's TypeRegistry then boots
-        # empty (sophia#195). Fail-soft inside _write_type_snapshot.
+        # Publish both catalogs even when the graph predates this worker.
         self._write_type_snapshot()
+        publish_relation_snapshot(self._hcg, self._redis)
 
     def _publish_batch_event(
         self,
@@ -292,6 +292,16 @@ class ProposalProcessor:
         strict: bool = False,
     ) -> None:
         """Publish a batch event summarizing the proposal processing."""
+        # Both direct ingestion and durable notification retries come here
+        # after graph commit. Hermes reloads the keys on proposal_processed.
+        if stored_node_ids or new_types or updated_types:
+            publish_type_snapshot(
+                self._hcg, self._redis, notify=self._event_bus is None
+            )
+        if stored_edge_ids:
+            publish_relation_snapshot(
+                self._hcg, self._redis, notify=self._event_bus is None
+            )
         if self._event_bus is None:
             return
         try:
@@ -321,6 +331,8 @@ class ProposalProcessor:
         if not nodes and not edges:
             return
         if self._event_bus is None and not self._require_notification:
+            if self._redis is not None:
+                self._publish_batch_event(nodes, edges, [], [], nodes)
             return
 
         def publish() -> None:

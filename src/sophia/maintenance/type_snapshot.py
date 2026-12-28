@@ -1,4 +1,4 @@
-"""Publish the positional type snapshot to Redis (`logos:ontology:types`).
+"""Publish Sophia's type and descriptive relation catalogs to Redis.
 
 Single source for the type-catalog snapshot Hermes' TypeRegistry boots from.
 Types are gathered positionally via ``get_all_type_definitions()`` (incoming-IS_A
@@ -9,13 +9,17 @@ became a type after a graft -- not just label-stamped/minted nodes.
 Driven from three places so it stays in sync:
   - ingest, after each proposal batch (proposal_processor);
   - the maintenance scheduler's periodic loop (reconcile / safety net);
-  - the ``ontology.type_created`` event (incremental, on emergence mint).
+  - the ``ontology.type_created`` event (types only).
+
+Relations are usage counts over descriptive edge nodes. Redis keys double
+as invalidation channels for writes outside the proposal notification path.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+from threading import Lock
 from typing import Any
 
 from sophia.maintenance.realms import GRAFTABLE_REALMS, STRUCTURAL_ROOTS
@@ -23,9 +27,36 @@ from sophia.maintenance.realms import GRAFTABLE_REALMS, STRUCTURAL_ROOTS
 logger = logging.getLogger(__name__)
 
 REDIS_KEY = "logos:ontology:types"
+RELATIONS_KEY = "logos:ontology:relations"
+
+# Ingestion and maintenance run on separate threads of the Sophia writer.
+# Take the lock before reading the graph so a slow refresh cannot publish last.
+_relation_publish_lock = Lock()
 
 
-def publish_type_snapshot(hcg: Any, redis: Any) -> int:
+def _write_snapshot(redis: Any, key: str, snapshot: dict, notify: bool) -> None:
+    redis.set(key, json.dumps(snapshot))
+    if notify:
+        # Startup and out-of-band graph changes have no proposal_processed
+        # notification. Wake already-running workers after the write.
+        redis.publish(key, "{}")
+
+
+def publish_relation_snapshot(hcg: Any, redis: Any, *, notify: bool = True) -> int:
+    """Publish usage counts, including an empty snapshot after a reseed."""
+    if redis is None or hcg is None:
+        return 0
+    try:
+        with _relation_publish_lock:
+            snapshot = hcg.get_relation_vocabulary()
+            _write_snapshot(redis, RELATIONS_KEY, snapshot, notify)
+        return len(snapshot)
+    except Exception:
+        logger.exception("Failed to publish relation snapshot to Redis")
+        return 0
+
+
+def publish_type_snapshot(hcg: Any, redis: Any, *, notify: bool = True) -> int:
     """Gather the positional type layer and write it to Redis; return the count.
 
     Fail-soft (sophia#195): a missing/failed snapshot just makes Hermes'
@@ -92,7 +123,7 @@ def publish_type_snapshot(hcg: Any, redis: Any) -> int:
                         snapshot.setdefault(
                             key, {"uuid": node["uuid"], "member_count": 0}
                         )
-        redis.set(REDIS_KEY, json.dumps(snapshot))
+        _write_snapshot(redis, REDIS_KEY, snapshot, notify)
         return len(snapshot)
     except Exception:
         logger.exception("Failed to publish type snapshot to Redis")

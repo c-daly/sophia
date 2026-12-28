@@ -2,10 +2,76 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
-from unittest.mock import MagicMock
+from threading import Event
+from unittest.mock import MagicMock, call
 
-from sophia.maintenance.type_snapshot import REDIS_KEY, publish_type_snapshot
+import pytest
+
+from sophia.maintenance.type_snapshot import (
+    REDIS_KEY,
+    RELATIONS_KEY,
+    publish_relation_snapshot,
+    publish_type_snapshot,
+)
+
+
+def test_relations_reseed_clears_old_counts_and_notifies_after_write():
+    redis = MagicMock()
+    graph = MagicMock()
+    graph.get_relation_vocabulary.return_value = {}
+    publish_relation_snapshot(graph, redis)
+    assert redis.method_calls == [
+        call.set(RELATIONS_KEY, "{}"),
+        call.publish(RELATIONS_KEY, "{}"),
+    ]
+
+
+def test_stalled_refresh_cannot_overwrite_ingested_relations() -> None:
+    graph, redis = MagicMock(), MagicMock()
+    reading, release, ingested = Event(), Event(), Event()
+    current = {"LEADS": {"edge_count": 1}}
+
+    def slow_read() -> dict[str, dict[str, int]]:
+        if reading.is_set():
+            return current
+        reading.set()
+        assert release.wait(5)
+        return {}
+
+    def ingest() -> int:
+        ingested.set()
+        return publish_relation_snapshot(graph, redis, notify=False)
+
+    graph.get_relation_vocabulary.side_effect = slow_read
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        maintenance = pool.submit(publish_relation_snapshot, graph, redis)
+        try:
+            assert reading.wait(2)
+            writer = pool.submit(ingest)
+            assert ingested.wait(2)
+            # An unlocked publisher would finish while the older read is held.
+            with pytest.raises(TimeoutError):
+                writer.result(timeout=0.1)
+        finally:
+            release.set()
+        assert maintenance.result(timeout=2) == 0
+        assert writer.result(timeout=2) == 1
+    assert redis.method_calls == [
+        call.set(RELATIONS_KEY, "{}"),
+        call.publish(RELATIONS_KEY, "{}"),
+        call.set(RELATIONS_KEY, json.dumps(current)),
+    ]
+
+
+def test_relation_read_failure_preserves_last_snapshot():
+    redis = MagicMock()
+    graph = MagicMock()
+    graph.get_relation_vocabulary.side_effect = RuntimeError("graph unavailable")
+    assert publish_relation_snapshot(graph, redis) == 0
+    redis.set.assert_not_called()
+    redis.publish.assert_not_called()
 
 
 def _hcg(records, found=None):

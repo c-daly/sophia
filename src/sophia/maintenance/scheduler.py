@@ -15,7 +15,10 @@ from sophia.operational_inspection import OperationalInspectionRecorder
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.emergence_handler import ONTOLOGY_CHANGED_CHANNEL
 from sophia.maintenance.job_queue import MaintenanceJob, MaintenanceQueue
-from sophia.maintenance.type_snapshot import publish_type_snapshot
+from sophia.maintenance.type_snapshot import (
+    publish_relation_snapshot,
+    publish_type_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -346,6 +349,9 @@ class MaintenanceScheduler:
                 if self._redis is not None and self._hcg is not None:
                     await asyncio.to_thread(
                         publish_type_snapshot, self._hcg, self._redis
+                    )
+                    await asyncio.to_thread(
+                        publish_relation_snapshot, self._hcg, self._redis
                     )
             except Exception:
                 if self._running:
