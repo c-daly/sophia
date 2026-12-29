@@ -14,6 +14,26 @@ poetry run python -m pip check
 poetry run python -c 'from sophia.cognition.learner import Learner; from cliste.core import Memory; assert Learner is Memory'
 ```
 
+## Qualify a local action critic
+
+The experimental planning branch uses `cliste.core.credit`. Build matching
+wheels from the private Cliste critic branch in an isolated checkout with
+Python 3.12. Install them into a fresh target and run Sophia against that
+target from the Sophia checkout.
+
+```bash
+candidate=$(mktemp -d)
+(cd "$CLISTE_SOURCE" && poetry run python libraries/build.py -o "$candidate/dist")
+poetry run python -m pip install --no-deps --no-index --target "$candidate/site" "$candidate"/dist/*.whl
+PYTHONPATH="$candidate/site:src" poetry run python -m pytest tests/unit/cognition/test_goal*.py
+```
+
+Set `CLISTE_SOURCE` to the private source checkout containing the critic.
+The current public 0.3.0 wheel predates this capability. A reviewed release
+and a dependency lock update are required for a standalone deployment.
+
+## Container installation
+
 The GPU-capable ML deployment has its own dependency lock in `deployment/ml`.
 It resolves Sophia's package and the same Cliste and Foundry releases with CUDA
 Torch and Torchvision. Build that image with `SOPHIA_INSTALL_ML=1` or use a

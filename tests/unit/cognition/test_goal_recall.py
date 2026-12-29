@@ -85,22 +85,30 @@ def test_feedback_changes_which_subgoal_is_asked_first_and_survives_replay(life)
     assert original and len(original.steps) == 2
     child, last = original.steps
     assert child.adoption is None and last.adoption is not None
-    assert last.adoption.utility == 0
+    assert last.adoption.value == 0
     assert ask(life) == original
     life.critic.review(child.action, child.effect.after, execution_id="run")
     assert (
         life.critic.judge(
             child.action.present, child.action.wanted, child.action.choice
-        ).utility
+        ).reply
         == 1
     )
     assert (
         life.critic.judge(
             last.adoption.present, last.adoption.wanted, last.adoption.choice
-        ).utility
+        ).value
         == 0
     )
     life.critic.review(last.adoption, child.effect.after, execution_id="run")
+    # A mistaken endorsement paid the actor +1 even though the oracle corrected
+    # the critic. Expose that same choice to the corrected reply on its next use.
+    if last.adoption.reply == 1:
+        retry = ask(life)
+        assert retry and retry.steps[-1].adoption.reply == -10
+        life.critic.review(
+            retry.steps[-1].adoption, child.effect.after, execution_id="retry"
+        )
 
     # The second judgment changes the query itself, even with room for only
     # one prerequisite. The primitive that reached the first one keeps credit.
@@ -111,19 +119,19 @@ def test_feedback_changes_which_subgoal_is_asked_first_and_survives_replay(life)
         assert (
             memory.critic.judge(
                 child.action.present, child.action.wanted, child.action.choice
-            ).utility
+            ).reply
             == 1
         )
         assert (
             memory.critic.judge(
                 last.adoption.present, last.adoption.wanted, last.adoption.choice
-            ).utility
+            ).reply
             == -10
         )
         assert (
             memory.critic.judge(
                 last.action.present, last.action.wanted, last.action.choice
-            ).utility
+            ).value
             == 0
         )
 
@@ -157,6 +165,12 @@ def test_primitive_feedback_and_support_control_the_available_commands(life):
     previous = first.steps[0]
     assert previous.adoption is None
     life.critic.review(previous.action, {"phase": "off"}, execution_id="failed")
+    if previous.action.reply == 1:
+        retry = ask(life)
+        assert retry and retry.steps[0].action.reply == -10
+        life.critic.review(
+            retry.steps[0].action, {"phase": "off"}, execution_id="retry"
+        )
     second = ask(life)
     assert second and second.steps[0].effect.action != previous.effect.action
     assert (
@@ -192,10 +206,10 @@ def test_observed_outcomes_override_predictions_and_do_not_reward_changed_contex
 
     # A changed scene didn't take the proposed action on the judged evidence.
     attempt("other", "other", False)
-    assert ask(life).steps[0].action.utility == 0
+    assert ask(life).steps[0].action.value == 0
     attempt("off", "off", False)
     discouraged = ask(life).steps[0]
-    assert discouraged.action.utility < 0
+    assert discouraged.action.reply == -10
     # A disfavored action can still work. A correct new outcome must count
     # against the earlier negative prediction instead of reinforcing it.
     for idx in range(2):
@@ -206,7 +220,7 @@ def test_observed_outcomes_override_predictions_and_do_not_reward_changed_contex
             execution_id=str(idx),
             decision=current.model_dump(mode="json"),
         )
-    assert ask(life).steps[0].action.utility > 0
+    assert ask(life).steps[0].action.reply == 1
     assert (
         life.plan({"phase": "off"}, {"event_id": "private"}, allowed=lambda e: True)
         is None

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
+from cliste.core.credit import Grade, Reply, appraise, grade
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from sophia.cognition.experience import (
@@ -43,40 +45,49 @@ class Appraisal(BaseModel):
     present: dict[str, JsonValue]
     wanted: dict[str, JsonValue]
     choice: dict[str, JsonValue]
-    reply: Literal[1, -10]
-    balance: int
+    reply: Reply
+    # Stored plans from the first planner recorded a balance instead of an actor value.
+    balance: int | None = None
+    value: int = 0
 
-    @property
-    def utility(self) -> int:
-        # Unseen choices have no learned preference.
-        return self.reply if self.balance else 0
+    def evidence(self) -> Facts:
+        return self.model_dump(include={"present", "wanted", "choice"})
 
 
 class Feedback(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     decision: Appraisal
     observed: dict[str, JsonValue]
+    teacher: Literal["observation", "oracle"] = "observation"
+    reward: Grade | None = None
 
 
-class ActionCritic:
-    """Cliste's local-credit rule, recovering prior judgments from the same life.
+# An independent teacher can inspect the completed trial. No future result or
+# privileged label is supplied to the pre-dispatch question.
+Oracle = Callable[[Facts, Facts, Facts, Facts], bool | None]
 
-    Reinforce an accurate judgment and correct an inaccurate one. Cold alternatives
-    tie until there is evidence. Only followed advice receives feedback.
-    """
 
-    def __init__(self, memory: ExperienceCoordinator) -> None:
+class JudgmentHistory:
+    """Adapt semantic facts and ordered receipts to Cliste's internal critic."""
+
+    def __init__(
+        self,
+        memory: ExperienceCoordinator,
+        *,
+        seed: int = 0,
+        oracle: Oracle | None = None,
+        frozen: bool = False,
+    ) -> None:
         self.memory = memory
+        self._critic_seed = seed + 647
+        if frozen and oracle is not None:
+            raise ValueError("disconnect the oracle for frozen evaluation")
+        self._oracle = oracle
+        self._frozen = frozen
 
-    def judge(self, present: Facts, wanted: Facts, choice: Facts) -> Appraisal:
-        evidence: Facts = {
-            "present": material(present),
-            "wanted": material(wanted),
-            "choice": material(choice),
-        }
+    def _history(self, evidence: Facts) -> Iterable[tuple[Reply, Grade | None]]:
         cue = content_cue({"assessment": evidence}, WIDTH)[None]
-        balance = 0
-        for answer in self.memory.recall(cue):
+        for answer in sorted(self.memory.recall(cue), key=lambda a: a.receipt.sequence):
             event = answer.experience
             if (
                 event.kind != ExperienceKind.OBSERVATION
@@ -88,24 +99,56 @@ class ActionCritic:
                 prior = Feedback.model_validate_json(event.content_json)
             except ValidationError:
                 continue
-            vote = prior.decision
-            if canonical_json(vote.model_dump(include=set(evidence))) != canonical_json(
-                evidence
-            ):
+            if canonical_json(prior.decision.evidence()) != canonical_json(evidence):
                 continue
-            attained = matches(prior.observed, vote.wanted)
-            reward = 1 if (vote.reply > 0) == attained else -1
-            balance += reward if vote.reply > 0 else -reward
+            reward = prior.reward
+            if "reward" not in prior.model_fields_set:
+                # Earlier receipts retained only the committed reply and outcome.
+                reward = grade(
+                    prior.decision.reply, matches(prior.observed, prior.decision.wanted)
+                )
+            yield prior.decision.reply, reward
+
+    def judge(self, present: Facts, wanted: Facts, choice: Facts) -> Appraisal:
+        evidence: Facts = {
+            "present": material(present),
+            "wanted": material(wanted),
+            "choice": material(choice),
+        }
+        states = [content_cue({role: state}, WIDTH) for role, state in evidence.items()]
+        result = appraise(states, self._history(evidence), seed=self._critic_seed)
         return Appraisal.model_validate(
-            {**evidence, "reply": 1 if balance >= 0 else -10, "balance": balance}
+            {**evidence, "reply": result.reply, "value": result.value}
         )
 
     def review(
         self, decision: Appraisal, observed: Facts, *, execution_id: str
     ) -> None:
-        """Admit measured evidence. The reply itself cannot establish success."""
-        feedback = Feedback(decision=decision, observed=material(observed))
-        evidence = decision.model_dump(exclude={"reply", "balance"})
+        """Grade only the decision in force when the command was attempted."""
+        if self._frozen:
+            return
+        evidence = decision.evidence()
+        result = material(observed)
+        if self._oracle is None:
+            # A sensor can omit a required fact. Absence leaves credit open.
+            attained = (
+                matches(result, decision.wanted)
+                if result.keys() >= decision.wanted.keys()
+                else None
+            )
+        else:
+            attained = self._oracle(
+                evidence["present"],
+                evidence["wanted"],
+                evidence["choice"],
+                result.copy(),
+            )
+        feedback = Feedback(
+            decision=decision,
+            observed=result,
+            teacher="oracle" if self._oracle is not None else "observation",
+            reward=grade(decision.reply, attained) if attained is not None else None,
+        )
         event = Experience(
             life_id=self.memory.life_id,
             event_id=uuid4().hex,

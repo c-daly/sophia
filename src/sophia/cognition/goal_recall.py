@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import torch
+from cliste.core.credit import ranked
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from sophia.cognition.experience import (
@@ -19,7 +20,8 @@ from sophia.cognition.experience import (
 from sophia.cognition.experience_content import content_cue
 from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.goal_evaluation import (
-    ActionCritic,
+    JudgmentHistory,
+    Oracle,
     Appraisal,
     Facts,
     matches,
@@ -51,7 +53,9 @@ class Choice(BaseModel):
 
     @property
     def utility(self) -> int:
-        return self.action.utility + (self.adoption.utility if self.adoption else 0)
+        # The live choice is to adopt a prerequisite or act now. The forecast
+        # for the later command belongs to its own scene and goal.
+        return (self.adoption or self.action).value
 
 
 @dataclass(frozen=True)
@@ -69,9 +73,17 @@ class Route:
 class GoalRecall:
     """Ask Cliste about witnessed changes. A proposal never authorizes execution."""
 
-    def __init__(self, memory: ExperienceCoordinator) -> None:
+    def __init__(
+        self,
+        memory: ExperienceCoordinator,
+        *,
+        seed: int = 0,
+        oracle: Oracle | None = None,
+        frozen: bool = False,
+    ) -> None:
         self.memory = memory
-        self.critic = ActionCritic(memory)
+        self._seed = seed
+        self.critic = JudgmentHistory(memory, seed=seed, oracle=oracle, frozen=frozen)
 
     def observe(
         self,
@@ -217,9 +229,8 @@ class GoalRecall:
                 if not matches(here, effect.before):
                     adoption = self.critic.judge(here, goal, {"wanted": effect.before})
                 proposals.append(Choice(effect=effect, action=move, adoption=adoption))
-            # On equal evidence prefer an immediately available command.
-            proposals.sort(key=lambda x: (x.utility, x.adoption is None), reverse=True)
-            for proposal in proposals:
+            # Commit to the actor's ordering before any outcome is available.
+            for proposal in ranked(proposals, lambda x: x.utility, seed=self._seed):
                 if proposal.adoption is None:
                     return Route((proposal,))
                 prefix = solve(proposal.effect.before)

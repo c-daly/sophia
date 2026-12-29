@@ -28,24 +28,37 @@ Scene handles stay with the simulator.
 
 ## How Sophia chooses a question
 
-Sophia asks memory for changes that could produce the requested facts. The
-critic evaluates each proposed command against the immediate goal. When the
-command requires another state, it also evaluates adopting that state in the
-context of the parent goal. The judgments determine which question to pursue
-first. Unseen choices tie. On equal evidence, a command available in the
-current scene takes precedence. Each search asks about a state at most once
-and stops after 64 distinct questions by default. Missing support yields no
-partial sequence.
+Sophia recalls observed changes that could produce the requested facts.
+Cliste evaluates the active choice. That can be a command to take now or a
+decision to adopt an intermediate goal. A command considered for a future
+scene gets a separate judgment. Each search asks about a state at most once
+and stops after 64 distinct questions by default. Missing evidence for a
+required step yields no partial sequence.
 
-A plan records the judgments made before dispatch. On execution a committed
-observation gives the command feedback against its own goal. Reaching the
-intermediate state earns local credit. Choosing it gets feedback when the
-parent command is attempted and the resulting state is known. A successful
-grasp and a failed release can therefore lead to different judgments. A
-preview, an unselected alternative or a transaction retry supplies no feedback.
-Sophia retains judgments and outcomes in the same memory as the observed
-changes. Cliste supplies goal construction and recall. Sophia supplies the
-recursive search, action evaluation and simulator bindings.
+Cliste gives a repeatable seeded reply for an unfamiliar context or a tied
+history. The reply is +1 or −10. The actor chooses using the value of
+the advice it has followed. An endorsement increments that value and a
+warning resets it to −10. The actor uses a repeatable seeded order for
+equal values. After the oracle corrects a mistaken endorsement, the actor
+still retains its +1 until it follows advice again. The next decision can
+therefore receive a different reply before the actor changes its pick.
+
+A plan retains the reply made before dispatch. Only a committed attempt
+can teach the critic. An immediate action is judged against its active goal.
+Choosing a prerequisite receives credit once the parent outcome is known.
+A successful grasp can therefore retain credit even if the subsequent
+release fails. A preview, an unselected alternative and a retried database
+transform supply no training evidence.
+
+During training an external oracle can grade the committed reply against
+independent ground truth. The critic earns +1 for an accurate endorsement
+or warning and −1 for a mistake. The actor receives the original reply.
+In ordinary use Sophia provides observed results. An unknown result leaves
+the judgment ungraded. A frozen run consults retained evidence and skips
+feedback. The same continuing memory retains these experiences across a
+restart. Cliste owns the judgment and update rules in `cliste.core.credit`.
+Sophia supplies semantic observations, the recursive search and simulator
+bindings.
 
 A structured `target_state` can also request a set of facts. For graph
 planning each recalled action must match exactly one available action node
