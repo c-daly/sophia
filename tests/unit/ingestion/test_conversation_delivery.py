@@ -93,6 +93,35 @@ def proposal_message():
     return message
 
 
+def test_state_uses_the_verified_origin_without_duplicate_conversation_metadata():
+    message = proposal_message()
+    metadata = message["payload"]["metadata"]
+    metadata["sophia_voice"] = True
+    del metadata["conversation_id"]
+    delivery = ConversationDelivery.from_message(message)
+    graph = MagicMock()
+    projection = {"conversation_id": "conversation-a", "content": {"focus": "owl"}}
+    graph.get_node.return_value = {
+        "type": "state",
+        "properties": {"reply_state": projection},
+    }
+    processor = ProposalProcessor(hcg_client=graph, milvus_sync=MagicMock())
+    (state,) = processor._reply_state(delivery.payload)
+    assert state["content"] == {"focus": "owl"}
+    projection["conversation_id"] = "conversation-b"
+    assert processor._reply_state(delivery.payload) == []
+    metadata["conversation_id"] = "conversation-b"
+    with pytest.raises(InvalidDelivery, match="conversation disagrees"):
+        ConversationDelivery.from_message(message)
+    with pytest.raises(InvalidDelivery, match="conversation disagrees"):
+        ConversationDelivery.from_proposal(
+            HermesProposalRequest.model_validate(message["payload"])
+        )
+    graph.get_node.reset_mock()
+    assert processor._reply_state(message["payload"]) == []
+    graph.get_node.assert_not_called()
+
+
 def test_explicit_user_query_cannot_propose_assertion_edges():
     message = proposal_message()
     message["payload"]["metadata"]["language_intent"] = {

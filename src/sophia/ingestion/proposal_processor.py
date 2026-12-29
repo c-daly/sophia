@@ -404,7 +404,17 @@ class ProposalProcessor:
         An absent projection supplies no information about Sophia's state.
         """
         metadata = proposal.get("metadata") or {}
-        conversation = metadata.get("conversation_id")
+        # ConversationDelivery validates the typed origin against its envelope.
+        # Outer metadata is only authoritative for legacy proposals.
+        if "experience_delivery" in metadata:
+            origin = metadata["experience_delivery"]
+            if not isinstance(origin, dict):
+                return []
+            conversation = origin.get("conversation_id")
+            if metadata.get("conversation_id", conversation) != conversation:
+                return []
+        else:
+            conversation = metadata.get("conversation_id")
         if (
             metadata.get("sophia_voice") is not True
             or not isinstance(conversation, str)

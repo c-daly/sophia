@@ -34,6 +34,7 @@ from logos_observability.cognition import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from sophia.cognition.associative_enrichment import AssociationResult
 from sophia.cognition.continuing_memory import journal_metadata
 from sophia.cognition.experience import AdmissionReceipt, Experience
 from sophia.cognition.experience_service import ExperienceCoordinator
@@ -55,6 +56,7 @@ _InteractionItem = TypeVar("_InteractionItem")
 _INTERACTION_LIST_LIMIT = 100
 _INTERACTION_TEXT_LIMIT = 2048
 _INTERACTION_RECORD_BYTES = 128 * 1024
+_GROUP_LIMIT = 32
 
 
 class VectorSelectionError(ValueError):
@@ -113,6 +115,13 @@ class _GraphStepID(BaseModel):
 
     event_id: str
     step: str
+
+
+class _AssociationGroupID(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    event_id: str = Field(min_length=1)
+    index: int = Field(ge=0, lt=_GROUP_LIMIT)
 
 
 def _encode_cursor(cursor: BaseModel) -> str:
@@ -248,6 +257,7 @@ def _details(
         return (
             AssociationDetail.model_validate(
                 {
+                    # Each selected source is projected as its own linked detail.
                     **{key: value for key, value in content.items() if key != "groups"},
                     "evidence": evidence[:100],
                     "eligible_count": len(evidence),
@@ -671,6 +681,8 @@ class CognitiveInspector:
                     return self._operations.get(event_id)
             elif event_id.startswith("graph-step:"):
                 return self._read_graph_step(life_id, event_id)
+            elif event_id.startswith("association-group:"):
+                return self._read_association_group(life_id, event_id)
             return None
         record, _ = _record(life_id, entry, include_detail=True)
         if self._operations is not None and self._operations.life_id == life_id:
@@ -1097,8 +1109,6 @@ class CognitiveInspector:
         if not isinstance(content, dict) or not isinstance(associated_id, str):
             return None
         if content.get("status") == "multiple":
-            from sophia.cognition.associative_enrichment import AssociationResult
-
             result = AssociationResult.model_validate(content)
             if not any(
                 member.node_uuid == associated_id
@@ -1256,9 +1266,165 @@ class CognitiveInspector:
             )
         return record.model_copy(update=updates)
 
+    @staticmethod
+    def _group_references(
+        life_id: str, entry: JournalReadRecord, record: InspectionRecord
+    ) -> InspectionRecord:
+        """Expose the selected sources independently of the capped recall candidates."""
+        assert isinstance(record.detail, AssociationDetail)
+        observed = _experience(life_id, entry)
+        if observed is None:
+            return record
+        groups = AssociationResult.model_validate(observed.content).groups
+        links = tuple(
+            EvidenceReference(
+                kind="inspection_record",
+                id="association-group:"
+                + _encode_cursor(
+                    _AssociationGroupID(event_id=entry.event_id, index=index)
+                ),
+                life_id=life_id,
+                digest=group.contribution.whole_digest,
+                relation="selected_contribution",
+                label=f"Occurrence {group.contribution.sequence} · {group.members[0].name[:100]}"
+                + (
+                    f" and {len(group.members) - 1} more"
+                    if len(group.members) > 1
+                    else ""
+                ),
+            )
+            for index, group in enumerate(groups[:_GROUP_LIMIT])
+        )
+        truncated = len(groups) > len(links)
+        return record.model_copy(
+            update={
+                # Keep selected sources ahead of the potentially long related-event list.
+                "references": (*links, *record.references),
+                "detail": record.detail.model_copy(
+                    update={
+                        "distinct_extra_count": sum(
+                            len(group.members) for group in groups
+                        ),
+                        "evidence_truncated": record.detail.evidence_truncated
+                        or truncated,
+                    }
+                ),
+                "availability": "partial" if truncated else record.availability,
+                "reason": (
+                    (
+                        f"Showing {len(links)} of {len(groups)} selected sources. "
+                        "Open retained readback for all groups."
+                    )
+                    if truncated
+                    else record.reason
+                ),
+            }
+        )
+
+    def _read_association_group(
+        self, life_id: str, record_id: str
+    ) -> InspectionRecord | None:
+        """Project one actual contribution and just the members it supplied."""
+        position = _AssociationGroupID.model_validate_json(
+            _cursor_payload(record_id.removeprefix("association-group:"))
+        )
+        entry = self._store.inspect_entry(life_id, position.event_id)
+        if entry is None or entry.receipt is None:
+            return None
+        occurrence = _experience(life_id, entry)
+        if (
+            occurrence is None
+            or occurrence.role != "association_query"
+            or occurrence.source != "sophia"
+        ):
+            return None
+        result = AssociationResult.model_validate(occurrence.content)
+        if position.index >= len(result.groups):
+            return None
+        group = result.groups[position.index]
+        contribution = group.contribution
+        support = next(
+            ref
+            for ref in result.evidence
+            if ref.sequence == contribution.sequence
+            and ref.event_id == contribution.annotation_event_id
+        )
+        original, _ = _record(life_id, entry)
+        members = group.members[:_INTERACTION_LIST_LIMIT]
+        text = contribution.text
+        truncated = (
+            len(group.members) > len(members)
+            or len(contribution.mentions) > _INTERACTION_LIST_LIMIT
+            or len(result.cues) > _INTERACTION_LIST_LIMIT
+            or (text is not None and len(text) > _INTERACTION_TEXT_LIMIT)
+        )
+        detail = AssociationDetail.model_validate(
+            {
+                "status": "selected_contribution",
+                "cues": [
+                    ref.model_dump() for ref in result.cues[:_INTERACTION_LIST_LIMIT]
+                ],
+                "distinct_extra_count": len(group.members),
+                "evidence": [support.model_dump()],
+                "evidence_truncated": truncated,
+                "contribution": contribution.model_copy(
+                    update={
+                        "text": (
+                            text[:_INTERACTION_TEXT_LIMIT] if text is not None else None
+                        ),
+                        "mentions": contribution.mentions[:_INTERACTION_LIST_LIMIT],
+                    }
+                ).model_dump(mode="json"),
+            }
+        )
+        return InspectionRecord(
+            record_id=record_id,
+            producer="sophia",
+            correlation=original.correlation.model_copy(
+                update={
+                    "related_event_ids": tuple(
+                        event
+                        for event in original.correlation.related_event_ids
+                        if event == support.event_id
+                    )[:1]
+                }
+            ),
+            outcome=detail.status,
+            detail=detail,
+            availability="partial" if truncated else "available",
+            reason=(
+                "Selected source exceeds the field limit. Open query readback for full evidence."
+                if truncated
+                else None
+            ),
+            references=(
+                EvidenceReference(
+                    kind="experience",
+                    id=entry.event_id,
+                    life_id=life_id,
+                    relation="association_query",
+                ),
+                *(
+                    EvidenceReference(
+                        kind="graph_node",
+                        id=ref.node_uuid,
+                        life_id=life_id,
+                        label=ref.name,
+                        relation="selected_member",
+                    )
+                    for ref in members
+                ),
+            ),
+        )
+
     def _association_inspection(
         self, life_id: str, entry: JournalReadRecord, record: InspectionRecord
     ) -> InspectionRecord:
+        if (
+            isinstance(record.detail, AssociationDetail)
+            and record.detail.status == "multiple"
+        ):
+            record = self._group_references(life_id, entry, record)
         if self._association_reader is None or not record.correlation.related_event_ids:
             return record
         bound = self._store.inspect_entry(

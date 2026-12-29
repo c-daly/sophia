@@ -254,6 +254,15 @@ class ConversationDelivery(BaseModel):
                 raise InvalidDelivery("explicit query proposal requires a typed origin")
             if "experience_delivery" in metadata:
                 origin = ProposalOrigin.model_validate(metadata["experience_delivery"])
+                if metadata.get(
+                    "conversation_id", origin.conversation_id
+                ) != origin.conversation_id or (
+                    conversation_hint is not None
+                    and conversation_hint != origin.conversation_id
+                ):
+                    raise InvalidDelivery(
+                        "proposal conversation disagrees with its origin"
+                    )
                 if (
                     origin.event_id != proposal.proposal_id
                     or origin.request_id != proposal.correlation_id

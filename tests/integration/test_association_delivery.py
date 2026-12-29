@@ -408,8 +408,37 @@ def test_recalls_actual_prior_material_and_retries_original_decision(
         mixed_query = str(
             uuid5(NAMESPACE_URL, f"sophia:association-query:{conflict.proposal_id}")
         )
-        detail = inspector.event(life, mixed_query).detail
+        inspected = inspector.event(life, mixed_query)
+        detail = inspected.detail
         assert detail.status == "multiple" and detail.distinct_extra_count == 2
+        selected = [
+            link
+            for link in inspected.references
+            if link.relation == "selected_contribution"
+        ]
+        assert len(selected) == 2 and not detail.evidence_truncated
+        interactions = inspector.interactions(
+            life, "chat", conflict.correlation_id, None, 50
+        )
+        assert inspected == next(
+            item for item in interactions.records if item.record_id == mixed_query
+        )
+        for link, name, source in zip(
+            selected, ("madrid", "oslo"), (first, later), strict=True
+        ):
+            group = inspector.event(life, link.id)
+            assert group.detail.contribution.text == source.raw_text
+            assert group.detail.contribution.event_id == source.proposal_id
+            assert group.detail.contribution.whole_digest == link.digest
+            (support,) = group.detail.evidence
+            assert support.event_id == group.detail.contribution.annotation_event_id
+            assert group.correlation.related_event_ids == (support.event_id,)
+            assert [
+                member.id
+                for member in group.references
+                if member.relation == "selected_member"
+            ] == [nodes[name]]
+            assert inspector.event("other-life", link.id) is None
         assert {
             ref.node_uuid
             for candidate in detail.candidates
