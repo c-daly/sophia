@@ -301,3 +301,41 @@ def test_exact_receipt_is_taken_from_actual_cliste_recall():
         )
     finally:
         memory.close()
+
+
+def test_multiple_claims_keep_their_own_support_without_cross_links():
+    registry = RegistryDouble()
+    a, x, y, z = (registry.add(name, seed) for seed, name in enumerate("AXYZ"))
+    memory = ContinuingMemory(JournalDouble(), LIFE)
+    try:
+        service = coordinator(memory)
+        admit(service, "first", (a, x, y))
+        admit(service, "second", (a, y, z))
+        result = AssociationQuery(service, registry).query(
+            (a,),
+            bindings_complete=True,
+            conversation_id="chat",
+            request_id="now",
+            before_sequence=memory.sequence + 1,
+        )
+        saved = AssociationDeliveryPlan.model_validate_json(
+            plan_for(result).model_dump_json()
+        )
+        selected = select((a.reference.node_uuid,), saved)
+        assert isinstance(selected.act, InformAct)
+        sources = {item.ref: item.event_id for item in selected.evidence}
+        assert len(sources) == 2
+        assert [
+            (c.subject.label, c.object.label, sources[c.support_refs[0]])
+            for c in selected.act.claims
+        ] == [("A", "X", "first"), ("A", "Y", "first"), ("A", "Z", "second")]
+        assert all(c.scope == "shared_mention" for c in selected.act.claims)
+        assert isinstance(
+            select((a.reference.node_uuid,), saved, context_valid=False).act, DeferAct
+        )
+        damaged = result.model_dump(mode="json")
+        damaged["groups"][0]["contribution"]["mentions"].pop()
+        with pytest.raises(ValueError, match="shared mentions"):
+            AssociationResult.model_validate(damaged)
+    finally:
+        memory.close()

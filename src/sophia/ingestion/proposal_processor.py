@@ -11,6 +11,7 @@ for Hermes's benefit when context is returned.
 import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from threading import RLock
 from typing import Any, Literal, Tuple, cast
 from uuid import uuid4
@@ -396,13 +397,58 @@ class ProposalProcessor:
 
         return attempt.graph_once(step, run)
 
+    def _reply_state(self, proposal: dict) -> list[dict]:
+        """Expose only state explicitly shared with this conversation.
+
+        The current scene can include unrelated observations and control data.
+        An absent projection supplies no information about Sophia's state.
+        """
+        metadata = proposal.get("metadata") or {}
+        conversation = metadata.get("conversation_id")
+        if (
+            metadata.get("sophia_voice") is not True
+            or not isinstance(conversation, str)
+            or not conversation.strip()
+        ):
+            return []
+        try:
+            node = self._hcg.get_node("current_state")
+        except Exception:
+            logger.warning("Current reply state is unavailable")
+            return []
+        if not isinstance(node, dict) or node.get("type") != "state":
+            return []
+        properties = node.get("properties")
+        if not isinstance(properties, dict):
+            return []
+        projection = properties.get("reply_state")
+        if (
+            not isinstance(projection, dict)
+            or projection.get("conversation_id") != conversation
+        ):
+            return []
+        content = projection.get("content")
+        if not isinstance(content, dict) or not content:
+            return []
+        return [
+            {
+                "kind": "sophia_state",
+                "as_of": datetime.now(timezone.utc).isoformat(),
+                "content": content,
+            }
+        ]
+
     def _initial_context(self, proposal: dict, *, strict: bool) -> dict:
+        # Capture the state in the same durable step as the retrieved context.
+        # A retried proposal must not acquire a newer view of the world.
+        state = self._reply_state(proposal)
         relevant_context: list[dict] = []
         names: dict[str, str] = {}
         doc_emb = proposal.get("document_embedding")
         if not doc_emb or not doc_emb.get("embedding"):
             return {
-                "relevant_context": relevant_context,
+                "relevant_context": [],
+                "reply_state": state,
                 "names": names,
                 "inspection": {"searched": False},
             }
@@ -455,6 +501,7 @@ class ProposalProcessor:
             relevant_context.sort(key=lambda item: item.get("score", float("inf")))
         return {
             "relevant_context": relevant_context[:10],
+            "reply_state": state,
             "names": names,
             "inspection": {
                 "searched": True,
@@ -471,7 +518,11 @@ class ProposalProcessor:
             "node_uuid": match["uuid"],
             "name": node.get("name", ""),
             "type": node.get("type", ""),
-            "properties": node.get("properties", {}),
+            "properties": {
+                key: value
+                for key, value in (node.get("properties") or {}).items()
+                if key != "reply_state"
+            },
             "score": match["score"],
         }
 
@@ -980,7 +1031,10 @@ class ProposalProcessor:
             result = {
                 "stored_node_ids": stored_ids,
                 "stored_edge_ids": stored_edge_ids,
-                "relevant_context": relevant_context,
+                "relevant_context": [
+                    *relevant_context,
+                    *context.get("reply_state", []),
+                ],
             }
             if attempt is not None:
                 result["resolved_mentions"] = resolved_mentions

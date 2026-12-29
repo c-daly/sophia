@@ -400,8 +400,41 @@ def test_recalls_actual_prior_material_and_retries_original_decision(
         assert restored.sequence == count
 
         conflict = proposal("conflict", ["maria", "peter"])
-        assert len(restarted.process_proposal(conflict).context) == 1
-        assert restored_store.load(conflict.proposal_id).result.status == "ambiguous"
+        mixed = restarted.process_proposal(conflict).context
+        assert len(mixed) == 3
+        assert len({item["name"] for item in mixed[1:]}) == 2
+        assert restored_store.load(conflict.proposal_id).result.status == "multiple"
+        assert restarted.process_proposal(conflict).context == mixed
+        mixed_query = str(
+            uuid5(NAMESPACE_URL, f"sophia:association-query:{conflict.proposal_id}")
+        )
+        detail = inspector.event(life, mixed_query).detail
+        assert detail.status == "multiple" and detail.distinct_extra_count == 2
+        assert {
+            ref.node_uuid
+            for candidate in detail.candidates
+            if candidate.disposition == "selected_contribution"
+            for ref in candidate.extras
+        } == {nodes["madrid"], nodes["oslo"]}
+        for mention in mixed[1:]:
+            reference = inspector._cached_query_reference(
+                life,
+                "chat",
+                conflict.proposal_id,
+                mention["node_uuid"],
+                restored.sequence + 1,
+            )
+            assert reference is not None and reference.id == mixed_query
+        assert (
+            inspector._cached_query_reference(
+                life,
+                "chat",
+                conflict.proposal_id,
+                nodes["neighbour"],
+                restored.sequence + 1,
+            )
+            is None
+        )
 
         separate = proposal("separate", ["maria", "peter"], conversation="other")
         assert len(restarted.process_proposal(separate).context) == 1
@@ -413,6 +446,7 @@ def test_recalls_actual_prior_material_and_retries_original_decision(
         count = restored.sequence
         assert len(restarted.process_proposal(query).context) == 1
         assert restored_store.load(query.proposal_id) == planned
+        assert len(restarted.process_proposal(conflict).context) == 1
         assert restored.sequence == count
     finally:
         restored.close()

@@ -77,6 +77,26 @@ Lease renewal continues independently during long history restores and other
 memory operations. The `/health` response includes the `experiential_memory`
 dependency so a failed restore or unavailable writer is visible to operators.
 
-Admission and retrieval are available through Sophia's internal experience
-coordinator. Delivery of all actual conversation events and reciprocal HCG
-enrichment are the companion integration work.
+## Conversation evidence
+
+Sophia consults Associate Memory (AM) for earlier occurrences sharing
+the complete set of grounded graph cues. Only earlier graph annotations
+from another request in the same conversation can support a shared mention.
+One distinct additional member returns `accepted`. Several return `multiple`,
+with an attributed contribution for each distinct member. Each contribution
+keeps the earliest supporting occurrence. Repetition gives no member
+priority. An incomplete or stale binding can still withhold the result.
+
+For example, separate mentions of A with B and A with C support both pairs
+when A is recalled. They supply no evidence that B and C occurred together.
+The explicit shared-mention language intent preserves each pair's support
+and defers when the claims exceed the language contract. Ordinary chat
+receives the available evidence through the asynchronous context path.
+
+For chat with `metadata.sophia_voice=true`, Sophia can include state
+explicitly made available for that conversation. The optional
+`current_state.properties.reply_state` object contains a matching
+`conversation_id` and a nonempty `content` object. Sophia samples it during
+proposal processing and records the time as `as_of`. A replay uses that
+sample. Absent state leaves the reply unconstrained by this channel.
+This interface supplies no automatic inference of feelings or goals.

@@ -248,7 +248,7 @@ def _details(
         return (
             AssociationDetail.model_validate(
                 {
-                    **content,
+                    **{key: value for key, value in content.items() if key != "groups"},
                     "evidence": evidence[:100],
                     "eligible_count": len(evidence),
                     "evidence_truncated": len(evidence) > 100,
@@ -1094,15 +1094,26 @@ class CognitiveInspector:
         ):
             return None
         content = query.content
-        associated = content.get("associated") if isinstance(content, dict) else None
-        if (
-            not isinstance(content, dict)
-            or content.get("status") != "accepted"
-            or not isinstance(associated, dict)
-            or not isinstance(associated_id, str)
-            or associated.get("node_uuid") != associated_id
-        ):
+        if not isinstance(content, dict) or not isinstance(associated_id, str):
             return None
+        if content.get("status") == "multiple":
+            from sophia.cognition.associative_enrichment import AssociationResult
+
+            result = AssociationResult.model_validate(content)
+            if not any(
+                member.node_uuid == associated_id
+                for group in result.groups
+                for member in group.members
+            ):
+                return None
+        else:
+            associated = content.get("associated")
+            if (
+                content.get("status") != "accepted"
+                or not isinstance(associated, dict)
+                or associated.get("node_uuid") != associated_id
+            ):
+                return None
         bound_entry = self._store.inspect_entry(life_id, bound_id)
         if (
             bound_entry is None
@@ -1304,7 +1315,7 @@ class CognitiveInspector:
                 "candidates_truncated": bool(metrics.candidates_omitted_count),
                 "recall_minimum": metrics.recall_minimum,
                 "score_availability": metrics.score_availability,
-                "qualification_rule": "exact retained cues; earlier same-conversation distinct request; graph-bound annotation; one distinct extra",
+                "qualification_rule": "exact retained cues; earlier same-conversation distinct request; graph-bound annotation; distinct grounded mentions",
             }
         )
         return record.model_copy(update={"detail": detail})

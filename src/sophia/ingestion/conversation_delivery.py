@@ -558,11 +558,10 @@ class ConversationDeliveryCoordinator:
         )
         annotation_receipt = self._admit(annotation)
         context = list(result.get("relevant_context", []))
-        additional_context = None
+        additional_context: list[dict[str, Any]] = []
         if plan is not None and self._associations is not None:
             additional_context = self._associations.commit(plan, annotation)
-            if additional_context is not None:
-                context.append(additional_context)
+            context.extend(additional_context)
         publication = None
         if self._language_selection is not None and delivery.role == "user":
             try:
@@ -571,7 +570,7 @@ class ConversationDeliveryCoordinator:
                     GraphProcessingResult.model_validate(result),
                     annotation_receipt,
                     plan,
-                    additional_context is not None,
+                    bool(additional_context),
                 )
             except (
                 InvalidLanguageDecision,
