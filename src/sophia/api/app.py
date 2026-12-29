@@ -2116,6 +2116,8 @@ def create_app(*, executor: Executor | None = None) -> FastAPI:
 
             changes: list[dict[str, Any]] = []
             failure = None
+            failed_changes: dict[str, Any] = {}
+            warning = None
             if not request.dry_run and Placement.parse(goal):
                 if not _planner:
                     raise HTTPException(
@@ -2141,21 +2143,18 @@ def create_app(*, executor: Executor | None = None) -> FastAPI:
                     )
                 from sophia.executor.observed import execute_observed
 
-                state_at_dispatch = _hcg_client.get_node("current_state")
-                changes, failure = await asyncio.to_thread(
+                run = await asyncio.to_thread(
                     execute_observed,
                     _executor,
-                    _planner.experience,
+                    _hcg_client,
+                    _planner,
                     execution_id,
                     plan_props,
-                    (
-                        state_at_dispatch.get("properties", {})
-                        if state_at_dispatch
-                        else {}
-                    ),
                     steps_to_execute,
                     step_index=request.step_index,
                 )
+                changes, failure = run.changes, run.failure
+                failed_changes, warning = run.failed_changes, run.warning
 
             for index, step in enumerate(steps_to_execute):
                 step_model = PlanStep(
@@ -2169,7 +2168,10 @@ def create_app(*, executor: Executor | None = None) -> FastAPI:
                 if failure and index == len(changes):
                     results.append(
                         ExecutionResult(
-                            step=step_model, status="failed", message=failure
+                            step=step_model,
+                            status="failed",
+                            message=f"{failure}. {warning}" if warning else failure,
+                            state_changes=failed_changes,
                         )
                     )
                     break
@@ -2214,10 +2216,16 @@ def create_app(*, executor: Executor | None = None) -> FastAPI:
                         relation="PRODUCES",
                     )
 
+                if warning and not failure and index == len(changes) - 1:
+                    result.message = f"{result.message}. {warning}"
+                    results.append(result)
+                    break
                 results.append(result)
 
             overall_status = (
-                "success" if all(r.status == "success" for r in results) else "partial"
+                "success"
+                if not warning and all(r.status == "success" for r in results)
+                else "partial"
             )
 
             # Emit feedback to Hermes

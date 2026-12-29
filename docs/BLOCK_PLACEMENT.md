@@ -70,7 +70,11 @@ semantic participant. It receives neither the predicted state nor the grade.
 A missing adapter, unknown outcome or changed context stops the run. The
 default service has the tabletop simulator and leaves other recalled actions
 unexecuted until an observing adapter is supplied. A dry run sends no commands.
-A witnessed failure closes the pending parent decisions, even if their
+Each measured scene updates the current graph state and the planner before
+the next dispatch. A command that misses its goal still reports its measured
+changes. If memory fails after the physical change, the response includes the
+execution ID, completed steps, a warning, and partial status. Inspect the scene
+before retrying. A witnessed failure closes the pending parent decisions, even if their
 remaining commands were never attempted. A step dispatched on its own can
 succeed while its higher goals remain open.
 

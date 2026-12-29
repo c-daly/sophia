@@ -1,6 +1,7 @@
 """Recombine individual transitions across life boundaries through /plan and /execute."""
 
 from importlib import import_module
+from unittest.mock import Mock
 
 import pytest
 
@@ -49,7 +50,7 @@ def test_parts_of_two_failed_attempts_transfer_after_restart(
     client, nodes = api
     module = import_module("sophia.api.app")
     planner = module._planner
-    state = nodes["current_state"]["properties"] = {"phase": "off"}
+    nodes["current_state"]["properties"] = {"phase": "off"}
     wanted = {"phase": "lit"}
     for verb in ("connect", "switch", "return"):
         register(planner, verb)
@@ -120,10 +121,11 @@ def test_parts_of_two_failed_attempts_transfer_after_restart(
             calls.append(command["action_type"])
             assert set(command) == {"id", "name", "action_type", "target"}
             assert command["target"] == "unit_34"
-            before = state["phase"]
+            before = nodes["current_state"]["properties"]["phase"]
             result = {("off", "connect"): "ready", ("ready", "switch"): "lit"}
-            state["phase"] = result[before, command["action_type"]]
-            return transition(before, command["action_type"], state["phase"])
+            return transition(
+                before, command["action_type"], result[before, command["action_type"]]
+            )
 
         execute(client, plan, dry_run=True)
         assert execute(client, plan)["results"][0]["status"] == "failed"
@@ -131,8 +133,14 @@ def test_parts_of_two_failed_attempts_transfer_after_restart(
         assert execute(client, plan)["results"][0]["status"] == "failed"
         assert events(life, "action_feedback") == prior
         monkeypatch.setattr(module._executor, "execute_observed", instrument)
-        assert execute(client, plan)["overall_status"] == "success"
-        assert calls == ["connect", "switch"] and state == wanted
+        first = execute(client, plan, step_index=0)
+        assert first["overall_status"] == "success"
+        assert nodes["current_state"]["properties"] == {"phase": "ready"}
+        assert planner.get_state()["phase"] == "ready"
+        assert len(propose(client, wanted)["plan"]) == 1
+        assert execute(client, plan, step_index=1)["overall_status"] == "success"
+        assert calls == ["connect", "switch"]
+        assert nodes["current_state"]["properties"] == wanted
         reports = events(life, "action_feedback")[len(prior) :]
         assert [r["decision"] for r in reports] == [
             decisions[0]["action"],
@@ -165,7 +173,7 @@ def test_early_failure_grades_only_attempt_and_adopted_subgoal(
 
     def stuck(step):
         dispatches.append(step["action_type"])
-        return transition("off", "connect", "off")
+        return transition("off", "connect", "stalled")
 
     monkeypatch.setattr(module._executor, "execute_observed", stuck)
     nodes["current_state"]["properties"] = {"phase": "different"}
@@ -174,10 +182,37 @@ def test_early_failure_grades_only_attempt_and_adopted_subgoal(
     nodes["current_state"]["properties"] = {"phase": "off"}
     result = execute(client, plan)
     assert result["results"][0]["status"] == "failed"
+    assert result["results"][0]["state_changes"] == {"phase": "stalled"}
+    assert nodes["current_state"]["properties"] == {"phase": "stalled"}
     assert dispatches == ["connect"]
     judged = events(life, "action_feedback")
     assert [r["decision"] for r in judged] == [
         stored[0]["action"],
         stored[1]["adoption"],
     ]
-    assert all(r["observed"] == {"phase": "off"} for r in judged)
+    assert all(r["observed"] == {"phase": "stalled"} for r in judged)
+
+
+def test_memory_outage_retains_completed_command_and_stops_dispatch(
+    api, life, monkeypatch  # noqa: F811
+):
+    client, nodes = api
+    module = import_module("sophia.api.app")
+    nodes["current_state"]["properties"] = {"phase": "off", "volume": 4}
+    for a, b, c in [("off", "connect", "ready"), ("ready", "switch", "lit")]:
+        register(module._planner, b)
+        life.record(transition(a, b, c), execution_id="demo", source="sensor")
+    plan = propose(client, {"phase": "lit"})
+    motor = Mock(return_value=transition("off", "connect", "ready"))
+    monkeypatch.setattr(module._executor, "execute_observed", motor)
+    monkeypatch.setattr(life, "observe", Mock(side_effect=ConnectionError("lost")))
+    result = execute(client, plan)
+    assert result["execution_id"] and result["overall_status"] == "partial"
+    assert motor.call_count == len(result["results"]) == 1
+    done = result["results"][0]
+    assert done["status"] == "success" and "Memory" in done["message"]
+    assert done["state_changes"] == {"phase": "ready"}
+    assert nodes["current_state"]["properties"] == {"phase": "ready", "volume": 4}
+    assert module._planner.get_state()["phase"] == "ready"
+    assert execute(client, plan)["results"][0]["status"] == "failed"
+    assert motor.call_count == 1
