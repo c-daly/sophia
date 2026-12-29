@@ -14,23 +14,16 @@ poetry run python -m pip check
 poetry run python -c 'from sophia.cognition.learner import Learner; from cliste.core import Memory; assert Learner is Memory'
 ```
 
-## Qualify a local action critic
+## Action critic
 
-The experimental planning branch uses `cliste.core.credit`. Build matching
-wheels from the private Cliste critic branch in an isolated checkout with
-Python 3.12. Install them into a fresh target and run Sophia against that
-target from the Sophia checkout.
+The planner imports `cliste.core.credit` from the released core wheel. The
+GitHub tag is `v0.3.01`. Python normalizes this version to `0.3.1`, which
+appears in both filenames and package metadata. The codec wheel requires
+exactly that core version. Check both packages from the locked installation.
 
 ```bash
-candidate=$(mktemp -d)
-(cd "$CLISTE_SOURCE" && poetry run python libraries/build.py -o "$candidate/dist")
-poetry run python -m pip install --no-deps --no-index --target "$candidate/site" "$candidate"/dist/*.whl
-PYTHONPATH="$candidate/site:src" poetry run python -m pytest tests/unit/cognition/test_goal*.py
+poetry run python -c 'from importlib.metadata import version; from cliste.core.credit import Critic; assert version("cliste-core") == version("cliste-codecs") == "0.3.1"'
 ```
-
-Set `CLISTE_SOURCE` to the private source checkout containing the critic.
-The current public 0.3.0 wheel predates this capability. A reviewed release
-and a dependency lock update are required for a standalone deployment.
 
 ## Container installation
 
@@ -41,7 +34,7 @@ separate Poetry environment from `deployment/ml`. Pull request builds qualify
 the ordinary container. The ML container qualification is available through
 manual workflow dispatch.
 
-The normal installation downloads the public [Cliste core and codecs 0.3.0 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.3.0)
+The normal installation downloads the public [Cliste core and codecs 0.3.1 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.3.01)
 and resolves [Foundry v0.7.7](https://github.com/c-daly/logos/releases/tag/v0.7.7)
 from its Git release tag. Poetry's lock records both wheel checksums and the
 resolved Foundry source commit (`da8e181ed`). The Docker base pins the

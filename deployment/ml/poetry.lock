@@ -88,34 +88,34 @@ colorama = {version = "*", markers = "platform_system == \"Windows\""}
 
 [[package]]
 name = "cliste-codecs"
-version = "0.3.0"
+version = "0.3.1"
 description = ""
 optional = false
 python-versions = ">=3.12,<3.13"
 groups = ["main"]
 files = [
-    {file = "cliste_codecs-0.3.0-py3-none-any.whl", hash = "sha256:74b7b8a9c10c2ab5305f22b5ef83dd7beaf806b6360c8cfce89a4f518ac18aa1"},
+    {file = "cliste_codecs-0.3.1-py3-none-any.whl", hash = "sha256:e6b689a44134844ca4f78fde5da80611153ba7b23ee6927c915342fac1fc9fb7"},
 ]
 
 [package.dependencies]
-cliste-core = "0.3.0"
+cliste-core = "0.3.1"
 
 [package.extras]
 video = ["av (>=15.1,<16)"]
 
 [package.source]
 type = "url"
-url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.0/cliste_codecs-0.3.0-py3-none-any.whl"
+url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_codecs-0.3.1-py3-none-any.whl"
 
 [[package]]
 name = "cliste-core"
-version = "0.3.0"
+version = "0.3.1"
 description = ""
 optional = false
 python-versions = ">=3.12,<3.13"
 groups = ["main"]
 files = [
-    {file = "cliste_core-0.3.0-py3-none-any.whl", hash = "sha256:47f14a540f5cbfa8ae570559ff2526620b3f8e5e76187bd58a170afd585e5861"},
+    {file = "cliste_core-0.3.1-py3-none-any.whl", hash = "sha256:fe3446124523d0dc878fe75f468f23193536e93c06bc9da4063570e0d0073de6"},
 ]
 
 [package.dependencies]
@@ -124,7 +124,7 @@ torch = ">=2.7.1,<2.9"
 
 [package.source]
 type = "url"
-url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.0/cliste_core-0.3.0-py3-none-any.whl"
+url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_core-0.3.1-py3-none-any.whl"
 
 [[package]]
 name = "colorama"
@@ -2000,8 +2000,8 @@ files = []
 develop = false
 
 [package.dependencies]
-cliste_codecs = {url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.0/cliste_codecs-0.3.0-py3-none-any.whl"}
-cliste_core = {url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.0/cliste_core-0.3.0-py3-none-any.whl"}
+cliste_codecs = {url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_codecs-0.3.1-py3-none-any.whl"}
+cliste_core = {url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_core-0.3.1-py3-none-any.whl"}
 fastapi = ">=0.100.0"
 httpx = ">=0.24.0"
 logos-foundry = {git = "https://github.com/c-daly/logos.git", rev = "v0.7.7"}
