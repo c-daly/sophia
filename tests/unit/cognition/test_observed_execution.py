@@ -216,3 +216,33 @@ def test_memory_outage_retains_completed_command_and_stops_dispatch(
     assert module._planner.get_state()["phase"] == "ready"
     assert execute(client, plan)["results"][0]["status"] == "failed"
     assert motor.call_count == 1
+
+
+def test_nested_handles_survive_observed_writes_and_stay_outside_credit(
+    api, life, monkeypatch  # noqa: F811
+):
+    client, nodes = api
+    module = import_module("sophia.api.app")
+    register(module._planner, "switch")
+    nodes["current_state"]["properties"] = {
+        "lamp": {"id": "unit_34", "on": False},
+        "request_id": "source_request",
+    }
+    before = {"lamp": {"on": False}}
+    target = {"lamp": {"on": True}}
+    measured = Effect(before=before, action="switch", participant="lamp", after=target)
+    life.record(measured, execution_id="demo", source="instrument")
+    ready = propose(client, target)
+    sensor = Mock(return_value=measured)
+    monkeypatch.setattr(module._executor, "execute_observed", sensor)
+    outcome = execute(client, ready)
+    assert outcome["overall_status"] == "success"
+    assert outcome["results"][0]["state_changes"] == target
+    assert sensor.call_count == 1
+    expected = {"lamp": {"id": "unit_34", "on": True}, "request_id": "source_request"}
+    assert nodes["current_state"]["properties"] == expected
+    assert module._planner.get_state()["lamp"] == expected["lamp"]
+    assert measured.after == {"lamp": {"on": True}}
+    (response,) = events(life, "action_feedback")
+    assert response["observed"] == target
+    assert "unit_34" not in str(response) and "source_request" not in str(response)

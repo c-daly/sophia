@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from sophia.cognition.experience_content import separate, restore
 from sophia.cognition.goal_evaluation import matches, material
 from sophia.cognition.goal_recall import Choice
 
@@ -93,12 +95,19 @@ def execute_observed(
         # A transaction retry must repeat only a pure merge. Preserve fields
         # outside the observation and refuse to overwrite a newer measurement.
         def apply(state: State) -> State:
-            if not matches(state, before) and not matches(state, after):
+            facts, references = separate(state)
+            if not isinstance(facts, dict):
+                raise ValueError("Invalid scene")
+            if not matches(facts, before) and not matches(facts, after):
                 raise ValueError("Concurrent scene update")
             for key in after.keys() - before.keys():
-                if key in state and not matches(state, {key: after[key]}):
+                if key in facts and not matches(facts, {key: after[key]}):
                     raise ValueError("Concurrent update to an unobserved field")
-            return {**state, **after}
+            # Restore graph handles on an independent value. A managed
+            # retry must see exactly the same semantic evidence.
+            updated = {**facts, **deepcopy(after)}
+            restore(updated, references)
+            return updated
 
         try:
             _, saved = client.update_current_state(
