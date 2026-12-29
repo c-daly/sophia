@@ -16,7 +16,7 @@ poetry run python -c 'from sophia.cognition.learner import Learner; from cliste.
 
 ## Reviewing graph changes
 
-When the maintenance scheduler and Associate Memory (AM) are available,
+When the maintenance scheduler and Associative Memory (AM) are available,
 Sophia reviews final `IS_A` placements from type emergence, correction and
 rollup after the graph job finishes. It checks the unique parent and
 the actual edge identity. A failed write, a superseded edge or an

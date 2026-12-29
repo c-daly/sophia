@@ -1,4 +1,4 @@
-"""Bring confirmed graph changes into Sophia's existing Associate Memory."""
+"""Bring confirmed graph changes into Sophia's existing Associative Memory."""
 
 from __future__ import annotations
 
