@@ -104,6 +104,8 @@ class Planner:
                 return recalled
         placement = Placement.parse(goal)
         if placement is None:
+            if isinstance(target, dict) and target:
+                return Proposal([], method="unavailable")
             return Proposal(self._graph_plan(goal))
         starts = {}
         for pair in placement.bindings(state, self._kg):
@@ -206,7 +208,11 @@ class Planner:
             )
             for decision in route.steps
         ]
-        return Proposal(commands, method="recall" if commands else "satisfied")
+        return Proposal(
+            commands,
+            method="recall" if commands else "satisfied",
+            decisions=[choice.model_dump(mode="json") for choice in route.steps],
+        )
 
     def _graph_plan(self, goal: State) -> list[Step]:
         """Trace the original graph for an explicitly supported goal."""

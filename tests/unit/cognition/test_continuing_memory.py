@@ -1000,3 +1000,35 @@ def test_turn_derivation_retries_legacy_observation_without_changing_memory():
             service.admit(event, utf8_vectors("new explicit cue"))
     finally:
         memory.close()
+
+
+@pytest.mark.parametrize("stage", ["after_append", "after_complete"])
+def test_goal_retry_keeps_the_original_future_across_recovery(stage):
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    desired = experience("goal").model_copy(
+        update={
+            "kind": ExperienceKind.THOUGHT,
+            "source": "sophia",
+            "role": "desired_state",
+        }
+    )
+    need = utf8_vectors("z")[0]
+    journal.fail = stage
+    with pytest.raises(ConnectionError, match=stage):
+        memory.admit_goal(desired, need)
+    original = memory.admit_goal(desired, need)
+    assert original.sequence == len(journal.entries) == 1
+    coordinator(memory).admit(experience("later"))
+    assert memory.admit_goal(desired, need) == original
+    memory.close()
+    restored = ContinuingMemory(journal, "test-life")
+    try:
+        assert restored.admit_goal(desired, need) == original
+        assert restored.sequence == 2
+        with pytest.raises(JournalConflictError):
+            restored.admit_goal(desired, -need)
+        with pytest.raises(JournalConflictError):
+            restored.admit_goal(desired.model_copy(update={"content_json": "{}"}), need)
+    finally:
+        restored.close()

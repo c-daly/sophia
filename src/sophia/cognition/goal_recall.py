@@ -93,6 +93,7 @@ class GoalRecall:
         source: str,
         decision: Facts | None = None,
         succeeded: bool = True,
+        pending: tuple[Facts, ...] = (),
     ) -> None:
         """Follow up a command after dispatch, once its outcome has committed."""
         if succeeded:
@@ -102,7 +103,7 @@ class GoalRecall:
         chosen = Choice.model_validate(decision)
         # An out-of-order command or changed scene did not follow this advice.
         if (
-            chosen.effect.before != material(effect.before)
+            not matches(material(effect.before), chosen.effect.before)
             or chosen.effect.action != effect.action
             or chosen.effect.participant != effect.participant
         ):
@@ -112,6 +113,13 @@ class GoalRecall:
         # after seeing what it accomplished for the parent.
         if chosen.adoption is not None:
             self.critic.review(chosen.adoption, effect.after, execution_id=execution_id)
+
+        # Adoptions are made going down the stack, though stored with the
+        # later commands. A terminal failure closes all outstanding frames.
+        for item in pending:
+            adoption = Choice.model_validate(item).adoption
+            if adoption is not None:
+                self.critic.review(adoption, effect.after, execution_id=execution_id)
 
     def record(self, effect: Effect, *, execution_id: str, source: str) -> None:
         before, after = material(effect.before), material(effect.after)
@@ -216,26 +224,34 @@ class GoalRecall:
             goal = self._goal(here, wanted, request)
             if matches(here, goal):
                 return Route()
-            proposals = []
-            for effect in self._predecessors(goal):
-                if not allowed(effect) or matches(effect.before, goal):
-                    continue
-                move = self.critic.judge(
-                    effect.before,
-                    goal,
-                    {"action": effect.action, "participant": effect.participant},
-                )
+
+            def command(effect: Effect) -> Facts:
+                return {"action": effect.action, "participant": effect.participant}
+
+            def value(effect: Effect) -> int:
+                if matches(here, effect.before):
+                    return self.critic.action_value(
+                        effect.before, goal, command(effect)
+                    )
+                return self.critic.action_value(here, goal, {"wanted": effect.before})
+
+            options = [
+                e
+                for e in self._predecessors(goal)
+                if allowed(e) and not matches(e.before, goal)
+            ]
+            for effect in ranked(options, value, seed=self._seed):
+                prefix = Route()
                 adoption = None
                 if not matches(here, effect.before):
+                    child = solve(effect.before)
+                    if child is None:
+                        continue
+                    prefix = child
                     adoption = self.critic.judge(here, goal, {"wanted": effect.before})
-                proposals.append(Choice(effect=effect, action=move, adoption=adoption))
-            # Commit to the actor's ordering before any outcome is available.
-            for proposal in ranked(proposals, lambda x: x.utility, seed=self._seed):
-                if proposal.adoption is None:
-                    return Route((proposal,))
-                prefix = solve(proposal.effect.before)
-                if prefix is not None:
-                    return Route((*prefix.steps, proposal))
+                move = self.critic.judge(effect.before, goal, command(effect))
+                chosen = Choice(effect=effect, action=move, adoption=adoption)
+                return Route((*prefix.steps, chosen))
             return None
 
         return solve(target)

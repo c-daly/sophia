@@ -244,3 +244,21 @@ def test_cycles_abstain_and_a_budget_cannot_turn_a_prefix_into_a_plan(life):
         {"phase": "lit", "bright": True}, {"phase": "lit"}, allowed=lambda e: False
     )
     assert satisfied is not None and not satisfied.steps
+
+
+def test_actor_orders_actions_before_the_critic_judges_the_choice(life, monkeypatch):
+    for command in ("press", "turn"):
+        teach(life, "off", command, "lit")
+    contacted = []
+    judge = life.critic.judge
+
+    def track(present, wanted, choice):
+        contacted.append(choice["action"])
+        return judge(present, wanted, choice)
+
+    monkeypatch.setattr(life.critic, "judge", track)
+    route = ask(life)
+    assert route and contacted == [route.steps[0].effect.action]
+    assert route.steps[0].action.value == 0
+    assert not life.plan({"phase": "off"}, {"phase": "lit"}, allowed=lambda _: False)
+    assert len(contacted) == 1

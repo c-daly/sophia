@@ -166,7 +166,10 @@ def simulate_step(state: State, binding: Binding, step: Step) -> None:
     """Apply a single simulator command in place. No access to the goal or recall."""
     verb, role = binding.command(step)
     pose = binding.observe(state)
-    if pose is None or not reachable(state, step["target"]):
+    # A held block travels with the gripper. Release depends on the
+    # destination, even when the original pickup point is out of reach.
+    destination = binding.bin if verb == "RELEASE" else step["target"]
+    if pose is None or not reachable(state, destination):
         raise ValueError("Inconsistent gripper or unreachable target")
     arm = state.setdefault("gripper", {"position": "home", "holding": None})
     block = state[binding.block]

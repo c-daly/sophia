@@ -107,7 +107,12 @@ def test_original_client_teaches_then_transfers_and_replans(api, life):  # noqa:
     assert not events(life, "action_feedback")
     failed = execute(client, adapted)
     feedback = events(life, "action_feedback")
-    assert len(feedback) == 3
+    # MOVE reached its own goal. GRASP failed. The three choices to
+    # pursue intermediate goals unwind, including the two outer frames.
+    assert len(feedback) == 5
+    stored = nodes[adapted["plan_id"]]["properties"]["decisions"]
+    assert [f["decision"] for f in feedback[2:]] == [d["adoption"] for d in stored[1:]]
+    assert all(f["observed"] == feedback[1]["observed"] for f in feedback[2:])
     assert feedback[0]["observed"]["at"] == "block"
     assert feedback[1]["decision"]["choice"]["action"] == "GRASP"
     assert not feedback[1]["observed"]["holding"]
@@ -156,3 +161,20 @@ def test_legacy_object_only_snapshot_resumes_with_and_without_memory(api):
             "location": "bin",
             "grasped": False,
         }
+
+
+def test_release_depends_on_destination_when_block_already_held(api):
+    client, nodes = api
+    demo = propose(client, "red_block_in_bin")
+    execute(client, demo)
+    state = scene()
+    state["part_5"].update(grasped=True, location="gripper", reachable=False)
+    state["gripper"].update(holding="part_5", position="part_5")
+    nodes["current_state"]["properties"] = state
+    resumed = propose(client, "yellow_block_in_blue_bin")
+    assert [s["action_type"] for s in resumed["plan"]] == ["MOVE", "RELEASE"]
+    assert execute(client, resumed)["overall_status"] == "success"
+    assert nodes["current_state"]["properties"]["part_5"]["location"] == "place_7"
+    state["place_7"]["reachable"] = False
+    nodes["current_state"]["properties"] = state
+    assert propose(client, "yellow_block_in_blue_bin")["plan"] == []

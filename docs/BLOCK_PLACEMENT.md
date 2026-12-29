@@ -29,7 +29,7 @@ Scene handles stay with the simulator.
 ## How Sophia chooses a question
 
 Sophia recalls observed changes that could produce the requested facts.
-Cliste evaluates the active choice. That can be a command to take now or a
+Sophia orders supported alternatives by her accumulated values. Cliste evaluates the selected choice. That can be a command to take now or a
 decision to adopt an intermediate goal. A command considered for a future
 scene gets a separate judgment. Each search asks about a state at most once
 and stops after 64 distinct questions by default. Missing evidence for a
@@ -63,8 +63,16 @@ bindings.
 A structured `target_state` can also request a set of facts. For graph
 planning each recalled action must match exactly one available action node
 by `action_type` and semantic `participant`. Concrete command targets come
-from those nodes. The graph example tests planning only. The tabletop
-simulator supplies physical state changes and feedback for placement.
+from those nodes. The plan retains each action and its adopted prerequisites. Install an observation adapter with
+`create_app(executor=Executor(execute_observed=run))`. Supply a `run` callable that receives one grounded command
+and returns an `Effect` with its measured before and after states, verb and
+semantic participant. It receives neither the predicted state nor the grade.
+A missing adapter, unknown outcome or changed context stops the run. The
+default service has the tabletop simulator and leaves other recalled actions
+unexecuted until an observing adapter is supplied. A dry run sends no commands.
+A witnessed failure closes the pending parent decisions, even if their
+remaining commands were never attempted. A step dispatched on its own can
+succeed while its higher goals remain open.
 
 ## Transfer
 

@@ -35,6 +35,7 @@ def observe(
     source: str,
     decision: State | None = None,
     succeeded: bool = True,
+    pending: tuple[State, ...] = (),
 ) -> None:
     """Observe once after commit. An attempted command may leave the scene unchanged."""
     start, end = binding.observe(before), binding.observe(after)
@@ -50,4 +51,5 @@ def observe(
         execution_id=execution_id,
         decision=decision,
         succeeded=succeeded,
+        pending=pending,
     )

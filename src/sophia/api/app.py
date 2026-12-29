@@ -561,7 +561,7 @@ async def _service_lifespan(
 
     # Initialize cognitive components
     _planner = Planner(knowledge_graph=_kg)
-    _executor = Executor()
+    _executor = getattr(app.state, "executor", None) or Executor()
     _cwm_g = ContinuousWorkingMemoryGenerative()
     _cwm_a = ContinuousWorkingMemoryAssociative()
     _cwm_a_state = CWMAStateService(source="sophia_api")
@@ -974,8 +974,10 @@ def _ground_recalled_actions(client: HCGClient, actions: list[PlanStep]) -> None
         )
 
 
-def create_app() -> FastAPI:
+def create_app(*, executor: Executor | None = None) -> FastAPI:
     """Create and configure the FastAPI application.
+
+    Supply an executor to bind observed graph commands to an action adapter.
 
     Returns:
         Configured FastAPI application
@@ -990,6 +992,7 @@ def create_app() -> FastAPI:
     from sophia.api.cognitive_inspection import router as cognitive_inspection_router
     from sophia.api.conversations import router as conversations_router
 
+    app.state.executor = executor
     app.include_router(cognitive_inspection_router)
     app.include_router(conversations_router)
 
@@ -1468,17 +1471,18 @@ def create_app() -> FastAPI:
             )
             plan_steps = proposal.steps
             span.set_attribute("plan.method", proposal.method)
-            placement_metadata = {}
-            if Placement.parse(goal_payload) is not None:
-                placement_metadata = {
-                    "planning_method": proposal.method,
-                    "decisions": proposal.decisions,
-                    "placement": (
-                        {"block": proposal.binding.block, "bin": proposal.binding.bin}
-                        if proposal.binding
-                        else {}
-                    ),
-                }
+            planning_metadata: dict[str, Any] = {}
+            placement = Placement.parse(goal_payload)
+            if proposal.decisions or placement or proposal.method == "unavailable":
+                planning_metadata.update(
+                    planning_method=proposal.method, decisions=proposal.decisions
+                )
+            if placement:
+                planning_metadata["placement"] = (
+                    {"block": proposal.binding.block, "bin": proposal.binding.bin}
+                    if proposal.binding
+                    else {}
+                )
 
             # Convert to response format
             plan_step_models = [
@@ -1504,7 +1508,7 @@ def create_app() -> FastAPI:
                 node_type="plan",
                 properties={
                     "goal": goal_payload,
-                    **placement_metadata,
+                    **planning_metadata,
                     "steps": [
                         {
                             "id": step.id,
@@ -2087,6 +2091,14 @@ def create_app() -> FastAPI:
             plan_steps = plan_props.get("steps", [])
             goal = plan_props.get("goal", {})
 
+            if (
+                plan_props.get("planning_method") == "unavailable"
+                and not request.dry_run
+            ):
+                raise HTTPException(
+                    status_code=409, detail="No supported route for this goal"
+                )
+
             # Validate step_index if provided
             if request.step_index is not None:
                 if request.step_index >= len(plan_steps):
@@ -2121,6 +2133,29 @@ def create_app() -> FastAPI:
                     )
                 except ValueError as error:
                     raise HTTPException(status_code=409, detail=str(error)) from error
+
+            elif not request.dry_run and plan_props.get("decisions"):
+                if not _planner or _planner.experience is None:
+                    raise HTTPException(
+                        status_code=409, detail="Decision memory unavailable"
+                    )
+                from sophia.executor.observed import execute_observed
+
+                state_at_dispatch = _hcg_client.get_node("current_state")
+                changes, failure = await asyncio.to_thread(
+                    execute_observed,
+                    _executor,
+                    _planner.experience,
+                    execution_id,
+                    plan_props,
+                    (
+                        state_at_dispatch.get("properties", {})
+                        if state_at_dispatch
+                        else {}
+                    ),
+                    steps_to_execute,
+                    step_index=request.step_index,
+                )
 
             for index, step in enumerate(steps_to_execute):
                 step_model = PlanStep(

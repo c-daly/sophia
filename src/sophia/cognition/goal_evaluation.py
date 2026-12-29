@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
-from cliste.core.credit import Grade, Reply, appraise, grade
+from cliste.core.credit import Grade, Reply, appraise, grade, practice
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from sophia.cognition.experience import (
@@ -109,12 +109,23 @@ class JudgmentHistory:
                 )
             yield prior.decision.reply, reward
 
-    def judge(self, present: Facts, wanted: Facts, choice: Facts) -> Appraisal:
-        evidence: Facts = {
+    @staticmethod
+    def _evidence(present: Facts, wanted: Facts, choice: Facts) -> Facts:
+        return {
             "present": material(present),
             "wanted": material(wanted),
             "choice": material(choice),
         }
+
+    def action_value(self, present: Facts, wanted: Facts, choice: Facts) -> int:
+        """Only the replies Sophia actually acted on affect her choice."""
+        value = 0
+        for reply, _ in self._history(self._evidence(present, wanted, choice)):
+            value = practice(value, reply)
+        return value
+
+    def judge(self, present: Facts, wanted: Facts, choice: Facts) -> Appraisal:
+        evidence = self._evidence(present, wanted, choice)
         states = [content_cue({role: state}, WIDTH) for role, state in evidence.items()]
         result = appraise(states, self._history(evidence), seed=self._critic_seed)
         return Appraisal.model_validate(

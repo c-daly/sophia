@@ -115,6 +115,9 @@ def execute_placement(
                     source="tabletop_simulator",
                     decision=decisions[offset] if offset < len(decisions) else None,
                     succeeded=index < len(history),
+                    pending=(
+                        tuple(decisions[offset + 1 :]) if index == len(history) else ()
+                    ),
                 )
             except Exception:
                 # The scene already committed. A retry must not replay the motion.
