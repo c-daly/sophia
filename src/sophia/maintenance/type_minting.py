@@ -26,6 +26,7 @@ from typing import Any
 from uuid import uuid4
 
 from sophia.maintenance.emergence_types import EmergentCluster, NameResult
+from sophia.maintenance.changes import record_membership
 
 logger = logging.getLogger(__name__)
 
@@ -95,12 +96,13 @@ def mint_type(
     # Wire the minted type into the IS_A hierarchy under its parent. This edge
     # IS the membership/typing structure (walked on demand), so there is no
     # redundant `ancestors` property to keep in sync (new_type IS_A parent).
-    hcg.add_edge(
+    edge = hcg.add_edge(
         type_uuid,
         parent_type_uuid,
         "IS_A",
         properties={"placed_by": placed_by} if placed_by else None,
     )
+    record_membership(type_uuid, None, parent_type_uuid, edge)
 
     model = next((m.model for m in cluster.members if m.model), _DEFAULT_MODEL)
     milvus.update_centroid(

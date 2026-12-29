@@ -86,6 +86,14 @@ class FakeHCG:
                 result[child] = parents[0]
         return result
 
+    def get_unique_is_a_edges(self, uuids):
+        parents = self.get_unique_is_a_parents(uuids)
+        return {
+            edge["source"]: (edge["target"], edge["id"])
+            for edge in self.edges
+            if edge["relation"] == "IS_A" and edge["source"] in parents
+        }
+
     def update_node(self, uuid, properties=None):
         self.nodes.setdefault(uuid, {"uuid": uuid}).update(properties or {})
         self.updates.append((uuid, dict(properties or {})))

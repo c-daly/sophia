@@ -72,6 +72,69 @@ def isolated_life():
                 ).consume()
 
 
+def test_graph_correction_is_recalled_after_restart(isolated_life):
+    from sophia.api.app import _build_maintenance_handlers
+    from sophia.cognition.experience_content import text_cues
+    from sophia.cognition.experience_service import ExperienceCoordinator
+    from sophia.cognition.maintenance import MembershipReview
+    from sophia.hcg_client import HCGClient
+    from sophia.maintenance.config import MaintenanceConfig
+
+    driver, life = isolated_life
+    hcg = HCGClient(
+        neo4j_uri=os.environ["SOPHIA_EXPERIENCE_TEST_URI"],
+        neo4j_username=os.environ["SOPHIA_EXPERIENCE_TEST_USER"],
+        neo4j_password=os.environ["SOPHIA_EXPERIENCE_TEST_PASSWORD"],
+    )
+    nodes = []
+    try:
+        for name in ("entity", "marine mammal", "narwhal", "tusk"):
+            nodes.append(hcg.add_node(name, "entity", source="test"))
+        root, parent, animal, part = nodes
+        hcg.add_edge(parent, root, "IS_A")
+        hcg.add_edge(animal, parent, "IS_A")
+        hcg.add_edge(part, parent, "IS_A")
+        hcg.add_edge(part, animal, "PART_OF")
+        memory = ContinuingMemory(Neo4jExperienceStore(driver), life)
+        try:
+            service = ExperienceCoordinator(
+                memory, ExperienceEncoder(), ExperienceDecoder()
+            )
+            handler = _build_maintenance_handlers(
+                MaintenanceConfig(),
+                hcg,
+                lambda: pytest.fail("Milvus"),
+                None,
+                "",
+                review=MembershipReview(hcg, service),
+            )["type_correction"]
+            handler()
+            handler()
+            assert hcg.get_unique_is_a_parents([part, animal]) == {
+                part: root,
+                animal: parent,
+            }
+            assert memory.sequence == 1
+        finally:
+            memory.close()
+        memory = ContinuingMemory(Neo4jExperienceStore(driver), life)
+        try:
+            service = ExperienceCoordinator(
+                memory, ExperienceEncoder(), ExperienceDecoder()
+            )
+            (result,) = service.recall(text_cues("tusk", 2048))
+            assert result.experience.kind == ExperienceKind.CORRECTION
+            assert result.experience.content["trigger"]["object"]["name"] == "narwhal"
+            assert result.experience.content["after"]["node_uuid"] == root
+            assert not service.recall(text_cues("orchid", 2048))
+        finally:
+            memory.close()
+    finally:
+        for node in reversed(nodes):
+            hcg.delete_node(node)
+        hcg.close()
+
+
 def test_conversation_and_pending_action_pages_use_completion_watermark(isolated_life):
     driver, life = isolated_life
     store = Neo4jExperienceStore(driver)
@@ -1290,7 +1353,7 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
         "SOPHIA_MEMORY_LIFE_ID": life,
         "SOPHIA_MEMORY_CHECKPOINT_INTERVAL": "64",
         "SOPHIA_FEEDBACK_ENABLED": "true",
-        "SOPHIA_MAINTENANCE_ENABLED": "false",
+        "SOPHIA_MAINTENANCE_ENABLED": "true",
         "SEED_PICK_AND_PLACE_DATA": "false",
         "NEO4J_URI": os.environ["SOPHIA_EXPERIENCE_TEST_URI"],
         "NEO4J_USER": os.environ["SOPHIA_EXPERIENCE_TEST_USER"],
@@ -1328,6 +1391,14 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
 
         def stop(self):
             self.stopping.set()
+
+    class CheckingScheduler(IdleWorker):
+        async def stop(self):
+            active.state.experience_coordinator.ensure_ready()
+            order.append("maintenance-drained-with-memory-active")
+            super().stop()
+
+    monkeypatch.setattr(api, "MaintenanceScheduler", CheckingScheduler)
 
     class CheckingProposalWorker(IdleWorker):
         def __init__(self, **kwargs):
@@ -1419,6 +1490,7 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
             "proposal-created-after-restore",
             "proposal-started-after-restore",
             "proposal-stopped",
+            "maintenance-drained-with-memory-active",
             "hcg-close-after-checkpoint",
         ]
         * 2

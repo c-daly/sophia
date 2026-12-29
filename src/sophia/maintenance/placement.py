@@ -29,6 +29,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from sophia.maintenance.changes import record_membership
+
 logger = logging.getLogger(__name__)
 
 # The three content realm roots. A content type IS_A chain always walks up to one
@@ -133,6 +135,7 @@ def reparent(
     placed_by: str,
     edge_uuid: str | None = None,
     strict_initial: bool = False,
+    trigger: tuple[str, str, str, str] | None = None,
 ) -> str | None:
     """Re-point the top element single upward IS_A edge: +1 edge, -1 edge.
 
@@ -195,6 +198,8 @@ def reparent(
         children_of.setdefault(new_parent_uuid, [])
         if child_uuid not in children_of[new_parent_uuid]:
             children_of[new_parent_uuid].append(child_uuid)
+        if not strict_initial:
+            record_membership(child_uuid, cur_parent, new_parent_uuid, added, trigger)
         return added if strict_initial else None
     except Exception:
         if strict_initial:

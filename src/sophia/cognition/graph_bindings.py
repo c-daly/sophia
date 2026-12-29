@@ -112,6 +112,16 @@ def _node_meaning(node: Mapping[str, Any], node_uuid: str) -> tuple[str, str] | 
     return name.strip(), node_type.strip()
 
 
+def resolved_cue(
+    node: Mapping[str, Any], node_uuid: str
+) -> tuple[str, str, torch.Tensor] | None:
+    """Resolve graph content for recall without establishing a new binding."""
+    meaning = _node_meaning(node, node_uuid)
+    if meaning is None:
+        return None
+    return *meaning, _meaning_cue(*meaning)
+
+
 def _references(node: Mapping[str, Any]) -> dict[str, Any] | None:
     properties = node.get("properties", {})
     if not isinstance(properties, dict):

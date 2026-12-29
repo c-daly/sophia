@@ -614,6 +614,15 @@ class HCGClient(LogosHCGClient):
         Missing, ambiguous or inconsistent reified edges do not establish a
         parent. This lookup is independent of any bounded general edge scan.
         """
+        return {
+            child: parent
+            for child, (parent, _) in self.get_unique_is_a_edges(uuids).items()
+        }
+
+    def get_unique_is_a_edges(
+        self, uuids: list[str]
+    ) -> dict[str, tuple[str, str | None]]:
+        """Read the parent and its exact membership edge in one batch."""
         if not uuids:
             return {}
 
@@ -622,18 +631,20 @@ class HCGClient(LogosHCGClient):
         MATCH (edge:Node)-[:FROM]->(src:Node {uuid: uuid})
         WHERE edge.relation = 'IS_A'
         OPTIONAL MATCH (edge)-[:TO]->(tgt:Node)
-        RETURN src.uuid AS source,
+        RETURN src.uuid AS source, edge.uuid AS edge_uuid,
                CASE WHEN edge.source = src.uuid AND edge.target = tgt.uuid
                     THEN tgt.uuid ELSE null END AS target
         """
         records = self._execute_read(query, {"uuids": sorted(set(uuids))})
-        parents: dict[str, list[str | None]] = {}
+        parents: dict[str, list[tuple[str | None, str | None]]] = {}
         for record in records:
-            parents.setdefault(record["source"], []).append(record["target"])
+            parents.setdefault(record["source"], []).append(
+                (record["target"], record.get("edge_uuid"))
+            )
         return {
-            child: values[0]
+            child: (values[0][0], values[0][1])
             for child, values in parents.items()
-            if len(values) == 1 and values[0] is not None
+            if len(values) == 1 and values[0][0] is not None
         }
 
     def get_members_of_type(self, type_uuid: str) -> list[dict]:

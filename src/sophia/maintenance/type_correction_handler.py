@@ -204,6 +204,7 @@ class TypeCorrectionHandler:
                 hcg=self._hcg,
                 children_of={},
                 placed_by="root_fallback",
+                trigger=(source, rel, target, edge_id),
             )
             if self._hcg.get_unique_is_a_parents([uuid]).get(uuid) != entity_uuid:
                 logger.warning("type_correction: eviction not observed for %s", uuid)
