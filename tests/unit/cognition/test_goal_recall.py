@@ -85,7 +85,7 @@ def test_feedback_changes_which_subgoal_is_asked_first_and_survives_replay(life)
     assert original and len(original.steps) == 2
     child, last = original.steps
     assert child.adoption is None and last.adoption is not None
-    assert last.adoption.value == 0
+    assert original.utility == 0
     assert ask(life) == original
     life.critic.review(child.action, child.effect.after, execution_id="run")
     assert (
@@ -95,9 +95,9 @@ def test_feedback_changes_which_subgoal_is_asked_first_and_survives_replay(life)
         == 1
     )
     assert (
-        life.critic.judge(
+        life.critic.action_value(
             last.adoption.present, last.adoption.wanted, last.adoption.choice
-        ).value
+        )
         == 0
     )
     life.critic.review(last.adoption, child.effect.after, execution_id="run")
@@ -129,9 +129,9 @@ def test_feedback_changes_which_subgoal_is_asked_first_and_survives_replay(life)
             == -10
         )
         assert (
-            memory.critic.judge(
+            memory.critic.action_value(
                 last.action.present, last.action.wanted, last.action.choice
-            ).value
+            )
             == 0
         )
 
@@ -206,7 +206,7 @@ def test_observed_outcomes_override_predictions_and_do_not_reward_changed_contex
 
     # A changed scene didn't take the proposed action on the judged evidence.
     attempt("other", "other", False)
-    assert ask(life).steps[0].action.value == 0
+    assert ask(life).utility == 0
     attempt("off", "off", False)
     discouraged = ask(life).steps[0]
     assert discouraged.action.reply == -10
@@ -259,6 +259,59 @@ def test_actor_orders_actions_before_the_critic_judges_the_choice(life, monkeypa
     monkeypatch.setattr(life.critic, "judge", track)
     route = ask(life)
     assert route and contacted == [route.steps[0].effect.action]
-    assert route.steps[0].action.value == 0
+    assert route.utility == 0
     assert not life.plan({"phase": "off"}, {"phase": "lit"}, allowed=lambda _: False)
     assert len(contacted) == 1
+
+
+def test_previous_scores_are_ignored_on_read_and_omitted_on_write(life):
+    teach(life, "off", "press", "lit")
+    first = ask(life).steps[0]
+    legacy = first.model_dump(mode="json")
+    legacy["action"].update(value=4836, balance=22)
+    life.observe(first.effect, decision=legacy, source="sensor", execution_id="run")
+    assert ask(life).utility == first.action.reply
+    feedback = [
+        event.content["decision"]
+        for entry in life.memory._memory._store.entries
+        if (event := EncodedExperience.from_bytes(entry.payload).experience).role
+        == "action_feedback"
+    ]
+    assert feedback == [first.action.model_dump(mode="json")]
+    assert set(feedback[0]) == {"present", "wanted", "choice", "reply"}
+
+
+def test_immediate_action_uses_current_evidence_even_when_recalled_from_a_partial_scene(
+    life,
+):
+    teach(life, "off", "press", "lit")
+    original = ask(life).steps[0]
+    life.critic.review(original.action, {"phase": "lit"}, execution_id="original")
+    assert ask(life).utility == original.action.reply
+
+    here = {"phase": "off", "light": "blue"}
+    target = {"phase": "lit"}
+
+    def current():
+        return life.plan(here, target, allowed=lambda _: True)
+
+    proposal = current()
+    assert proposal.utility == 0
+    step = proposal.steps[0]
+    assert step.action.present == here
+    # A result from the older scene cannot pay for this new decision.
+    life.observe(
+        original.effect,
+        execution_id="changed",
+        source="sensor",
+        decision=step.model_dump(mode="json"),
+    )
+    assert current().utility == 0
+    life.observe(
+        step.effect.model_copy(update={"before": here}),
+        execution_id="actual",
+        source="sensor",
+        decision=step.model_dump(mode="json"),
+    )
+    assert current().utility == step.action.reply
+    assert ask(life).utility == original.action.reply

@@ -29,16 +29,24 @@ def api(monkeypatch, life):  # noqa: F811
     def add_node(**values):
         nodes[values["uuid"]] = {**values, "type": values["node_type"]}
 
+    def update_node(uuid, properties):
+        nodes[uuid]["properties"].update(properties)
+        return uuid
+
     def transform(apply, **kwargs):
         # Simulate a managed transaction retry before commit.
         old = nodes["current_state"]["properties"]
         apply(deepcopy(old))
         new = apply(deepcopy(old))
         if new is not None:
-            nodes["current_state"]["properties"] = new
+            nodes["current_state"]["properties"] = {
+                **new,
+                "links": {"execution_id": kwargs["execution_id"]},
+            }
         return old, new
 
     graph.add_node.side_effect = add_node
+    graph.update_node.side_effect = update_node
     graph.update_current_state.side_effect = transform
     monkeypatch.setenv("SOPHIA_API_TOKEN", "tabletop-test")
     monkeypatch.setattr(module, "_hcg_client", graph)
@@ -178,3 +186,85 @@ def test_release_depends_on_destination_when_block_already_held(api):
     state["place_7"]["reachable"] = False
     nodes["current_state"]["properties"] = state
     assert propose(client, "yellow_block_in_blue_bin")["plan"] == []
+
+
+def _transfer(api):
+    client, nodes = api
+    execute(client, propose(client, "red_block_in_bin"))
+    nodes["current_state"]["properties"] = scene()
+    return propose(client, "yellow_block_in_blue_bin")
+
+
+@pytest.mark.parametrize("replan", [True, False])
+def test_only_pursued_prerequisites_receive_credit(api, life, replan):  # noqa: F811
+    client, nodes = api
+    plan = _transfer(api)
+    decisions = nodes[plan["plan_id"]]["properties"]["decisions"]
+    assert all("value" not in d["action"] for d in decisions)
+    assert all("value" not in (d["adoption"] or {}) for d in decisions)
+
+    for index in range(3):
+        result = execute(client, plan, step_index=index)
+        assert result["overall_status"] == "success"
+    assert len(events(life, "action_feedback")) == 5
+    if replan:
+        plan = propose(client, "yellow_block_in_blue_bin")
+        assert len(plan["plan"]) == 1
+        result = execute(client, plan)
+    else:
+        result = execute(client, plan, step_index=3)
+    assert result["overall_status"] == "success"
+    reviews = events(life, "action_feedback")
+    assert len(reviews) == 7
+    assert [r["decision"] for r in reviews if "wanted" in r["decision"]["choice"]] == [
+        d["adoption"] for d in decisions[1:]
+    ]
+    assert all("value" not in r["decision"] for r in reviews)
+
+
+def test_dispatching_only_last_step_never_credits_skipped_choices(
+    api, life  # noqa: F811
+):
+    client, nodes = api
+    plan = _transfer(api)
+    state = nodes["current_state"]["properties"]
+    state["part_5"].update(grasped=True, location="gripper")
+    state["gripper"].update(position="place_7", holding="part_5")
+    assert execute(client, plan, step_index=3)["overall_status"] == "success"
+    (review,) = events(life, "action_feedback")
+    assert review["decision"]["choice"]["action"] == "RELEASE"
+
+
+def test_memory_error_reports_committed_step_without_repeating_it(
+    api, life, monkeypatch  # noqa: F811
+):
+    client, nodes = api
+    plan = _transfer(api)
+
+    def fail(*args, **kwargs):
+        raise ConnectionError("lost")
+
+    monkeypatch.setattr(life, "observe", fail)
+    result = execute(client, plan, step_index=0)
+    assert result["overall_status"] == "partial"
+    (step,) = result["results"]
+    assert step["status"] == "success" and "Memory" in step["message"]
+    assert nodes["current_state"]["properties"]["gripper"]["position"] == "part_5"
+    assert not events(life, "action_feedback")
+
+
+def test_failing_a_resumed_step_closes_original_choices_only_once(
+    api, life  # noqa: F811
+):
+    client, nodes = api
+    plan = _transfer(api)
+    execute(client, plan, step_index=0)
+    state = nodes["current_state"]["properties"]
+    state["part_5"]["graspable"] = False
+    failed = execute(client, plan, step_index=1)
+    assert failed["overall_status"] == "partial"
+    assert len(events(life, "action_feedback")) == 5
+    execute(client, plan, step_index=1)
+    reports = events(life, "action_feedback")
+    assert len(reports) == 6
+    assert reports[-1]["decision"]["choice"]["action"] == "GRASP"

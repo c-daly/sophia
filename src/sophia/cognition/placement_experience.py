@@ -6,6 +6,7 @@ from dataclasses import asdict
 
 from pydantic import TypeAdapter, ValidationError
 
+from sophia.cognition.goal_evaluation import Appraisal
 from sophia.cognition.goal_recall import Effect, GoalRecall
 from sophia.planner.tabletop import Binding, Pose, State, Step
 
@@ -35,7 +36,7 @@ def observe(
     source: str,
     decision: State | None = None,
     succeeded: bool = True,
-    pending: tuple[State, ...] = (),
+    adoptions: tuple[Appraisal, ...] = (),
 ) -> None:
     """Observe once after commit. An attempted command may leave the scene unchanged."""
     start, end = binding.observe(before), binding.observe(after)
@@ -51,5 +52,5 @@ def observe(
         execution_id=execution_id,
         decision=decision,
         succeeded=succeeded,
-        pending=pending,
+        adoptions=adoptions,
     )

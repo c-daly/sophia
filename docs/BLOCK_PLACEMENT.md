@@ -20,7 +20,7 @@ state. A successful simulated execution supplies experience to that life.
 The graph supplies the initial demonstration. Sophia records relative
 observations before and after each committed command in continuing Cliste memory.
 The scene translator binds colors to participants and asks for containment.
-The same planner can ask for any observed relation, including a partial state.
+The requested relation can leave the color of either participant open.
 For example, the remembered result of releasing the block suggests holding it
 over the destination as a possible intermediate goal. Each intermediate uses
 the same Cliste goal construction, with its own desired state, future and need.
@@ -29,54 +29,42 @@ Scene handles stay with the simulator.
 ## How Sophia chooses a question
 
 Sophia recalls observed changes that could produce the requested facts.
-Sophia orders supported alternatives by her accumulated values. Cliste evaluates the selected choice. That can be a command to take now or a
-decision to adopt an intermediate goal. A command considered for a future
-scene gets a separate judgment. Each search asks about a state at most once
-and stops after 64 distinct questions by default. Missing evidence for a
-required step yields no partial sequence.
+Sophia ranks the supported alternatives from the feedback on past actions.
+Immediate actions use the current scene, including any facts absent from
+the recalled example. A future command uses its recalled preconditions.
+Each goal can lead to a command or another goal. Each search asks about
+a state at most once and stops after 64 distinct questions by default.
+Missing evidence for a required step leaves the route unavailable.
 
-Cliste gives a repeatable seeded reply for an unfamiliar context or a tied
-history. The reply is +1 or −10. The actor chooses using the value of
-the advice it has followed. An endorsement increments that value and a
-warning resets it to −10. The actor uses a repeatable seeded order for
-equal values. After the oracle corrects a mistaken endorsement, the actor
-still retains its +1 until it follows advice again. The next decision can
-therefore receive a different reply before the actor changes its pick.
+Cliste provides the existing actor and critic rules in `cliste.core.credit`.
+For matching evidence, the actor reconstructs its value from the replies
+it acted on. An endorsement adds one and a warning resets the value to −10.
+Equal values use a repeatable seeded ordering. A score is used during
+planning only. The plan retains the pre-action reply so later feedback can
+refer to the original decision.
 
-A plan retains the reply made before dispatch. Only a committed attempt
-can teach the critic. An immediate action is judged against its active goal.
-Choosing a prerequisite receives credit once the parent outcome is known.
-A successful grasp can therefore retain credit even if the subsequent
-release fails. A preview, an unselected alternative and a retried database
-transform supply no training evidence.
+A completed attempt supplies an observation. A teacher can correct the
+critic's reply against the outcome, including a correct warning. Training
+can use an independent oracle. When no oracle is supplied Sophia compares
+the observed facts with the active goal. Missing evidence leaves the grade
+open. A frozen evaluation skips feedback. Historical replies remain evidence
+of what the actor heard even when the critic subsequently changes its advice.
 
-During training an external oracle can grade the committed reply against
-independent ground truth. The critic earns +1 for an accurate endorsement
-or warning and −1 for a mistake. The actor receives the original reply.
-In ordinary use Sophia provides observed results. An unknown result leaves
-the judgment ungraded. A frozen run consults retained evidence and skips
-feedback. The same continuing memory retains these experiences across a
-restart. Cliste owns the judgment and update rules in `cliste.core.credit`.
-Sophia supplies semantic observations, the recursive search and simulator
-bindings.
+## Following a plan
 
-A structured `target_state` can also request a set of facts. For graph
-planning each recalled action must match exactly one available action node
-by `action_type` and semantic `participant`. Concrete command targets come
-from those nodes. The plan retains each action and its adopted prerequisites. Install an observation adapter with
-`create_app(executor=Executor(execute_observed=run))`. Supply a `run` callable that receives one grounded command
-and returns an `Effect` with its measured before and after states, verb and
-semantic participant. It receives neither the predicted state nor the grade.
-A missing adapter, unknown outcome or changed context stops the run. The
-default service has the tabletop simulator and leaves other recalled actions
-unexecuted until an observing adapter is supplied. A dry run sends no commands.
-Each measured scene updates the current graph state and the planner before
-the next dispatch. A command that misses its goal still reports its measured
-changes. If memory fails after the physical change, the response includes the
-execution ID, completed steps, a warning, and partial status. Inspect the scene
-before retrying. A witnessed failure closes the pending parent decisions, even if their
-remaining commands were never attempted. A step dispatched on its own can
-succeed while its higher goals remain open.
+A successful grasp can receive credit even when placement fails. Each decision
+to pursue a prerequisite is evaluated when its parent finishes. When stepping
+through a plan, the execution linked to the current scene records progress.
+If the next request resumes the same participants, goals and transitions,
+the original decisions still apply. Jumping directly to the last command
+supplies evidence for that command alone. A failed attempt closes the
+outstanding choices. A preview trains neither actor nor critic.
+
+The built-in simulator executes placement commands. An unsupported recalled
+command returns a skipped step and partial status. A recalled effect alone
+cannot establish that a command succeeded. If saving memory fails after a
+scene change, the response reports partial status and retains the committed
+changes. Check the current scene before continuing.
 
 ## Transfer
 

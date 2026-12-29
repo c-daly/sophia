@@ -561,7 +561,7 @@ async def _service_lifespan(
 
     # Initialize cognitive components
     _planner = Planner(knowledge_graph=_kg)
-    _executor = getattr(app.state, "executor", None) or Executor()
+    _executor = Executor()
     _cwm_g = ContinuousWorkingMemoryGenerative()
     _cwm_a = ContinuousWorkingMemoryAssociative()
     _cwm_a_state = CWMAStateService(source="sophia_api")
@@ -974,10 +974,8 @@ def _ground_recalled_actions(client: HCGClient, actions: list[PlanStep]) -> None
         )
 
 
-def create_app(*, executor: Executor | None = None) -> FastAPI:
+def create_app() -> FastAPI:
     """Create and configure the FastAPI application.
-
-    Supply an executor to bind observed graph commands to an action adapter.
 
     Returns:
         Configured FastAPI application
@@ -992,7 +990,6 @@ def create_app(*, executor: Executor | None = None) -> FastAPI:
     from sophia.api.cognitive_inspection import router as cognitive_inspection_router
     from sophia.api.conversations import router as conversations_router
 
-    app.state.executor = executor
     app.include_router(cognitive_inspection_router)
     app.include_router(conversations_router)
 
@@ -2116,7 +2113,6 @@ def create_app(*, executor: Executor | None = None) -> FastAPI:
 
             changes: list[dict[str, Any]] = []
             failure = None
-            failed_changes: dict[str, Any] = {}
             warning = None
             if not request.dry_run and Placement.parse(goal):
                 if not _planner:
@@ -2124,37 +2120,18 @@ def create_app(*, executor: Executor | None = None) -> FastAPI:
                         status_code=409, detail="No grounded placement available"
                     )
                 try:
-                    changes, failure = await asyncio.to_thread(
+                    changes, failure, warning = await asyncio.to_thread(
                         execute_placement,
                         _hcg_client,
                         _planner,
                         execution_id,
+                        request.plan_id,
                         plan_props,
                         steps_to_execute,
                         step_index=request.step_index,
                     )
                 except ValueError as error:
                     raise HTTPException(status_code=409, detail=str(error)) from error
-
-            elif not request.dry_run and plan_props.get("decisions"):
-                if not _planner or _planner.experience is None:
-                    raise HTTPException(
-                        status_code=409, detail="Decision memory unavailable"
-                    )
-                from sophia.executor.observed import execute_observed
-
-                run = await asyncio.to_thread(
-                    execute_observed,
-                    _executor,
-                    _hcg_client,
-                    _planner,
-                    execution_id,
-                    plan_props,
-                    steps_to_execute,
-                    step_index=request.step_index,
-                )
-                changes, failure = run.changes, run.failure
-                failed_changes, warning = run.failed_changes, run.warning
 
             for index, step in enumerate(steps_to_execute):
                 step_model = PlanStep(
@@ -2171,7 +2148,7 @@ def create_app(*, executor: Executor | None = None) -> FastAPI:
                             step=step_model,
                             status="failed",
                             message=f"{failure}. {warning}" if warning else failure,
-                            state_changes=failed_changes,
+                            state_changes={},
                         )
                     )
                     break
@@ -2183,6 +2160,17 @@ def create_app(*, executor: Executor | None = None) -> FastAPI:
                         message="Dry run - no actual execution",
                         state_changes={},
                     )
+                elif plan_props.get("decisions") and not changes:
+                    # Recalling a command alone supplies no action outcome.
+                    results.append(
+                        ExecutionResult(
+                            step=step_model,
+                            status="skipped",
+                            message="No observed transition for this command",
+                            state_changes={},
+                        )
+                    )
+                    break
                 else:
                     # Execute the action and track state changes
                     result = ExecutionResult(
@@ -2218,8 +2206,6 @@ def create_app(*, executor: Executor | None = None) -> FastAPI:
 
                 if warning and not failure and index == len(changes) - 1:
                     result.message = f"{result.message}. {warning}"
-                    results.append(result)
-                    break
                 results.append(result)
 
             overall_status = (

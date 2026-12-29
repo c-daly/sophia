@@ -51,23 +51,12 @@ class Choice(BaseModel):
     action: Appraisal
     adoption: Appraisal | None
 
-    @property
-    def utility(self) -> int:
-        # The live choice is to adopt a prerequisite or act now. The forecast
-        # for the later command belongs to its own scene and goal.
-        return (self.adoption or self.action).value
-
 
 @dataclass(frozen=True)
 class Route:
     steps: tuple[Choice, ...] = ()
-
-    @property
-    def utility(self) -> int:
-        """Evaluate the decisions on this frame, keeping local credit local."""
-        if not self.steps:
-            return 0
-        return self.steps[-1].utility
+    # Used only while comparing the current candidates. Only steps are serialized.
+    utility: int = 0
 
 
 class GoalRecall:
@@ -93,7 +82,7 @@ class GoalRecall:
         source: str,
         decision: Facts | None = None,
         succeeded: bool = True,
-        pending: tuple[Facts, ...] = (),
+        adoptions: tuple[Appraisal, ...] = (),
     ) -> None:
         """Follow up a command after dispatch, once its outcome has committed."""
         if succeeded:
@@ -103,23 +92,16 @@ class GoalRecall:
         chosen = Choice.model_validate(decision)
         # An out-of-order command or changed scene did not follow this advice.
         if (
-            not matches(material(effect.before), chosen.effect.before)
+            not matches(material(effect.before), chosen.action.present)
             or chosen.effect.action != effect.action
             or chosen.effect.participant != effect.participant
         ):
             return
         self.critic.review(chosen.action, effect.after, execution_id=execution_id)
-        # This command closes its frame. Judge adopting its prerequisite now,
-        # after seeing what it accomplished for the parent.
-        if chosen.adoption is not None:
-            self.critic.review(chosen.adoption, effect.after, execution_id=execution_id)
-
-        # Adoptions are made going down the stack, though stored with the
-        # later commands. A terminal failure closes all outstanding frames.
-        for item in pending:
-            adoption = Choice.model_validate(item).adoption
-            if adoption is not None:
-                self.critic.review(adoption, effect.after, execution_id=execution_id)
+        # The caller knows which prerequisites were actually pursued.
+        # A step's position in a proposed route cannot establish that.
+        for adoption in adoptions:
+            self.critic.review(adoption, effect.after, execution_id=execution_id)
 
     def record(self, effect: Effect, *, execution_id: str, source: str) -> None:
         before, after = material(effect.before), material(effect.after)
@@ -230,9 +212,7 @@ class GoalRecall:
 
             def value(effect: Effect) -> int:
                 if matches(here, effect.before):
-                    return self.critic.action_value(
-                        effect.before, goal, command(effect)
-                    )
+                    return self.critic.action_value(here, goal, command(effect))
                 return self.critic.action_value(here, goal, {"wanted": effect.before})
 
             options = [
@@ -240,7 +220,10 @@ class GoalRecall:
                 for e in self._predecessors(goal)
                 if allowed(e) and not matches(e.before, goal)
             ]
-            for effect in ranked(options, value, seed=self._seed):
+            candidates = [(effect, value(effect)) for effect in options]
+            for effect, utility in ranked(
+                candidates, lambda item: item[1], seed=self._seed
+            ):
                 prefix = Route()
                 adoption = None
                 if not matches(here, effect.before):
@@ -249,9 +232,12 @@ class GoalRecall:
                         continue
                     prefix = child
                     adoption = self.critic.judge(here, goal, {"wanted": effect.before})
-                move = self.critic.judge(effect.before, goal, command(effect))
+                # The recalled conditions describe a future step. For an
+                # immediate action, Sophia already has the current evidence.
+                present = effect.before if adoption else here
+                move = self.critic.judge(present, goal, command(effect))
                 chosen = Choice(effect=effect, action=move, adoption=adoption)
-                return Route((*prefix.steps, chosen))
+                return Route((*prefix.steps, chosen), utility)
             return None
 
         return solve(target)

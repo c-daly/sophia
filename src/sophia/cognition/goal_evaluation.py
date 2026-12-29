@@ -8,7 +8,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from cliste.core.credit import Grade, Reply, appraise, grade, practice
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError, model_validator
 
 from sophia.cognition.experience import (
     WIDTH,
@@ -46,9 +46,14 @@ class Appraisal(BaseModel):
     wanted: dict[str, JsonValue]
     choice: dict[str, JsonValue]
     reply: Reply
-    # Stored plans from the first planner recorded a balance instead of an actor value.
-    balance: int | None = None
-    value: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_legacy_scores(cls, data: Any) -> Any:
+        # Older plans and journal entries included a copy of the actor's score.
+        if isinstance(data, dict) and ("balance" in data or "value" in data):
+            return {k: v for k, v in data.items() if k not in ("balance", "value")}
+        return data
 
     def evidence(self) -> Facts:
         return self.model_dump(include={"present", "wanted", "choice"})
@@ -118,7 +123,7 @@ class JudgmentHistory:
         }
 
     def action_value(self, present: Facts, wanted: Facts, choice: Facts) -> int:
-        """Only the replies Sophia actually acted on affect her choice."""
+        """Rank from followed actions without asking for a new judgment."""
         value = 0
         for reply, _ in self._history(self._evidence(present, wanted, choice)):
             value = practice(value, reply)
@@ -127,10 +132,8 @@ class JudgmentHistory:
     def judge(self, present: Facts, wanted: Facts, choice: Facts) -> Appraisal:
         evidence = self._evidence(present, wanted, choice)
         states = [content_cue({role: state}, WIDTH) for role, state in evidence.items()]
-        result = appraise(states, self._history(evidence), seed=self._critic_seed)
-        return Appraisal.model_validate(
-            {**evidence, "reply": result.reply, "value": result.value}
-        )
+        advice = appraise(states, self._history(evidence), seed=self._critic_seed)
+        return Appraisal(**evidence, reply=advice.reply)
 
     def review(
         self, decision: Appraisal, observed: Facts, *, execution_id: str

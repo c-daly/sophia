@@ -1,11 +1,6 @@
 """Execution component for carrying out planned actions."""
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, List, Dict, Any
-
-
-if TYPE_CHECKING:
-    from sophia.cognition.goal_recall import Effect
+from typing import List, Dict, Any
 
 
 class Executor:
@@ -15,15 +10,8 @@ class Executor:
     managing the execution lifecycle.
     """
 
-    def __init__(
-        self,
-        *,
-        execute_observed: Callable[[Dict[str, Any]], "Effect | None"] | None = None,
-    ) -> None:
+    def __init__(self) -> None:
         """Initialize the executor."""
-        # The action adapter sees only a grounded command. It must return
-        # independent measurements or None when the result is unavailable.
-        self.execute_observed = execute_observed
         self._execution_queue: List[Dict[str, Any]] = []
         self._is_executing: bool = False
 

@@ -69,7 +69,7 @@ def test_oracle_corrects_only_committed_predictions_then_leaves(life):  # noqa: 
             {"phase": "off"}, {"phase": "lit"}, allowed=lambda e: e.action == verb
         ).steps[0]
         assert (step.action.reply == 1) == answers[verb]
-        assert step.action.value == next(
+        assert frozen.critic.action_value(**step.action.evidence()) == next(
             r["decision"]["reply"]
             for r in reports
             if r["decision"]["choice"]["action"] == verb
@@ -145,6 +145,7 @@ def test_grade_parent_when_it_finishes_even_if_intermediate_was_successful(
     trainer.observe(
         parent.effect.model_copy(update={"after": child.effect.after}),
         succeeded=False,
+        adoptions=(parent.adoption,),
         decision=parent.model_dump(mode="json"),
         execution_id="run",
         source="sensor",
@@ -173,4 +174,5 @@ def test_no_grade_for_unknown_outcome_or_a_rejected_proposal(life):  # noqa: F81
     later = unknown.critic.judge(
         choice.action.present, choice.action.wanted, choice.action.choice
     )
-    assert later.reply == choice.action.reply and later.value == choice.action.reply
+    assert later.reply == choice.action.reply
+    assert unknown.critic.action_value(**later.evidence()) == choice.action.reply
