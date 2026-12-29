@@ -17,7 +17,7 @@ from sophia.cognition.associative_enrichment import (
     AssociationQueryInspection,
     AssociationResult,
     GraphAnnotation,
-    context_item,
+    context_items,
     recalled_event_ids,
 )
 from sophia.cognition.experience import (
@@ -262,7 +262,7 @@ class AssociationDelivery:
 
     def commit(
         self, plan: StoredAssociationPlan, graph_annotation: Experience
-    ) -> dict[str, Any] | None:
+    ) -> list[dict[str, Any]]:
         """Retain the prepared representation and actual query outcome once."""
         bound, query = self._occurrences(plan, graph_annotation)
         # A pre-upgrade plan may still carry opaque node identities. Preserve
@@ -315,16 +315,19 @@ class AssociationDelivery:
                 )
                 return None
             sequence = actual[1].sequence
-        return plan, self._current_context(plan, read_only=True) is not None
+        return plan, bool(self._current_context(plan, read_only=True))
 
     def _current_context(
         self, plan: StoredAssociationPlan, *, read_only: bool = False
-    ) -> dict[str, Any] | None:
+    ) -> list[dict[str, Any]]:
         proposal_id = plan.annotation.proposal_event_id
         result = plan.result
-        item = context_item(result)
-        if item is None or result.associated is None:
-            return None
+        items = context_items(result)
+        if not items:
+            return []
+        targets = [result.associated] if result.associated is not None else []
+        if isinstance(result, AssociationResult):
+            targets.extend(ref for group in result.groups for ref in group.members)
         # The retained decision describes what was recalled at preparation.
         # Before presenting it as current context, confirm the live references
         # still support that decision; never query for a different result on replay.
@@ -332,13 +335,13 @@ class AssociationDelivery:
             resolve = (
                 self._bindings.verify_current if read_only else self._bindings.resolve
             )
-            for reference in (*result.cues, result.associated):
+            for reference in (*result.cues, *targets):
                 if resolve(reference) is None:
                     logger.info(
                         "Withholding association with changed graph binding for %s",
                         proposal_id,
                     )
-                    return None
+                    return []
         except OwnershipError:
             raise
         except Exception as error:
@@ -347,9 +350,10 @@ class AssociationDelivery:
                 proposal_id,
                 type(error).__name__,
             )
-            return None
-        association = item.get("association")
-        if isinstance(association, dict):
-            association["query_event_id"] = proposal_id
-            association["qualified_at"] = plan.prepared_at.isoformat()
-        return item
+            return []
+        for item in items:
+            association = item.get("association")
+            if isinstance(association, dict):
+                association["query_event_id"] = proposal_id
+                association["qualified_at"] = plan.prepared_at.isoformat()
+        return items

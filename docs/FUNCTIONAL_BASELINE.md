@@ -20,9 +20,11 @@ For state/planning and action, the analogous evidence starts with the provided o
 
 Use the pinned integration revisions in the capability inventory and actual released Cliste core/codecs. Before each run, resolve and record actual service commits, tree/lock/contract/artifact hashes, service configuration, container/dependency identity, selected processing/model backend and its settings. Linked run identities and artifacts determine comparability. If the runtime identity differs, give the run a distinct identity. Qualify the difference rather than silently substituting a candidate for the fixed reference.
 
-Foundry owns `tests/e2e/functional_baseline_corpus.json` under #578. The first association reference uses corpus `association-reference-1`, protocol `association-observation-1` and seed `20261223`. Freeze the exact scenario manifest as part of each run. The following are the designed families and current policy expectations, before execution.
+Foundry owns `tests/e2e/functional_baseline_corpus.json` under #578. The first association reference uses corpus `association-reference-1`, protocol `association-observation-1` and seed `20261223`. Freeze the exact scenario manifest as part of each run. The following table preserves the original policy expectations.
 
-| Family ID | Discriminating condition | Expected current policy disposition |
+The current implementation can return several attributed shared mentions. The original oracle expects `ambiguous` for the competing probes in `conflict`, `correction` and `multi-extra`. Preserve those differences when running the historical scorer. Separately compare the returned set and each source against earlier qualifying occurrences. Returning both mentions leaves the truth of a correction unresolved.
+
+| Family ID | Discriminating condition | Original reference disposition |
 | --- | --- | --- |
 | `unique` | One earlier exact shared mention and a decoy with incomplete overlap | Accept the unique additional member. |
 | `repeated` | Distinct occurrences of duplicate supporting material | Accept the same extra and preserve occurrence multiplicity. |
@@ -32,7 +34,7 @@ Foundry owns `tests/e2e/functional_baseline_corpus.json` under #578. The first a
 | `reordered` | Query cues provided in reverse order | Accept the same unique extra. |
 | `swapped` | Shared cues with different extras in two conversations | Accept the respective eligible extra in each conversation. |
 | `changed-cue` | Change one cue within a continuing conversation | Accept the grounded extra for each actual cue set. |
-| `correction` | Competing extra introduced by an explicit correction | Accept original unique evidence before correction, then ambiguous under the current policy while both alternatives remain retained. Score the corrected proposition separately from policy fidelity. |
+| `correction` | Competing extra introduced by an explicit correction | Accept original unique evidence before correction, then ambiguous under the original policy while both alternatives remain retained. Score the corrected proposition separately from policy fidelity. |
 | `no-extra` | History contains only the required cues, and a further probe supplies no cues | Miss and no-cue dispositions, respectively. |
 | `same-request` | Exact cue set exists only under the same request identity | Miss in controlled direct-proposal fixture. |
 | `multi-extra` | One eligible experience contains two distinct extra members | Ambiguous. |

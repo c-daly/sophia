@@ -1752,3 +1752,51 @@ class TestSnapshotPublishOnInit:
             event_bus=None,
             redis_client=None,
         )
+
+
+def test_reply_state_is_explicit_scoped_and_independent_of_embedding_search():
+    from sophia.ingestion.proposal_processor import ProposalProcessor
+
+    graph = MagicMock()
+    processor = ProposalProcessor(hcg_client=graph, milvus_sync=MagicMock())
+    props = {
+        "private": "unrelated",
+        "reply_state": {
+            "conversation_id": "a",
+            "content": {"active": "Why did the block slip?"},
+        },
+    }
+    graph.get_node.return_value = {
+        "uuid": "current_state",
+        "type": "state",
+        "properties": props,
+    }
+
+    def returned(**meta):
+        return processor.process(
+            {
+                "proposal_id": "s",
+                "metadata": meta,
+                "proposed_nodes": [],
+                "proposed_edges": [],
+            }
+        )["relevant_context"]
+
+    assert returned(conversation_id="a") == []
+    graph.get_node.assert_not_called()
+    assert returned(conversation_id="b", sophia_voice=True) == []
+    (item,) = returned(conversation_id="a", sophia_voice=True)
+    assert item == {
+        "kind": "sophia_state",
+        "as_of": item["as_of"],
+        "content": props["reply_state"]["content"],
+    }
+    graph.get_node.assert_called_with("current_state")
+    entry = processor._context_entry(
+        graph.get_node.return_value, {"uuid": "current_state", "score": 1}
+    )
+    assert "reply_state" not in entry["properties"]
+    graph.get_node.return_value = {"type": "state", "properties": None}
+    assert returned(conversation_id="a", sophia_voice=True) == []
+    graph.get_node.side_effect = RuntimeError("unavailable")
+    assert returned(conversation_id="a", sophia_voice=True) == []

@@ -15,6 +15,7 @@ from sophia.cognition.associative_enrichment import (
     GraphAnnotation,
     LegacyAssociationResult,
     context_item,
+    context_items,
     recalled_event_ids,
 )
 from sophia.cognition.continuing_memory import (
@@ -211,6 +212,8 @@ def test_shared_content_cue_keeps_distinct_grounded_references(setup):
     result = ask(query, memory, a, other)
     assert result.status == "accepted"
     assert result.cues == (a.reference, other.reference)
+    assert "groups" not in result.model_dump(mode="json")
+    assert AssociationResult.model_validate_json(result.model_dump_json()) == result
     assert result.associated == x.reference
     assert ask(query, memory, a, a).status == "invalid"
     # Same bytes claimed for a different meaning must still fail closed.
@@ -339,8 +342,71 @@ def test_actual_recall_changed_cues_exclusions_and_no_extra_tie(setup):
     assert ask(query, memory, a, b, before=before).associated == x.reference
 
 
+def test_group_view_preserves_source_members_without_candidates_and_marks_limits(
+    monkeypatch,
+):
+    from sophia.cognition import inspection
+    from test_language_decisions import InspectableJournal
+
+    journal = InspectableJournal()
+    memory = ContinuingMemory(journal, "test-life")
+    try:
+        service = coordinator(memory)
+        registry = RegistryDouble()
+        a, x, y, z = (registry.add(name, i) for i, name in enumerate("AXYZ"))
+        admit(service, "first", (a, x, y), raw_text="A X Y")
+        admit(service, "second", (a, y, z), raw_text="A Y Z")
+        result = ask(AssociationQuery(service, registry), memory, a)
+        service.admit(
+            Experience(
+                life_id="test-life",
+                event_id="query",
+                conversation_id="chat",
+                request_id="current",
+                kind=ExperienceKind.RECOLLECTION,
+                source="sophia",
+                role="association_query",
+                occurred_at=OCCURRED,
+                content_json=result.model_dump_json(),
+            )
+        )
+        inspector = inspection.CognitiveInspector(journal, service)
+        owner = inspector.event("test-life", "query")
+        assert owner.detail.candidates is None
+        first, second = (
+            ref for ref in owner.references if ref.relation == "selected_contribution"
+        )
+        one = inspector.event("test-life", first.id)
+        two = inspector.event("test-life", second.id)
+        assert one.detail.contribution.text == "A X Y"
+        assert two.detail.contribution.text == "A Y Z"
+        # Y occurs twice and is selected only by the first group.
+        assert [
+            ref.label for ref in one.references if ref.relation == "selected_member"
+        ] == ["X", "Y"]
+        assert [
+            ref.label for ref in two.references if ref.relation == "selected_member"
+        ] == ["Z"]
+        monkeypatch.setattr(inspection, "_GROUP_LIMIT", 1)
+        limited = inspector.event("test-life", "query")
+        assert limited.availability == "partial" and limited.detail.evidence_truncated
+        assert "1 of 2" in limited.reason
+        assert [
+            ref for ref in limited.references if ref.relation == "selected_contribution"
+        ] == [first]
+        monkeypatch.setattr(inspection, "_INTERACTION_TEXT_LIMIT", 2)
+        shortened = inspector.event("test-life", first.id)
+        assert shortened.detail.contribution.text == "A "
+        assert (
+            shortened.detail.evidence_truncated and shortened.availability == "partial"
+        )
+        assert memory.sequence == 3
+    finally:
+        memory.close()
+
+
 @pytest.mark.parametrize("first", ["x", "y"])
-def test_unequal_frequency_and_order_cannot_break_a_conflict(setup, first):
+def test_unequal_frequency_and_order_preserve_all_shared_mentions(setup, first):
     service, memory, registry, (a, b, _, x, y) = setup
     query = AssociationQuery(service, registry)
     groups = (x, x, y) if first == "x" else (y, x, x)
@@ -356,15 +422,27 @@ def test_unequal_frequency_and_order_cannot_break_a_conflict(setup, first):
             before_sequence=memory.sequence + 1,
             inspection=inspected.append,
         )
-        assert result.status == "ambiguous"
+        assert result.status == "multiple"
         assert result.matched_count == 3
         assert len(result.evidence) == 3
         assert result.supporting_count == 0 and result.contribution is None
-        assert "Actual retained text" not in result.model_dump_json()
+        assert AssociationResult.model_validate_json(result.model_dump_json()) == result
+        items = context_items(result)
+        assert [item["name"] for item in items] == (
+            ["X", "Y"] if first == "x" else ["Y", "X"]
+        )
+        for item in items:
+            (support,) = item["association"]["evidence"]
+            index = groups.index(x if item["name"] == "X" else y)
+            assert support["annotation_event_id"] == str(index)
+            assert support["text"] == f"Actual retained text {index} 🦉"
+            assert item["association"]["evidence_status"] == "unverified"
         assert context_item(result) is None
         candidates = inspected[0].candidates
         assert candidates is not None and len(candidates) == 3
-        assert all(item.disposition == "eligible_supporting" for item in candidates)
+        assert (
+            sum(item.disposition == "selected_contribution" for item in candidates) == 2
+        )
         assert {item.extras[0].node_uuid for item in candidates} == {
             x.reference.node_uuid,
             y.reference.node_uuid,

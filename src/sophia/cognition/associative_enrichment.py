@@ -1,13 +1,21 @@
-"""Select one additional grounded mention from recalled experiences."""
+"""Qualify grounded mentions against their original recalled experiences."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from time import perf_counter
-from typing import Literal
+from typing import Any, Literal
 
 import torch
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from sophia.cognition.continuing_memory import ASSOCIATION_RECALL_MINIMUM
 from sophia.cognition.experience import (
@@ -26,7 +34,7 @@ from sophia.cognition.graph_bindings import (
 from sophia.cognition.tensors import byte_equal, content_digest
 
 AssociationStatus = Literal[
-    "accepted", "no_cue", "miss", "ambiguous", "invalid", "unavailable"
+    "accepted", "multiple", "no_cue", "miss", "ambiguous", "invalid", "unavailable"
 ]
 
 AssociationCandidateDisposition = Literal[
@@ -136,6 +144,15 @@ class AssociationContribution(BaseModel):
     mentions: tuple[AssociationMention, ...]
 
 
+class SharedMentions(BaseModel):
+    """New members first encountered together in one supporting occurrence."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    members: tuple[GraphBindingRef, ...] = Field(min_length=1)
+    contribution: AssociationContribution
+
+
 class AssociationResult(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -146,7 +163,18 @@ class AssociationResult(BaseModel):
     matched_count: int = Field(default=0, ge=0)
     supporting_count: int = Field(default=0, ge=0)
     contribution: AssociationContribution | None = None
+    groups: tuple[SharedMentions, ...] = ()
     reason: str | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_result(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        """Preserve the exact representation of already journaled queries on replay."""
+        result: dict[str, Any] = handler(self)
+        if not self.groups:
+            result.pop("groups", None)
+        return result
 
     @model_validator(mode="after")
     def validate_contribution(self) -> AssociationResult:
@@ -154,6 +182,11 @@ class AssociationResult(BaseModel):
             raise ValueError(
                 "eligible evidence exceeds the number of recalled occurrences"
             )
+        if self.status == "multiple":
+            self._validate_groups()
+            return self
+        if self.groups:
+            raise ValueError("only multiple mentions can have grouped evidence")
         if self.status != "accepted":
             if (
                 self.associated is not None
@@ -181,6 +214,45 @@ class AssociationResult(BaseModel):
                 "accepted association requires a referenced supporting occurrence"
             )
         return self
+
+    def _validate_groups(self) -> None:
+        if (
+            self.associated is not None
+            or self.contribution is not None
+            or self.supporting_count
+        ):
+            raise ValueError("multiple mentions cannot identify a single winner")
+        observed = {
+            (e.event_id, e.proposal_event_id, e.sequence, e.whole_digest)
+            for e in self.evidence
+        }
+        seen = {ref.node_uuid: (ref.name, ref.node_type) for ref in self.cues}
+        for group in self.groups:
+            c = group.contribution
+            if (
+                c.annotation_event_id,
+                c.event_id,
+                c.sequence,
+                c.whole_digest,
+            ) not in observed:
+                raise ValueError("unreferenced shared mention")
+            for member in group.members:
+                if member.node_uuid in seen:
+                    raise ValueError("repeated shared mention")
+                seen[member.node_uuid] = (member.name, member.node_type)
+        if not self.cues or len(seen) < len(self.cues) + 2:
+            raise ValueError("multiple mentions require distinct additional members")
+        for group in self.groups:
+            mentions = group.contribution.mentions
+            found = {m.node_uuid: (m.name, m.type) for m in mentions}
+            if (
+                len(found) != len(mentions)
+                or any(seen.get(k) != v for k, v in found.items())
+                or any(
+                    ref.node_uuid not in found for ref in (*self.cues, *group.members)
+                )
+            ):
+                raise ValueError("shared mentions disagree with supporting evidence")
 
 
 class LegacyAssociationEvidence(BaseModel):
@@ -367,6 +439,7 @@ class AssociationQuery:
         matched_count = 0
         associated = None
         contribution = None
+        groups: tuple[SharedMentions, ...] = ()
         supporting_count = 0
         reason = None
         status: AssociationStatus
@@ -469,10 +542,8 @@ class AssociationQuery:
                         index, proposal_event_id=observed.proposal_event_id
                     )
 
-            additional: set[GraphBindingRef] = set()
+            additional: dict[GraphBindingRef, tuple[int, AssociationContribution]] = {}
             required = {binding.reference: binding.cue for binding in bindings}
-            earliest: AssociationContribution | None = None
-            earliest_index: int | None = None
             supporting = 0
             for (index, match), observed in zip(applicable, evidence, strict=True):
                 assessing_index = index
@@ -504,12 +575,12 @@ class AssociationQuery:
                         extras_omitted_count=max(0, len(extras) - MAX_INSPECTED_EXTRAS),
                     )
                 assessing_index = None
-                additional.update(extras)
                 if extras:
                     supporting += 1
-                    if earliest is None or candidate.sequence < earliest.sequence:
-                        earliest = candidate
-                        earliest_index = index
+                    for extra in extras:
+                        prior = additional.get(extra)
+                        if prior is None or candidate.sequence < prior[1].sequence:
+                            additional[extra] = (index, candidate)
 
             inspected["distinct_extra_count"] = len(additional)
             if not additional:
@@ -517,18 +588,26 @@ class AssociationQuery:
                     "miss",
                     "no additional grounded member in prior matching experiences",
                 )
-            if len(additional) != 1:
-                raise _Decline(
-                    "ambiguous",
-                    "matching experiences supply conflicting additional members",
+            if len(additional) == 1:
+                associated, (index, contribution) = next(iter(additional.items()))
+                supporting_count = supporting
+                status = "accepted"
+                update_candidate(index, disposition="selected_contribution")
+            else:
+                # Chronology selects provenance, never a winning answer. Keep
+                # each source once even if it contributes several new names.
+                by_source: dict[int, list[GraphBindingRef]] = {}
+                for ref, (index, source) in additional.items():
+                    by_source.setdefault(source.sequence, []).append(ref)
+                    update_candidate(index, disposition="selected_contribution")
+                groups = tuple(
+                    SharedMentions(
+                        members=tuple(sorted(members, key=lambda ref: ref.name)),
+                        contribution=additional[members[0]][1],
+                    )
+                    for _, members in sorted(by_source.items())
                 )
-            associated = next(iter(additional))
-            # Chronology selects a supporting example only after the full set
-            # of matching occurrences establishes one unambiguous extra.
-            contribution = earliest
-            supporting_count = supporting
-            status = "accepted"
-            update_candidate(earliest_index, disposition="selected_contribution")
+                status = "multiple"
         except _Decline as declined:
             status, reason = declined.status, declined.reason
         except (GraphBindingIntegrityError, ValueError):
@@ -561,6 +640,7 @@ class AssociationQuery:
             matched_count=matched_count,
             supporting_count=supporting_count,
             contribution=contribution,
+            groups=groups,
             reason=reason,
         )
         if inspection is not None:
@@ -659,6 +739,28 @@ class AssociationQuery:
         return additional, candidate
 
 
+def context_items(
+    result: AssociationResult | LegacyAssociationResult,
+) -> list[dict[str, JsonValue]]:
+    """Keep each mention tied to its own source, without claiming a relationship."""
+    if isinstance(result, AssociationResult) and result.groups:
+        return [
+            _mention_item(
+                ref,
+                {
+                    "relation": "shared_mention",
+                    "cue_names": [cue.name for cue in result.cues],
+                    "evidence_status": "unverified",
+                    "evidence": [group.contribution.model_dump(mode="json")],
+                },
+            )
+            for group in result.groups
+            for ref in group.members
+        ]
+    item = context_item(result)
+    return [item] if item is not None else []
+
+
 def context_item(
     result: AssociationResult | LegacyAssociationResult,
 ) -> dict[str, JsonValue] | None:
@@ -690,6 +792,12 @@ def context_item(
         association["supporting_count"] = result.supporting_count
         supporting.append(result.contribution.model_dump(mode="json"))
     association["evidence"] = supporting
+    return _mention_item(associated, association)
+
+
+def _mention_item(
+    associated: GraphBindingRef, association: dict[str, JsonValue]
+) -> dict[str, JsonValue]:
     return {
         "kind": "association",
         "node_uuid": associated.node_uuid,

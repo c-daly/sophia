@@ -100,6 +100,35 @@ Lease renewal continues independently during long history restores and other
 memory operations. The `/health` response includes the `experiential_memory`
 dependency so a failed restore or unavailable writer is visible to operators.
 
-Admission and retrieval are available through Sophia's internal experience
-coordinator. Delivery of all actual conversation events and reciprocal HCG
-enrichment are the companion integration work.
+## Conversation evidence
+
+Sophia consults Associative Memory (AM) for earlier occurrences sharing
+the complete set of grounded graph cues. Only earlier graph annotations
+from another request in the same conversation can support a shared mention.
+One distinct additional member returns `accepted`. Several return `multiple`,
+with an attributed contribution for each distinct member. Each contribution
+keeps the earliest supporting occurrence. Repetition gives no member
+priority. An incomplete or stale binding can still withhold the result.
+
+For example, separate mentions of A with B and A with C support both pairs
+when A is recalled. They supply no evidence that B and C occurred together.
+The explicit shared-mention language intent preserves each pair's support
+and defers when the claims exceed the language contract. Ordinary chat
+receives the available evidence through the asynchronous context path.
+
+For a multiple result, open the query's `selected_contribution` inspection
+links. Each links to one earlier source with its text, role and time.
+Its `selected_member` links identify exactly which extras that source
+supplied. The first 32 groups are available independently of the capped
+candidate list. Partial views set `evidence_truncated` and give the reason.
+The original query readback retains the full groups.
+
+For chat with `metadata.sophia_voice=true`, Sophia can include state
+explicitly made available for that conversation. The optional
+`current_state.properties.reply_state` object contains a matching
+`conversation_id` and a nonempty `content` object. The verified delivery
+origin identifies the conversation. Conflicting copies are rejected.
+Sophia samples the state during
+proposal processing and records the time as `as_of`. A replay uses that
+sample. Absent state leaves the reply unconstrained by this channel.
+This interface supplies no automatic inference of feelings or goals.

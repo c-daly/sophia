@@ -30,7 +30,7 @@ class _StoredPlan(BaseModel):
 
 
 class AssociationDeliveryPlan(_StoredPlan):
-    """New decisions retain compact references and one context contribution."""
+    """New decisions retain compact references and attributed context contributions."""
 
     version: Literal[2] = 2
     result: AssociationResult

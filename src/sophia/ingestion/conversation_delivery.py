@@ -254,6 +254,15 @@ class ConversationDelivery(BaseModel):
                 raise InvalidDelivery("explicit query proposal requires a typed origin")
             if "experience_delivery" in metadata:
                 origin = ProposalOrigin.model_validate(metadata["experience_delivery"])
+                if metadata.get(
+                    "conversation_id", origin.conversation_id
+                ) != origin.conversation_id or (
+                    conversation_hint is not None
+                    and conversation_hint != origin.conversation_id
+                ):
+                    raise InvalidDelivery(
+                        "proposal conversation disagrees with its origin"
+                    )
                 if (
                     origin.event_id != proposal.proposal_id
                     or origin.request_id != proposal.correlation_id
@@ -558,11 +567,10 @@ class ConversationDeliveryCoordinator:
         )
         annotation_receipt = self._admit(annotation)
         context = list(result.get("relevant_context", []))
-        additional_context = None
+        additional_context: list[dict[str, Any]] = []
         if plan is not None and self._associations is not None:
             additional_context = self._associations.commit(plan, annotation)
-            if additional_context is not None:
-                context.append(additional_context)
+            context.extend(additional_context)
         publication = None
         if self._language_selection is not None and delivery.role == "user":
             try:
@@ -571,7 +579,7 @@ class ConversationDeliveryCoordinator:
                     GraphProcessingResult.model_validate(result),
                     annotation_receipt,
                     plan,
-                    additional_context is not None,
+                    bool(additional_context),
                 )
             except (
                 InvalidLanguageDecision,
