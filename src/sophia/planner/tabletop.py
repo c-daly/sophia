@@ -72,13 +72,18 @@ class Binding:
             "target": target,
         }
 
+    @staticmethod
+    def accepts(verb: str, role: str) -> bool:
+        return (role == "block" and verb in ("MOVE", "GRASP", "RELEASE")) or (
+            role == "bin" and verb == "MOVE"
+        )
+
     def command(self, step: Step) -> tuple[str, str]:
         verb, target = step["action_type"], step["target"]
-        if target == self.block and verb in ("MOVE", "GRASP", "RELEASE"):
-            return verb, "block"
-        if target == self.bin and verb == "MOVE":
-            return verb, "bin"
-        raise ValueError("Unsupported placement command")
+        role = {self.block: "block", self.bin: "bin"}.get(target)
+        if role is None or not self.accepts(verb, role):
+            raise ValueError("Unsupported placement command")
+        return verb, role
 
 
 @dataclass(frozen=True)
@@ -87,6 +92,11 @@ class Placement:
 
     block_color: str | None
     bin_color: str | None
+
+    @property
+    def desired(self) -> State:
+        """Color constrains binding. The desired relation is otherwise partial."""
+        return {"inside": True}
 
     @classmethod
     def parse(cls, goal: State) -> Placement | None:

@@ -595,9 +595,9 @@ async def _service_lifespan(
             )
             resources.push_async_callback(experience_service.close)
             app.state.experience_coordinator = experience_service.coordinator
-            from sophia.cognition.placement_experience import PlacementExperience
+            from sophia.cognition.goal_recall import GoalRecall
 
-            _planner.experience = PlacementExperience(experience_service.coordinator)
+            _planner.experience = GoalRecall(experience_service.coordinator)
             logger.info(
                 "Continuing experiential memory restored", extra={"life_id": life_id}
             )
@@ -1472,6 +1472,7 @@ def create_app() -> FastAPI:
             if Placement.parse(goal_payload) is not None:
                 placement_metadata = {
                     "planning_method": proposal.method,
+                    "decisions": proposal.decisions,
                     "placement": (
                         {"block": proposal.binding.block, "bin": proposal.binding.bin}
                         if proposal.binding
@@ -2116,7 +2117,7 @@ def create_app() -> FastAPI:
                         execution_id,
                         plan_props,
                         steps_to_execute,
-                        single_step=request.step_index is not None,
+                        step_index=request.step_index,
                     )
                 except ValueError as error:
                     raise HTTPException(status_code=409, detail=str(error)) from error

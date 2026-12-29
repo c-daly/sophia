@@ -5,7 +5,8 @@ from copy import deepcopy
 import pytest
 
 from sophia.cognition.continuing_memory import ContinuingMemory
-from sophia.cognition.placement_experience import PlacementExperience
+from sophia.cognition.goal_recall import GoalRecall
+from sophia.cognition.placement_experience import observe
 from sophia.planner import Planner
 from sophia.planner.tabletop import Binding, simulate_step
 from tests.data import get_initial_state, load_pick_and_place_scenario
@@ -18,7 +19,7 @@ pytestmark = pytest.mark.unit
 def life():
     memory = ContinuingMemory(JournalDouble(), "test-life")
     try:
-        yield PlacementExperience(coordinator(memory))
+        yield GoalRecall(coordinator(memory))
     finally:
         memory.close()
 
@@ -66,9 +67,9 @@ def test_transfer_requires_a_complete_path_of_recalled_effects(life):
     demo = demonstration()
     # No order or plan label is supplied. Withhold the grasp consequence.
     for index in [3, 0, 2]:
-        life.observe(*demo[index], execution_id=str(index), source="test_simulator")
+        observe(life, *demo[index], execution_id=str(index), source="test_simulator")
     assert not planner.plan(goal)
-    life.observe(*demo[1], execution_id="grasp", source="test_simulator")
+    observe(life, *demo[1], execution_id="grasp", source="test_simulator")
     plan = planner.plan(goal)
     assert [step["target"] for step in plan] == [
         "part_5",
@@ -88,7 +89,7 @@ def test_transfer_requires_a_complete_path_of_recalled_effects(life):
 def test_color_omission_rebinds_only_the_unspecified_participant(life):
     planner = Planner(load_pick_and_place_scenario(), experience=life)
     for transition in demonstration():
-        life.observe(*transition, execution_id="demo", source="test_simulator")
+        observe(life, *transition, execution_id="demo", source="test_simulator")
     state = scene()
     state["part_5"]["reachable"] = False
     assert not planner.propose(
@@ -115,7 +116,7 @@ def test_color_omission_rebinds_only_the_unspecified_participant(life):
 def test_apollo_goal_uses_description_only_for_an_unspecified_target(life):
     planner = Planner(experience=life)
     for transition in demonstration():
-        life.observe(*transition, execution_id="teach", source="test_simulator")
+        observe(life, *transition, execution_id="teach", source="test_simulator")
     state = scene()
     state["part_5"]["reachable"] = False
     planner.update_state(state)
@@ -133,7 +134,7 @@ def test_same_scene_role_replay_fails_when_the_block_is_already_held(life):
     pair = Binding("part_5", "place_7")
     replay = []
     for transition in demonstration():
-        life.observe(*transition, execution_id="teach", source="test_simulator")
+        observe(life, *transition, execution_id="teach", source="test_simulator")
         replay.append(pair.action(*transition[0].command(transition[2])))
     state = scene()
     state["gripper"].update(position=pair.block, holding=pair.block)
@@ -156,7 +157,7 @@ def test_optional_talos_replay_checks_positions_after_transfer(life):
     import numpy as np
 
     for example in demonstration():
-        life.observe(*example, execution_id="demo", source="test_simulator")
+        observe(life, *example, execution_id="demo", source="test_simulator")
     planner = Planner(experience=life)
     for target, expected, destination, blocked in [
         ("yellow_block_in_blue_bin", "part_5", "place_7", []),

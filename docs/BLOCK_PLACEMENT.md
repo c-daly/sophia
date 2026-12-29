@@ -17,11 +17,41 @@ state. A successful simulated execution supplies experience to that life.
    the bin. A dry run leaves memory and the scene alone. Individual steps can
    be executed with the existing zero-based `step_index`.
 
-The graph supplies this first route. Sophia records relative observations
-before and after each committed command through its continuing Cliste memory.
-The planner works backward from the desired containment relation through
-recalled effects. Sophia supplies role abstraction, matching and shortest-path
-search. It binds the block and bin to concrete targets in the current scene.
+The graph supplies the initial demonstration. Sophia records relative
+observations before and after each committed command in continuing Cliste memory.
+The scene translator binds colors to participants and asks for containment.
+The same planner can ask for any observed relation, including a partial state.
+For example, the remembered result of releasing the block suggests holding it
+over the destination as a possible intermediate goal. Each intermediate uses
+the same Cliste goal construction, with its own desired state, future and need.
+Scene handles stay with the simulator.
+
+## How Sophia chooses a question
+
+Sophia asks memory for changes that could produce the requested facts. The
+critic evaluates each proposed command against the immediate goal. When the
+command requires another state, it also evaluates adopting that state in the
+context of the parent goal. The judgments determine which question to pursue
+first. Unseen choices tie. On equal evidence, a command available in the
+current scene takes precedence. Each search asks about a state at most once
+and stops after 64 distinct questions by default. Missing support yields no
+partial sequence.
+
+A plan records the judgments made before dispatch. On execution a committed
+observation gives the command feedback against its own goal. Reaching the
+intermediate state earns local credit. Choosing it gets feedback when the
+parent command is attempted and the resulting state is known. A successful
+grasp and a failed release can therefore lead to different judgments. A
+preview, an unselected alternative or a transaction retry supplies no feedback.
+Sophia retains judgments and outcomes in the same memory as the observed
+changes. Cliste supplies goal construction and recall. Sophia supplies the
+recursive search, action evaluation and simulator bindings.
+
+A structured `target_state` can also request a set of facts. For graph
+planning each recalled action must match exactly one available action node
+by `action_type` and semantic `participant`. Concrete command targets come
+from those nodes. The graph example tests planning only. The tabletop
+simulator supplies physical state changes and feedback for placement.
 
 ## Transfer
 
@@ -70,7 +100,7 @@ dependence on experience. The already-held case compares against replaying
 all four commands with new targets. A simple program that stores the same
 transitions and searches them could also satisfy these cases.
 
-Run `pytest tests/unit/cognition/test_placement*.py` from Sophia. Include the
+Run `pytest tests/unit/cognition/test_placement*.py tests/unit/cognition/test_goal_recall.py` from Sophia. Include the
 Talos checkout’s `src` on `PYTHONPATH` to replay the returned actions against
 its independent pick-and-place simulator. That test checks final positions,
 open grasps and the untouched distractor. Sophia’s HTTP executor uses its

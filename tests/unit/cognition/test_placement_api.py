@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
+from sophia.cognition.experience import EncodedExperience
 from sophia.executor import Executor
 from sophia.planner import Planner
 from tests.data import get_initial_state, load_pick_and_place_scenario
@@ -67,6 +68,15 @@ def execute(client, plan, **kwargs):
     return response.json()
 
 
+def events(experience, role):
+    entries = experience.memory._memory._store.entries
+    return [
+        item.content
+        for entry in entries
+        if (item := EncodedExperience.from_bytes(entry.payload).experience).role == role
+    ]
+
+
 def test_original_client_teaches_then_transfers_and_replans(api, life):  # noqa: F811
     client, nodes = api
     plan = propose(client, "red_block_in_bin")
@@ -74,7 +84,8 @@ def test_original_client_teaches_then_transfers_and_replans(api, life):  # noqa:
     # Reuse a plan already persisted by the original planner.
     nodes[plan["plan_id"]]["properties"].pop("placement")
     execute(client, plan, dry_run=True)
-    assert not life.routes()
+    assert not events(life, "action_effect")
+    assert not events(life, "action_feedback")
     assert nodes["current_state"]["properties"] == get_initial_state()
     execute(client, plan, step_index=0)
     assert nodes["current_state"]["properties"]["red_block"]["location"] == "table"
@@ -82,10 +93,9 @@ def test_original_client_teaches_then_transfers_and_replans(api, life):  # noqa:
         result = execute(client, plan, step_index=index)
         assert result["overall_status"] == "success"
     assert nodes["current_state"]["properties"]["red_block"]["location"] == "bin"
-    assert len(life.routes()) == 4
-    assert (
-        life.memory._memory.sequence == 4
-    )  # One effect per committed command despite retries.
+    # One effect per committed command despite retries.
+    assert len(events(life, "action_effect")) == 4
+    assert not events(life, "action_feedback")
     nodes["current_state"]["properties"] = scene()
     target = "yellow_block_in_blue_bin"
     adapted = propose(client, target)
@@ -93,7 +103,20 @@ def test_original_client_teaches_then_transfers_and_replans(api, life):  # noqa:
     for step in adapted["plan"]:
         assert nodes[step["id"]]["properties"]["target"] == step["target"]
     nodes["current_state"]["properties"]["part_5"]["graspable"] = False
+    execute(client, adapted, dry_run=True)
+    assert not events(life, "action_feedback")
     failed = execute(client, adapted)
+    feedback = events(life, "action_feedback")
+    assert len(feedback) == 3
+    assert feedback[0]["observed"]["at"] == "block"
+    assert feedback[1]["decision"]["choice"]["action"] == "GRASP"
+    assert not feedback[1]["observed"]["holding"]
+    assert feedback[2]["decision"]["choice"]["wanted"] == {
+        "at": "block",
+        "holding": False,
+        "inside": False,
+    }
+    assert len(events(life, "action_effect")) == 5
     assert failed["overall_status"] == "partial"
     assert [r["status"] for r in failed["results"]] == ["success", "failed"]
     assert nodes["current_state"]["properties"]["part_5"]["location"] == "table"

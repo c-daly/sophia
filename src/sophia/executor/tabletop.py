@@ -42,7 +42,7 @@ def execute_placement(
     plan: State,
     steps: list[Step],
     *,
-    single_step: bool,
+    step_index: int | None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Stop at the first invalid action. Retain only committed observations.
 
@@ -52,9 +52,11 @@ def execute_placement(
     pair = _binding(plan)
     history: list[tuple[State, Step, State]] = []
     failure: str | None = None
+    failed_attempt: tuple[State, Step, State] | None = None
 
     def apply(state: State) -> State | None:
-        nonlocal failure
+        nonlocal failure, failed_attempt
+        failed_attempt = None
         history.clear()
         failure = None
         if desired is None or pair not in desired.bindings(
@@ -76,10 +78,11 @@ def execute_placement(
                 simulate_step(state, pair, step)
             except ValueError as error:
                 failure = str(error)
+                failed_attempt = (previous, step, previous)
                 break
             history.append((previous, step, deepcopy(state)))
         final = pair.observe(state)
-        if not single_step and failure is None and not (final and final.inside):
+        if step_index is None and failure is None and not (final and final.inside):
             raise ValueError("Commands did not achieve placement")
         return state if history else None
 
@@ -93,15 +96,25 @@ def execute_placement(
         for before, _, after in history
     ]
     if planner.experience is not None:
-        for before, command, after in history:
+        from sophia.cognition.placement_experience import observe
+
+        decisions = plan.get("decisions", [])
+        # Include the failed attempt for credit, never for effect recall. Its
+        # unchanged scene is an observation only if the transaction completed.
+        attempts = [*history, failed_attempt] if failed_attempt else history
+        for index, (before, command, after) in enumerate(attempts):
+            offset = index if step_index is None else step_index
             try:
-                planner.experience.observe(
+                observe(
+                    planner.experience,
                     pair,
                     before,
                     command,
                     after,
                     execution_id=execution_id,
                     source="tabletop_simulator",
+                    decision=decisions[offset] if offset < len(decisions) else None,
+                    succeeded=index < len(history),
                 )
             except Exception:
                 # The scene already committed. A retry must not replay the motion.

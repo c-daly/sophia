@@ -24,6 +24,7 @@ from sophia.cognition.experience import (
     AdmissionReceipt,
     EncodedExperience,
     Experience,
+    ExperienceKind,
     ExperienceDecoder,
     ExperienceEncoder,
     RecalledOccurrence,
@@ -215,7 +216,18 @@ class ContinuingMemory:
         material_rows = vector_rows(encoded.material)
         material = memory.observe(material_rows, ticks=0)
         cues = vector_rows(encoded.cues, allow_empty=True)
-        whole = memory.observe(torch.cat((material[None], cues)), ticks=1)
+        if (
+            encoded.experience.kind == ExperienceKind.THOUGHT
+            and encoded.experience.source == "sophia"
+            and encoded.experience.role == "desired_state"
+            and len(cues) == 2
+        ):
+            # goal() binds the desired whole, future and need at the current
+            # instant. Advance first to preserve the same two-row journal clock.
+            memory.advance(1)
+            whole = memory.goal(material, cues[0], cues[1])
+        else:
+            whole = memory.observe(torch.cat((material[None], cues)), ticks=1)
         return AdmissionReceipt(
             life_id=self._life_id,
             event_id=encoded.experience.event_id,
@@ -398,6 +410,20 @@ class ContinuingMemory:
         """Authorize a related Neo4j transaction with the continuing life's fence."""
         self.ensure_ready()
         return self._store.run_owned(self._life_id, self._writer_id, operation)
+
+    def admit_goal(self, wanted: Experience, need: torch.Tensor) -> AdmissionReceipt:
+        """Form the goal on this life's clock, under the same fence as admission."""
+        if (
+            wanted.source != "sophia"
+            or wanted.kind != ExperienceKind.THOUGHT
+            or wanted.role != "desired_state"
+        ):
+            raise ValueError("expected a desired state")
+        with self._lock:
+            self._ensure_ready()
+            # The thought itself takes one tick. Its desired result is still future.
+            cues = torch.stack((self._memory.future(2), need))
+            return self.admit(ExperienceEncoder().encode(wanted, cues))
 
     def admit(self, encoded: EncodedExperience) -> AdmissionReceipt:
         """Commit an event exactly once, resolving ambiguous failures on the next call."""

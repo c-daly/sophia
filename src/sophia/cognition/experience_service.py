@@ -80,6 +80,11 @@ class ExperienceCoordinator:
                 span.set_status(StatusCode.ERROR, type(error).__name__)
                 raise
 
+    def goal(self, wanted: Experience, need: torch.Tensor) -> DecodedExperience:
+        """Bind and read back the wanted material, a future instant and its need."""
+        receipt = self._memory.admit_goal(wanted, need)
+        return self.readback(receipt)
+
     def associate(
         self, receipt: AdmissionReceipt, *, conversation_id: str | None = None
     ) -> tuple[AdmissionReceipt, ...]:
