@@ -14,6 +14,19 @@ poetry run python -m pip check
 poetry run python -c 'from sophia.cognition.learner import Learner; from cliste.core import Memory; assert Learner is Memory'
 ```
 
+## Action critic
+
+The planner imports `cliste.core.credit` from the released core wheel. The
+GitHub tag is `v0.3.01`. Python normalizes this version to `0.3.1`, which
+appears in both filenames and package metadata. The codec wheel requires
+exactly that core version. Check both packages from the locked installation.
+
+```bash
+poetry run python -c 'from importlib.metadata import version; from cliste.core.credit import Critic; assert version("cliste-core") == version("cliste-codecs") == "0.3.1"'
+```
+
+## Container installation
+
 The GPU-capable ML deployment has its own dependency lock in `deployment/ml`.
 It resolves Sophia's package and the same Cliste and Foundry releases with CUDA
 Torch and Torchvision. Build that image with `SOPHIA_INSTALL_ML=1` or use a
@@ -21,7 +34,7 @@ separate Poetry environment from `deployment/ml`. Pull request builds qualify
 the ordinary container. The ML container qualification is available through
 manual workflow dispatch.
 
-The normal installation downloads the public [Cliste core and codecs 0.3.0 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.3.0)
+The normal installation downloads the public [Cliste core and codecs 0.3.1 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.3.01)
 and resolves [Foundry v0.7.7](https://github.com/c-daly/logos/releases/tag/v0.7.7)
 from its Git release tag. Poetry's lock records both wheel checksums and the
 resolved Foundry source commit (`da8e181ed`). The Docker base pins the

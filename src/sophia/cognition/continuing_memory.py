@@ -24,6 +24,7 @@ from sophia.cognition.experience import (
     AdmissionReceipt,
     EncodedExperience,
     Experience,
+    ExperienceKind,
     ExperienceDecoder,
     ExperienceEncoder,
     RecalledOccurrence,
@@ -215,7 +216,18 @@ class ContinuingMemory:
         material_rows = vector_rows(encoded.material)
         material = memory.observe(material_rows, ticks=0)
         cues = vector_rows(encoded.cues, allow_empty=True)
-        whole = memory.observe(torch.cat((material[None], cues)), ticks=1)
+        if (
+            encoded.experience.kind == ExperienceKind.THOUGHT
+            and encoded.experience.source == "sophia"
+            and encoded.experience.role == "desired_state"
+            and len(cues) == 2
+        ):
+            # goal() binds the desired whole, future and need at the current
+            # instant. Advance first to preserve the same two-row journal clock.
+            memory.advance(1)
+            whole = memory.goal(material, cues[0], cues[1])
+        else:
+            whole = memory.observe(torch.cat((material[None], cues)), ticks=1)
         return AdmissionReceipt(
             life_id=self._life_id,
             event_id=encoded.experience.event_id,
@@ -332,13 +344,9 @@ class ContinuingMemory:
 
             self._memory = memory
             self._receipts = receipts
-            # A redelivery across an upgrade must join the old occurrence instead
-            # of appending the same event with a different material codec.
-            self._legacy_events = {
-                receipt.event_id: receipt
-                for receipt in receipts.values()
-                if receipt.codec_version != CODEC_VERSION
-            }
+            # Both codec migration and clock-relative goals require the
+            # original occurrence on redelivery. Index existing receipts only.
+            self._by_event = {r.event_id: r for r in receipts.values()}
             self._sequence = sequence
             self._checkpoint_sequence = checkpoint_sequence
             if state.recovered:
@@ -399,6 +407,32 @@ class ContinuingMemory:
         self.ensure_ready()
         return self._store.run_owned(self._life_id, self._writer_id, operation)
 
+    def admit_goal(self, wanted: Experience, need: torch.Tensor) -> AdmissionReceipt:
+        """Form the goal on this life's clock, under the same fence as admission."""
+        if (
+            wanted.source != "sophia"
+            or wanted.kind != ExperienceKind.THOUGHT
+            or wanted.role != "desired_state"
+        ):
+            raise ValueError("expected a desired state")
+        with self._lock:
+            self._ensure_ready()
+            # A retransmission belongs to the original future instant, including
+            # after recovery of an append whose acknowledgement was lost.
+            prior = self._by_event.get(wanted.event_id)
+            if prior is not None:
+                saved = ExperienceDecoder().decode(self.readback(prior))
+                if (
+                    saved.experience != wanted
+                    or len(saved.cues) != 2
+                    or not byte_equal(saved.cues[1], need)
+                ):
+                    raise JournalConflictError("conflicting replay of a goal")
+                return prior
+            # The thought itself takes one tick. Its desired result is still future.
+            cues = torch.stack((self._memory.future(2), need))
+            return self.admit(ExperienceEncoder().encode(wanted, cues))
+
     def admit(self, encoded: EncodedExperience) -> AdmissionReceipt:
         """Commit an event exactly once, resolving ambiguous failures on the next call."""
         if encoded.experience.life_id != self._life_id:
@@ -408,8 +442,8 @@ class ContinuingMemory:
         encoded.validate()
         with self._lock:
             self._ensure_ready()
-            prior = self._legacy_events.get(encoded.experience.event_id)
-            if prior is not None:
+            prior = self._by_event.get(encoded.experience.event_id)
+            if prior is not None and prior.codec_version != CODEC_VERSION:
                 retained = ExperienceDecoder().decode(self.readback(prior))
                 # Pending legacy graph deliveries no longer submit the old ID cues.
                 retired_graph_cues = (
@@ -464,6 +498,7 @@ class ContinuingMemory:
                 self._life_id, self._writer_id, entry.sequence, receipt.to_bytes()
             )
             self._receipts[receipt.whole_digest] = receipt
+            self._by_event[receipt.event_id] = receipt
             self._sequence = entry.sequence
             self._dirty = False
             if self._sequence - self._checkpoint_sequence >= self._checkpoint_interval:
