@@ -85,6 +85,14 @@ class ExperienceCoordinator:
         receipt = self._memory.admit_goal(wanted, need)
         return self.readback(receipt)
 
+    def review_changes(self, receipts: list[AdmissionReceipt]) -> int:
+        """Ask AM which changed occurrences participate in reusable groupings."""
+        with tracer.start_as_current_span("sophia.memory.review_changes") as span:
+            count = self._memory.consolidated_count(receipts)
+            span.set_attribute("memory.changed", len(receipts))
+            span.set_attribute("memory.grouped", count)
+            return count
+
     def associate(
         self, receipt: AdmissionReceipt, *, conversation_id: str | None = None
     ) -> tuple[AdmissionReceipt, ...]:

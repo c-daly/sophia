@@ -6,6 +6,7 @@ from collections import Counter
 
 from sophia.maintenance.emergence_types import EmergentCluster, Member, NameResult
 from sophia.maintenance.type_minting import mint_type
+from sophia.maintenance.changes import after_changes
 
 
 class FakeHCG:
@@ -81,6 +82,29 @@ def _cluster() -> EmergentCluster:
             ),
         ]
     )
+
+
+def test_mint_reports_the_type_placement_after_the_job():
+    hcg, milvus = FakeHCG(), FakeMilvus()
+    changes = []
+
+    def job():
+        mint_type(
+            _cluster(),
+            NameResult(label="tool", description="tools", confidence=0.8),
+            hcg=hcg,
+            milvus=milvus,
+            source_cluster_id="cl1",
+            parent_type_uuid="root",
+            realm="entity",
+        )
+        assert not changes
+
+    after_changes(job, changes.extend)()
+    (change,) = changes
+    assert change.child == hcg.added_nodes[0]["uuid"]
+    assert change.previous is None and change.parent == "root"
+    assert change.edge == "edge" and change.trigger is None
 
 
 def test_mint_creates_type_node_and_centroid_without_touching_members():

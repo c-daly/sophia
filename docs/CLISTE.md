@@ -14,6 +14,29 @@ poetry run python -m pip check
 poetry run python -c 'from sophia.cognition.learner import Learner; from cliste.core import Memory; assert Learner is Memory'
 ```
 
+## Reviewing graph changes
+
+When the maintenance scheduler and Associate Memory (AM) are available,
+Sophia reviews final `IS_A` placements from type emergence, correction and
+rollup after the graph job finishes. It checks the unique parent and
+the actual edge identity. A failed write, a superseded edge or an
+unchanged pass supplies no new evidence. Unknown node meanings are skipped.
+
+AM receives the named subject and parent, the prior parent when known
+and the directed relation that triggered a structural correction. The
+existing encoder keeps database keys in provenance. Each change is stored
+once in the continuing journal, outside chat history. The original
+experience stays available. A correction records a change in Sophia's
+classification and supplies no independent observation of the world.
+
+The `sophia.memory.review_changes` span records how many changed occurrences
+AM reviewed and how many have recurring groups in the current history.
+AM derives these groups from the same retained members after restart.
+The review does not initiate a chat reply or another graph edit.
+Graph and memory writes are separate. A failed review is logged and
+does not retry the structural edit. Shutdown drains the scheduler before
+closing memory.
+
 ## Action critic
 
 The planner imports `cliste.core.credit` from the released core wheel. The

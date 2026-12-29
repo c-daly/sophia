@@ -101,7 +101,7 @@ def test_unique_membership_lookup_is_complete_for_requested_nodes(
 ) -> None:
     mock_read = MagicMock(
         return_value=[
-            {"source": "unique", "target": "parent"},
+            {"source": "unique", "target": "parent", "edge_uuid": "edge"},
             {"source": "multiple", "target": "parent"},
             {"source": "multiple", "target": "other"},
             {"source": "inconsistent", "target": None},
@@ -119,6 +119,10 @@ def test_unique_membership_lookup_is_complete_for_requested_nodes(
     assert "edge.relation = 'IS_A'" in query
     assert "LIMIT" not in query
     assert params["uuids"] == ["inconsistent", "missing", "multiple", "unique"]
+    assert "edge.uuid AS edge_uuid" in query
+    assert client.get_unique_is_a_edges(params["uuids"]) == {
+        "unique": ("parent", "edge")
+    }
 
 
 # --- find_nodes_by_names tests ---

@@ -46,6 +46,7 @@ from logos_test_utils import setup_logging
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
+from sophia.maintenance.changes import Review, after_changes
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.job_queue import MaintenanceQueue
 from sophia.maintenance.scheduler import MaintenanceScheduler
@@ -174,6 +175,7 @@ def _build_maintenance_handlers(
     graph_milvus: Callable[[], "HCGMilvusSync"],
     event_bus: EventBus | None,
     hermes_url: str,
+    review: "Review | None" = None,
 ) -> dict[str, Callable[..., None]]:
     """Keep dispatch available while proposal intake and maintenance reconnect."""
     from sophia.maintenance.emergence_handler import build_emergence_handler
@@ -236,7 +238,7 @@ def _build_maintenance_handlers(
     # Structural correction needs only the graph. Register all adapters before
     # subscriptions start so an unavailable vector store can never lose a job
     # through the scheduler's missing-handler path.
-    return {
+    handlers: dict[str, Callable[..., None]] = {
         "type_emergence": handle_type_emergence,
         "relationship_discovery": handle_relationship_discovery,
         "type_correction": build_type_correction_handler(
@@ -244,6 +246,9 @@ def _build_maintenance_handlers(
         ),
         "type_rollup": handle_type_rollup,
     }
+    if review is None:
+        return handlers
+    return {name: after_changes(handler, review) for name, handler in handlers.items()}
 
 
 def _run_full_type_emergence_scan(
@@ -857,12 +862,20 @@ async def _service_lifespan(
 
             _handlers = {}
             if _hcg_client is not None:
+                review = None
+                if experience_service is not None:
+                    from sophia.cognition.maintenance import MembershipReview
+
+                    review = MembershipReview(
+                        _hcg_client, experience_service.coordinator
+                    )
                 _handlers = _build_maintenance_handlers(
                     _maintenance_config,
                     _hcg_client,
                     lambda: graph.require().milvus,
                     _event_bus,
                     feedback_config.hermes_url,
+                    review=review,
                 )
             else:
                 logger.warning("HCG unavailable. Maintenance jobs have no handlers.")
@@ -898,17 +911,6 @@ async def _service_lifespan(
             followup_worker, followup_worker_task, "Follow-up realization"
         )
 
-    if experience_service is not None:
-        try:
-            await experience_service.close()
-        except Exception:
-            logger.exception("Error closing continuing experiential memory")
-        finally:
-            app.state.experience_coordinator = None
-            app.state.delivery_coordinator = None
-            app.state.cognitive_inspector = None
-            app.state.conversation_transcript = None
-
     # Stop feedback worker
     await _stop_feedback_delivery(_feedback_worker, _feedback_worker_task)
     if _feedback_worker_task is not None:
@@ -924,6 +926,17 @@ async def _service_lifespan(
         except asyncio.CancelledError:
             pass
         logger.info("Maintenance scheduler stopped")
+    if experience_service is not None:
+        try:
+            await experience_service.close()
+        except Exception:
+            logger.exception("Error closing continuing experiential memory")
+        finally:
+            app.state.experience_coordinator = None
+            app.state.delivery_coordinator = None
+            app.state.cognitive_inspector = None
+            app.state.conversation_transcript = None
+
     if _maint_event_bus is not None:
         # The scheduler already allows five seconds for its listener to stop.
         # Defer cleanup if a callback is still finishing.

@@ -536,6 +536,26 @@ class ContinuingMemory:
                 receipt, material, members[1:], whole, inner, time_vector
             )
 
+    def consolidated_count(self, receipts: list[AdmissionReceipt]) -> int:
+        """Count affected wholes with recurring groups in one immutable prefix.
+
+        AM derives the grouping from retained members. Do not add a second
+        occurrence for a discovered group or hold the writer while grouping.
+        """
+        with self._lock:
+            self._ensure_ready()
+            view = self._memory.read_view()
+        count = 0
+        for receipt in receipts:
+            whole = self.readback(receipt).whole
+            if whole is None:
+                raise ValueError("missing occurrence for consolidation")
+            if any(
+                isinstance(member, tuple) for member in view.consolidated_members(whole)
+            ):
+                count += 1
+        return count
+
     def associate(self, receipt: AdmissionReceipt) -> tuple[AdmissionReceipt, ...]:
         """Recall earlier wholes sharing a cue, ordered by Cliste's joint evidence.
 

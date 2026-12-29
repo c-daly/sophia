@@ -84,7 +84,7 @@ Reserve these IDs for later qualification. Audit their actual implemented mechan
 | `goal.adoption` | Independent opportunity to adopt, defer or abandon goals and select informative attempts, with supplied and adopted goals and available actions separately observed. |
 | `reasoning.recurrent` | Repeated HCG/associative-memory exchange changing interpretation or choice. Observe actual rounds, new evidence, stopping and effect given an initially incomplete state. |
 | `association.semantic_transfer` | Recall and supported use under changed labels or representations and unfamiliar relationships, with meaning/evidence controls and ambiguity. |
-| `reflection.inquiry` | Actual later review and unresolved question or action selection under new evidence, with observed initiation and consequential behavior. |
+| `reflection.inquiry` | After verified membership changes, `cognition/maintenance.py` supplies the changed relationship to AM. `tests/unit/cognition/test_maintenance.py` and `tests/integration/test_experience_store.py` cover recall after restart and source preservation. Independent inquiry, revision of an answer and effects on later action remain open. |
 | `memory.tiering` | Future retention or promotion/demotion policy with independently measured effects on useful evidence. Current supported experience uses permanent admission. |
 
 The [functional baseline protocol](docs/FUNCTIONAL_BASELINE.md) specifies how to produce immutable run evidence and compare capabilities.
