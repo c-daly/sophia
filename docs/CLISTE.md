@@ -79,7 +79,7 @@ dependency so a failed restore or unavailable writer is visible to operators.
 
 ## Conversation evidence
 
-Sophia consults Associate Memory (AM) for earlier occurrences sharing
+Sophia consults Associative Memory (AM) for earlier occurrences sharing
 the complete set of grounded graph cues. Only earlier graph annotations
 from another request in the same conversation can support a shared mention.
 One distinct additional member returns `accepted`. Several return `multiple`,
