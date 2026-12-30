@@ -18,14 +18,11 @@ from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.experience_store import Neo4jExperienceStore
 from sophia.cognition.inspection import CognitiveInspector, VectorSelectionError
 from sophia.cognition.tensors import content_digest
-from tests.integration.test_experience_store import isolated_life  # noqa: F401
 
 pytestmark = pytest.mark.integration
 
 
-def test_exact_vector_and_decoded_representation_survive_restart(
-    isolated_life,  # noqa: F811
-):
+def test_exact_vector_and_decoded_representation_survive_restart(isolated_life):
     driver, life = isolated_life
     store = Neo4jExperienceStore(driver)
     memory = ContinuingMemory(store, life, checkpoint_interval=1)
