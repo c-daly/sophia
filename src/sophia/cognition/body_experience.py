@@ -55,7 +55,7 @@ def _legacy_action_cue(
 
 
 class BodyEffectLoop:
-    """Recall measured effects to choose a bounded action for a local range goal.
+    """Retain measured body feedback and recall settled effects for a local range goal.
 
     Exploration opportunities and the desired sign of range change are supplied
     externally. The policy uses only the described interface and its experiences.
@@ -69,13 +69,23 @@ class BodyEffectLoop:
         self.interface = {
             key: manifest[key] for key in ("sensors", "actuators", "clock")
         }
-        sensor = next(s for s in manifest["sensors"] if s["name"] == "range_scan")
+        sensors = {s["name"]: s for s in manifest["sensors"]}
+        self.setpoints = {
+            a["name"]: a["feedback"]
+            for a in manifest["actuators"]
+            if a.get("control") == "setpoint"
+        }
+        self.feedback_shapes = {
+            name: sensors[name]["shape"] for name in self.setpoints.values()
+        }
         self.front = [
             i
-            for i, angle in enumerate(sensor["angles_rad"])
+            for i, angle in enumerate(
+                sensors.get("range_scan", {}).get("angles_rad", [])
+            )
             if abs(math.remainder(angle, math.tau)) <= math.pi / 12
         ]
-        if not self.front:
+        if not self.front and not self.setpoints:
             raise ValueError("range sensor has no front-facing samples")
         self.active = True
 
@@ -116,12 +126,38 @@ class BodyEffectLoop:
             raise ValueError("front range unavailable")
         return float(mean(samples))
 
-    def _effect(self, reply: dict[str, Any]) -> float:
+    def _effect(self, command: dict[str, Any], reply: dict[str, Any]) -> float | None:
         before = reply["before"]
-        if (
-            reply.get("settled") is not True
-            or not before["capture_time"] < reply["capture_time"]
-        ):
+        if not before["capture_time"] < reply["capture_time"]:
+            raise ValueError("movement lacks fresh feedback")
+        if self.setpoints.keys() & command.keys():
+            # A live sample spans just part of a movement. Other axes may
+            # still be moving under an earlier command, even after a stop.
+            elapsed = reply.get("command_elapsed")
+            if (
+                not command.keys() <= self.setpoints.keys()
+                or not isinstance(reply.get("settled"), bool)
+                or isinstance(elapsed, bool)
+                or not isinstance(elapsed, (int, float))
+                or not math.isfinite(elapsed)
+                or elapsed < 0
+            ):
+                raise ValueError("invalid setpoint interval")
+            for sensor, shape in self.feedback_shapes.items():
+                for sample in (before, reply):
+                    values = sample["observation"][sensor]
+                    if (
+                        not isinstance(values, list)
+                        or [len(values)] != shape
+                        or not values
+                        or any(
+                            type(x) not in (float, int) or not math.isfinite(x)
+                            for x in values
+                        )
+                    ):
+                        raise ValueError(f"invalid feedback for {sensor}")
+            return None
+        if reply.get("settled") is not True or not self.front:
             raise ValueError("movement lacks fresh settled feedback")
         return self._range(reply) - self._range(before)
 
@@ -183,35 +219,46 @@ class BodyEffectLoop:
             return None
         return max(supported, key=lambda item: direction * item["effect"])
 
+    def _release(self) -> str | None:
+        self.active = False
+        try:
+            self.body.close()
+        except Exception as exc:
+            logger.exception("Body session cleanup failed")
+            return str(exc)
+        return None
+
     def execute(
         self, command: dict[str, Any], *, decision: dict[str, Any]
     ) -> dict[str, Any]:
         """Commit intent before dispatch and admit the actual observed result."""
         if not self.active:
             raise RuntimeError("body session requires operator recovery")
-        self.memory.ensure_ready()
         request_id = uuid4().hex
-        intent = self._record(
-            ExperienceKind.OUTPUT,
-            "body_action_intent",
-            request_id,
-            {"command": command, "decision": decision},
-            related=tuple(decision.get("events", ())),
-        )
+        try:
+            self.memory.ensure_ready()
+            intent = self._record(
+                ExperienceKind.OUTPUT,
+                "body_action_intent",
+                request_id,
+                {"command": command, "decision": decision},
+                related=tuple(decision.get("events", ())),
+            )
+        except Exception:
+            # The previous setpoint may still be driving the body.
+            self._release()
+            raise
         result: dict[str, Any] = {"command": command}
         try:
             feedback = self.body.execute(command)
             canonical_json(feedback)
             result["feedback"] = feedback
-            result.update(status="observed", effect=self._effect(feedback))
+            result.update(status="observed", effect=self._effect(command, feedback))
         except Exception as exc:
             result.update(status="uncertain", reason=str(exc), effect=None)
-            self.active = False
-            try:
-                self.body.close()
-            except Exception as close_error:
-                result["close_error"] = str(close_error)
-                logger.exception("Body session cleanup failed after uncertain feedback")
+            close_error = self._release()
+            if close_error is not None:
+                result["close_error"] = close_error
         try:
             event_id = self._record(
                 (
@@ -226,10 +273,6 @@ class BodyEffectLoop:
                 cues=action_cue(self.interface, command),
             )
         except Exception:
-            self.active = False
-            try:
-                self.body.close()
-            except Exception:
-                logger.exception("Body session cleanup failed after admission failure")
+            self._release()
             raise
         return {**result, "event_id": event_id}

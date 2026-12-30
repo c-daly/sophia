@@ -1,4 +1,4 @@
-"""Run a bounded range-goal experiment against an operator-provided Talos body.
+"""Run a bounded range-goal or direct-control check on an operator-provided body.
 
 With Sophia's own dependencies installed, set PYTHONPATH to the selected Talos
 checkout's src directory (and Sophia's src if running from a source checkout).
@@ -21,7 +21,7 @@ from uuid import uuid4
 from neo4j import GraphDatabase
 import torch
 
-from sophia.cognition.body_experience import BodyEffectLoop
+from sophia.cognition.body_experience import BodyEffectLoop, action_cue
 from sophia.cognition.experience_service import ExperienceService
 
 START = time.monotonic()
@@ -71,6 +71,50 @@ def baseline(
     return max(estimates, key=lambda item: direction * item["effect"], default=None)
 
 
+def direct_controls(loop: BodyEffectLoop, recall_only: bool) -> None:
+    """Exercise an explicitly supplied sequence. No learned choice is scored."""
+    commands = [
+        {"left_track": [0.04], "right_track": [0.09]},
+        {"right_track": [0.04]},
+        {"camera_pan": [0.24], "camera_tilt": [-0.12]},
+        {"left_track": [0.09]},
+        {"left_track": [0.0], "right_track": [0.0]},
+        {"camera_pan": [0.0], "camera_tilt": [0.0]},
+    ]
+    if any(not command.keys() <= loop.setpoints.keys() for command in commands):
+        raise ValueError("expected independent track and camera setpoints")
+    # Finish all checks before starting a drive lease. The movement run
+    # should spend its time acting and retaining feedback, not probing cues.
+    for command in commands:
+        recalled = []
+        for item in loop.memory.recall(action_cue(loop.interface, command)):
+            event = item.experience
+            content = event.content
+            if (
+                event.role == "body_action_result"
+                and isinstance(content, dict)
+                and content.get("command") == command
+            ):
+                recalled.append({**content, "event_id": event.event_id})
+        if recall_only:
+            if len(recalled) != 1:
+                raise RuntimeError("expected one retained interval per command")
+            report("restored_interval", recalled[0])
+            continue
+        if recalled:
+            raise RuntimeError("use a fresh life for the direct-control check")
+    if recall_only:
+        return
+    for command in commands:
+        result = loop.execute(command, decision={"exploration": True})
+        report("interval", result)
+        if result["status"] != "observed" or result["effect"] is not None:
+            raise RuntimeError(
+                "expected live feedback without a settled range estimate"
+            )
+        report("next_observation", loop.body.observe())
+
+
 async def run(args: argparse.Namespace) -> None:
     from talos.embodiment.bounded_session import BoundedBodySession
 
@@ -83,9 +127,12 @@ async def run(args: argparse.Namespace) -> None:
         try:
             body = BoundedBodySession(args.host, args.port)
             loop = BodyEffectLoop(memory.coordinator, body)
-            options = candidates(body.describe())
             report("interface", body.describe())
             report("initial_observation", body.observe())
+            if args.direct:
+                direct_controls(loop, args.recall_only)
+                return
+            options = candidates(body.describe())
             if args.recall_only:
                 report(
                     "restored_predictions", [loop.predict(option) for option in options]
@@ -158,4 +205,9 @@ if __name__ == "__main__":
     parser.add_argument("--database", default="neo4j")
     parser.add_argument("--life-id", default="body-" + uuid4().hex)
     parser.add_argument("--recall-only", action="store_true")
+    parser.add_argument(
+        "--direct",
+        action="store_true",
+        help="exercise held track speeds, live camera changes and braking in simulation",
+    )
     asyncio.run(run(parser.parse_args()))
