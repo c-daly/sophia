@@ -66,6 +66,13 @@ def _is_reference(key: str) -> bool:
 def _detached(key: str, parent: dict[str, JsonValue]) -> bool:
     if _is_reference(key):
         return True
+    # The two-source provider record carries independent cache generations.
+    # Earlier graph-only records must reconstruct their original material.
+    if (
+        key in {"context_generation", "am_context_generation"}
+        and "am_context_read_status" in parent
+    ):
+        return True
     # Edge endpoints are storage references. Preserve ordinary uses of "source".
     if key in ("source", "target") and "relation" in parent and "target" in parent:
         return True

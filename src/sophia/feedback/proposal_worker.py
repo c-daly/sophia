@@ -110,7 +110,7 @@ class ProposalWorker:
             event_id = _identifier(delivery.event_id)
             conversation_id = _identifier(delivery.conversation_id)
             request_id = _identifier(delivery.request_id)
-            # Inspection links are candidates for reflection, separate from answer context.
+            # Candidate links survive independently of which quotes reach a reply.
             references = []
             if event_id:
                 references.append(
@@ -149,7 +149,11 @@ class ProposalWorker:
                     source=_identifier(delivery.source),
                     role=_identifier(delivery.role),
                     payload_kind=delivery.experience_kind,
-                    context_generation=delivery.generation,
+                    context_generation=(
+                        outcome.recollection["generation"]
+                        if outcome.recollection is not None
+                        else delivery.generation
+                    ),
                 ),
                 availability=(
                     "available"
@@ -436,28 +440,37 @@ class ProposalWorker:
             (claimed_at - outcome.delivery.created_at).total_seconds() * 1000,
         )
         self.coordinator.ensure_ready()
-        if outcome.context is not None:
+        if outcome.context is not None or outcome.recollection is not None:
             with tracer.start_as_current_span(
                 "sophia.delivery.publish_context",
                 record_exception=False,
                 set_status_on_exception=False,
             ) as span:
                 try:
-                    published = self.queue.store_context(
-                        outcome.delivery.conversation_id,
-                        outcome.context,
-                        self.context_ttl,
-                        generation=outcome.delivery.generation,
-                    )
+                    if outcome.recollection is not None:
+                        generation = outcome.recollection["generation"]
+                        published = self.queue.store_recollection(
+                            outcome.receipt.life_id,
+                            outcome.delivery.conversation_id,
+                            outcome.recollection,
+                            self.context_ttl,
+                        )
+                    else:
+                        assert outcome.context is not None
+                        generation = outcome.delivery.generation
+                        published = self.queue.store_context(
+                            outcome.delivery.conversation_id,
+                            outcome.context,
+                            self.context_ttl,
+                            generation=generation,
+                        )
                 except Exception as error:
                     self._observe_context("store_uncertain")
                     span.set_status(StatusCode.ERROR, type(error).__name__)
                     raise
                 span.set_attribute("delivery.context_published", published)
-                if outcome.delivery.generation is not None:
-                    span.set_attribute(
-                        "delivery.generation", outcome.delivery.generation
-                    )
+                if generation is not None:
+                    span.set_attribute("delivery.generation", generation)
             if published:
                 self._observe_context("store_applied_or_idempotent")
             if not published:

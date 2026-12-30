@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from functools import partial
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from logos_events.language import assistant_output_id, user_observation_id
 from neo4j import GraphDatabase
 import pytest
 import torch
@@ -178,11 +179,12 @@ def test_direct_turn_association_precedes_and_survives_graph_processing(
     monkeypatch.setattr(experiences, "associate", record)
 
     def message(token, role, text):
+        origin = user_observation_id if role == "user" else assistant_output_id
         return {
             "version": 1,
             "kind": "experience",
             "id": f"transport-{token}",
-            "event_id": token,
+            "event_id": origin("chat", f"turn-{token}"),
             "conversation_id": "chat",
             "request_id": f"turn-{token}",
             "source": "hermes",
@@ -200,10 +202,15 @@ def test_direct_turn_association_precedes_and_survives_graph_processing(
     try:
         start = intake.process_message(first, defer_graph=True)
         assert not start.associations and start.context is None
+        assert start.recollection["evidence"] == []
         silent = intake.process_message(output, defer_graph=True)
-        assert silent.context is None
+        assert silent.context is None and silent.recollection is None
         result = intake.process_message(later, defer_graph=True)
         assert result.associations == (start.receipt,)
+        (quote,) = result.recollection["evidence"]
+        assert quote["text"] == "Alabaster glows"
+        assert quote["event_id"] == first["event_id"]
+        assert result.recollection["cue_event_id"] == later["event_id"]
         assert seen == [1, 2, 3]
         assert memory.sequence == 3
         assert result.context is None

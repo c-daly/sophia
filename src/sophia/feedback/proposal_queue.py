@@ -93,6 +93,21 @@ for _, key in ipairs(KEYS) do redis.call('PEXPIRE', key, ttl) end
 return 1
 """
 
+# Intake and graph processing can finish turns in different orders. Keep the
+# most recent direct recall independently, including an explicit miss. A retry
+# must neither replace a different result nor renew the original expiry.
+_STORE_RECOLLECTION = """
+local previous = redis.call('GET', KEYS[1])
+if previous then
+    if previous == ARGV[2] then return 1 end
+    local ok, record = pcall(cjson.decode, previous)
+    if ok and type(record) == 'table' and type(record.generation) == 'string'
+            and record.generation >= ARGV[1] then return 0 end
+end
+redis.call('SETEX', KEYS[1], ARGV[3], ARGV[2])
+return 1
+"""
+
 # Processing is newest-left just like pending. Move newest processing items
 # first onto the right of pending so the oldest recovered item is consumed first.
 _RECOVER = """
@@ -165,6 +180,7 @@ class ProposalQueue:
     CONTEXT_PREFIX = "sophia:context:"
     GENERATION_PREFIX = "sophia:context-generation:"
     STAGES_PREFIX = "sophia:context-stages:"
+    RECOLLECTION_PREFIX = "sophia:recollection:"
 
     def __init__(self, redis_config: RedisConfig) -> None:
         self.redis = redis.from_url(redis_config.url)
@@ -274,6 +290,35 @@ class ProposalQueue:
                 ttl,
                 graph,
                 associations,
+            )
+            == 1
+        )
+
+    def store_recollection(
+        self, life_id: str, conversation_id: str, recollection: dict[str, Any], ttl: int
+    ) -> bool:
+        """Publish one expiring AM result without advancing or clearing graph context."""
+        generation = recollection.get("generation")
+        if (
+            not isinstance(generation, str)
+            or not _GENERATION.fullmatch(generation)
+            or not generation.endswith(":00")
+        ):
+            raise ValueError("invalid recollection generation")
+        if type(ttl) is not int or not 1 <= ttl <= 2**31 - 1:
+            raise ValueError("context TTL must be a positive integer")
+        scope = json.dumps([life_id, conversation_id], separators=(",", ":"))
+        payload = json.dumps(
+            recollection, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        return bool(
+            self.redis.eval(
+                _STORE_RECOLLECTION,
+                1,
+                self.RECOLLECTION_PREFIX + scope,
+                generation,
+                payload,
+                ttl,
             )
             == 1
         )
