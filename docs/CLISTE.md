@@ -89,16 +89,33 @@ protects the life from concurrent owners. A retry of an identical event returns
 its existing receipt and a conflicting payload for that event is rejected.
 On restart, the owner restores a checkpoint and replays the ordered remaining
 journal. It validates reconstructed identities and experience times against the
-durable receipts before serving requests. A graceful shutdown publishes a
-checkpoint and releases the writer lease.
-
-Checkpoint housekeeping retains the active verified snapshot and its previous
-verified fallback. Damaged or rejected snapshots are quarantined for inspection.
-The permanent journal and its admission receipts are retained in full.
+durable receipts before serving requests. A graceful shutdown saves any changes
+since the last checkpoint and releases the writer lease.
 
 Lease renewal continues independently during long history restores and other
 memory operations. The `/health` response includes the `experiential_memory`
 dependency so a failed restore or unavailable writer is visible to operators.
+
+### Checkpoint rotation and recovery
+
+Sophia writes a full Associative Memory snapshot in batches of at most 16
+chunks of 256 KiB each. Each batch commits separately. Sophia reads the staged
+bytes back in order, checks their length and SHA-256 digest, and publishes the
+manifest and both recovery pointers in one small transaction. Each step
+checks the writer lease, claim generation, journal watermarks and checkpoint
+pointers. Restore reads the same bounded pages under the life lock.
+
+An interrupted save leaves the last published checkpoint usable. After
+publication, the previous verified snapshot remains available as a fallback.
+Sophia verifies older copies before retiring them and deletes at most 16 chunks
+per transaction. The next save clears any unfinished staging or retirement.
+Quarantined copies, the permanent journal and admission receipts are retained.
+
+Allow disk space for the staged copy alongside both retained copies, the
+journal, transaction logs and any quarantined data. Sophia still holds the full
+serialized snapshot in memory. Saves remain synchronous and their duration
+grows with the amount of data. Changing the interval affects save frequency
+and the length of journal replay after a restart.
 
 ## Conversation evidence
 

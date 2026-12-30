@@ -9,9 +9,7 @@ import os
 from threading import Barrier, Event
 from time import monotonic, sleep
 from types import SimpleNamespace
-from uuid import uuid4
 
-from neo4j import GraphDatabase
 import pytest
 import torch
 
@@ -36,40 +34,6 @@ from sophia.cognition.experience_store import (
 )
 
 pytestmark = pytest.mark.integration
-
-
-@pytest.fixture
-def isolated_life():
-    variables = (
-        "SOPHIA_EXPERIENCE_TEST_URI",
-        "SOPHIA_EXPERIENCE_TEST_USER",
-        "SOPHIA_EXPERIENCE_TEST_PASSWORD",
-        "SOPHIA_EXPERIENCE_TEST_MARKER",
-    )
-    if not all(os.getenv(name) for name in variables):
-        pytest.skip(
-            "explicitly marked disposable Neo4j required for experience store tests"
-        )
-    uri, user, password, marker = (os.environ[name] for name in variables)
-    with GraphDatabase.driver(uri, auth=(user, password)) as driver:
-        with driver.session(database="neo4j") as session:
-            confirmed = session.run(
-                "MATCH (n:SophiaExperienceTestMarker {id:$marker}) RETURN count(n) AS count",
-                marker=marker,
-            ).single(strict=True)
-            assert confirmed["count"] == 1, "disposable database marker is absent"
-        life_id = "sophia-experience-test-" + str(uuid4())
-        try:
-            yield driver, life_id
-        finally:
-            with driver.session(database="neo4j") as session:
-                session.run(
-                    "MATCH (n {life_id:$life_id}) WHERE any(label IN labels(n) WHERE "
-                    "label IN ['SophiaMemoryLife','SophiaExperienceJournal',"
-                    "'SophiaMemoryCheckpoint','SophiaMemoryChunk','SophiaProposalProcessing',"
-                    "'SophiaProposalStep']) DETACH DELETE n",
-                    life_id=life_id,
-                ).consume()
 
 
 def test_graph_correction_is_recalled_after_restart(isolated_life):

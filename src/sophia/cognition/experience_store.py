@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 import hashlib
+from io import BytesIO
 import logging
 from typing import Any, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
@@ -272,14 +273,20 @@ def _checked_manifest(record: Mapping[str, Any], kind: str) -> tuple[int, str, i
 
 
 def write_chunks(
-    tx: ManagedTransaction, life_id: str, record_key: str, kind: str, payload: bytes
+    tx: ManagedTransaction,
+    life_id: str,
+    record_key: str,
+    kind: str,
+    payload: bytes,
+    *,
+    first_position: int = 0,
 ) -> None:
     """Limit every Bolt write to a fixed number of bounded binary chunks."""
     batch_bytes = _CHUNK_BYTES * _CHUNK_BATCH
     for start in range(0, len(payload), batch_bytes):
         parts = [
             {
-                "position": offset // _CHUNK_BYTES,
+                "position": first_position + offset // _CHUNK_BYTES,
                 "data": bytearray(payload[offset : offset + _CHUNK_BYTES]),
             }
             for offset in range(
@@ -304,21 +311,75 @@ def _verified_chunks(
     kind: str,
     manifest: Mapping[str, Any],
 ) -> Iterator[bytes | bytearray]:
-    size, digest, count = _checked_manifest(manifest, kind)
-    result = tx.run(
-        "MATCH (c:SophiaMemoryChunk {life_id:$life_id, record_key:$record_key, kind:$kind}) "
-        "RETURN c.position AS position, c.data AS data ORDER BY c.position",
-        life_id=life_id,
-        record_key=record_key,
-        kind=kind,
+    return _chunk_stream(
+        lambda operation: operation(tx), life_id, record_key, kind, manifest
     )
+
+
+class _RunTransaction(Protocol):
+    def __call__(self, operation: Callable[[ManagedTransaction], _T], /) -> _T: ...
+
+
+def _chunk_stream(
+    run: _RunTransaction,
+    life_id: str,
+    record_key: str,
+    kind: str,
+    manifest: Mapping[str, Any],
+) -> Iterator[bytes | bytearray]:
+    """Bound each result on the server, including restore under the life lock.
+
+    A Bolt fetch size alone does not bound an ORDER BY on binary properties.
+    A range seek on the composite chunk index keeps each page small. Rotation
+    commits pages separately. Restore keeps the existing consistent journal read.
+    """
+    size, digest, count = _checked_manifest(manifest, kind)
+    match = "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:$kind}) "
+    params: dict[str, Any] = {"life": life_id, "key": record_key, "kind": kind}
+
+    def page(tx: ManagedTransaction, start: int) -> list[Mapping[str, Any]]:
+        if count < _CHUNK_BATCH:
+            # The extra row makes an unexpected chunk visible to validation.
+            return list(
+                tx.run(
+                    match
+                    + "WITH c LIMIT $limit RETURN c.position AS position, c.data AS data ORDER BY position",
+                    params,
+                    limit=count + 1,
+                )
+            )
+        if start == 0:
+            # Count every position, including missing, negative or extra keys
+            # outside the ranges below. Never fetch all their payloads here.
+            actual = tx.run(match + "RETURN count(c) AS n", params).single(strict=True)[
+                "n"
+            ]
+            if actual != count:
+                raise CorruptExperienceStore(f"{kind} chunk count mismatch")
+        return list(
+            tx.run(
+                match + "WHERE c.position >= $start AND c.position < $end "
+                "WITH c LIMIT $limit RETURN c.position AS position, c.data AS data ORDER BY position",
+                params,
+                start=start,
+                end=start + _CHUNK_BATCH,
+                limit=_CHUNK_BATCH,
+            )
+        )
+
+    def rows() -> Iterator[Mapping[str, Any]]:
+        for start in range(0, max(count, 1), _CHUNK_BATCH):
+            yield from run(lambda tx: page(tx, start))
+
+    # Hash once per successful page, outside any retryable page transaction.
     checksum = hashlib.sha256()
     length = 0
     observed = 0
-    for chunk in result:
+    for chunk in rows():
         data = chunk["data"]
         if (
-            chunk["position"] != observed
+            type(chunk["position"]) is not int
+            or chunk["position"] != observed
             or observed >= count
             or not isinstance(data, (bytes, bytearray))
             or len(data) != min(_CHUNK_BYTES, size - length)
@@ -340,10 +401,10 @@ def read_chunks(
     manifest: Mapping[str, Any],
 ) -> bytes:
     """Read and verify a life-scoped chunked payload in order."""
-    payload = bytearray()
+    payload = BytesIO()
     for data in _verified_chunks(tx, life_id, record_key, kind, manifest):
-        payload.extend(data)
-    return bytes(payload)
+        payload.write(data)
+    return payload.getvalue()
 
 
 def _journal_key(sequence: int) -> str:
@@ -1333,16 +1394,6 @@ class Neo4jExperienceStore:
             read_chunks(tx, life_id, _checkpoint_key(generation), "payload", state),
         )
 
-    @classmethod
-    def _verify_checkpoint(
-        cls, tx: ManagedTransaction, life_id: str, generation: Any, completed: int
-    ) -> None:
-        _, state = cls._checkpoint_record(tx, life_id, generation, completed)
-        for _ in _verified_chunks(
-            tx, life_id, _checkpoint_key(generation), "payload", state
-        ):
-            pass
-
     @staticmethod
     def _quarantine(
         tx: ManagedTransaction, life_id: str, generation: Any, reason: str
@@ -1388,44 +1439,6 @@ class Neo4jExperienceStore:
             )
             return checkpoint, previous
         return checkpoint, active
-
-    def _prune_checkpoints(
-        self, tx: ManagedTransaction, life_id: str, completed: int, keep: list[str]
-    ) -> None:
-        """Keep the active and prior verified copies, plus damaged evidence.
-
-        Only delete an enumerated, verified checkpoint's own payload chunks. An
-        orphan or a checkpoint failing validation is preserved for inspection.
-        """
-        generations = [
-            record["generation"]
-            for record in tx.run(
-                "MATCH (c:SophiaMemoryCheckpoint {life_id:$life_id}) "
-                "WHERE NOT coalesce(c.quarantined,false) AND NOT c.generation IN $keep "
-                "RETURN c.generation AS generation",
-                life_id=life_id,
-                keep=keep,
-            )
-        ]
-        for generation in generations:
-            try:
-                self._verify_checkpoint(tx, life_id, generation, completed)
-            except CorruptExperienceStore:
-                self._quarantine(tx, life_id, generation, "storage_integrity")
-                logger.warning(
-                    "Preserving unreadable historical checkpoint for life %r", life_id
-                )
-                continue
-            tx.run(
-                "MATCH (c:SophiaMemoryChunk {life_id:$life_id,record_key:$key,kind:'payload'}) DELETE c",
-                life_id=life_id,
-                key=_checkpoint_key(generation),
-            ).consume()
-            tx.run(
-                "MATCH (c:SophiaMemoryCheckpoint {life_id:$life_id,generation:$generation}) DELETE c",
-                life_id=life_id,
-                generation=generation,
-            ).consume()
 
     def load(
         self,
@@ -1532,99 +1545,273 @@ class Neo4jExperienceStore:
             raise ValueError("invalid checkpoint sequence")
         _validate_bytes(checkpoint.payload)
 
-        def run(tx: ManagedTransaction, state: dict[str, Any]) -> None:
-            admitted, completed = self._watermarks(state)
-            if checkpoint.sequence != completed:
-                raise JournalConflictError(
-                    "checkpoint must cover the latest completed sequence"
+        _CheckpointRotation(self, life_id, writer_id, checkpoint.sequence).save(
+            checkpoint
+        )
+
+
+class _CheckpointRotation:
+    """Rotate a full snapshot without keeping its payload in a write transaction.
+
+    Outside the active and fallback pointers, a life can name one unpublished
+    chunk set. Only staging can be published and only retirement permits
+    deletion. A subsequent save finishes interrupted work without sweeping
+    unreferenced chunks or quarantined evidence.
+    """
+
+    _GUARDS = (
+        "admitted_sequence",
+        "completed_sequence",
+        "checkpoint_generation",
+        "previous_checkpoint_generation",
+        "recovery_writer",
+        "recovery_generation",
+        "staging_checkpoint_generation",
+        "retiring_checkpoint_generation",
+    )
+
+    def __init__(
+        self, store: Neo4jExperienceStore, life_id: str, writer_id: str, sequence: int
+    ) -> None:
+        self.store = store
+        self.life = life_id
+        self.writer = writer_id
+        self.tip = store._owned(life_id, writer_id, lambda _tx, state: state)
+        self.admitted, self.completed = store._watermarks(self.tip)
+        if sequence != self.completed:
+            raise JournalConflictError(
+                "checkpoint must cover the latest completed sequence"
+            )
+
+    def _step(self, operation: Callable[[ManagedTransaction], _T]) -> _T:
+        """Take the life lock afresh and pin the original claim and journal tip."""
+
+        def run(tx: ManagedTransaction, state: dict[str, Any]) -> _T:
+            if state["fence"] != self.tip["fence"]:
+                raise OwnershipError("checkpoint writer claim changed")
+            if any(state.get(k) != self.tip.get(k) for k in self._GUARDS):
+                raise JournalConflictError("life changed during checkpoint rotation")
+            return operation(tx)
+
+        return self.store._owned(self.life, self.writer, run)
+
+    def _verify(self, generation: str, manifest: Mapping[str, Any]) -> None:
+        for _ in _chunk_stream(
+            self._step, self.life, _checkpoint_key(generation), "payload", manifest
+        ):
+            pass
+
+    def _verified_manifest(self, generation: str) -> dict[str, Any] | None:
+        try:
+            _, manifest = self._step(
+                lambda tx: self.store._checkpoint_record(
+                    tx, self.life, generation, self.completed
                 )
-            manifest = chunk_manifest(checkpoint.payload, "payload")
-            recovery = state.get("recovery_writer") == writer_id
-            if recovery:
-                previous_generation = state.get("recovery_generation")
-                try:
-                    previous = (
-                        self._read_checkpoint(
-                            tx, life_id, previous_generation, completed
-                        )
-                        if previous_generation is not None
-                        else None
-                    )
-                except CorruptExperienceStore:
-                    # The owner already reconstructed the complete memory. A
-                    # now-damaged recovery base cannot serve as its fallback.
-                    self._quarantine(
-                        tx, life_id, previous_generation, "storage_integrity"
-                    )
-                    self._verify_complete_journal(tx, life_id, admitted, completed)
-                    previous, previous_generation = None, None
-            else:
-                try:
-                    previous, previous_generation = self._verified_checkpoint(
-                        tx, life_id, state, completed
-                    )
-                except CorruptExperienceStore:
-                    # A live owner with a verified complete journal can supply
-                    # a replacement even when no older checkpoint survives.
-                    # The failures above already quarantined damaged copies.
-                    self._verify_complete_journal(tx, life_id, admitted, completed)
-                    previous, previous_generation = None, None
-            if (
-                previous == checkpoint
-                and previous_generation == state.get("checkpoint_generation")
-                and not recovery
-            ):
-                # Retry of an already published, verified active generation.
-                # Retention also applies to an older store on its first retry.
-                generation = previous_generation
-                assert generation is not None
-                prior = state.get("previous_checkpoint_generation")
-                if prior == generation:
-                    prior = None
-                if prior is not None:
-                    try:
-                        self._verify_checkpoint(tx, life_id, prior, completed)
-                    except CorruptExperienceStore:
-                        self._quarantine(tx, life_id, prior, "storage_integrity")
-                        prior = None
-                previous_generation = prior
-            else:
-                # Generation names identify physical snapshots, not just their
-                # content. Exact-byte replay can repair a corrupted snapshot
-                # while retaining its original node and surviving chunks.
-                generation = (
-                    f"{checkpoint.sequence}:{manifest['payload_digest']}:{uuid4().hex}"
+            )
+            self._verify(generation, manifest)
+            return manifest
+        except CorruptExperienceStore:
+            self._step(
+                lambda tx: self.store._quarantine(
+                    tx, self.life, generation, "storage_integrity"
                 )
-                tx.run(
-                    "CREATE (c:SophiaMemoryCheckpoint "
-                    "{life_id:$life_id,generation:$generation,sequence:$sequence}) SET c += $manifest",
-                    life_id=life_id,
-                    generation=generation,
-                    sequence=checkpoint.sequence,
-                    manifest=manifest,
+            )
+            logger.warning("Preserving unreadable checkpoint for life %r", self.life)
+            return None
+
+    def _discard_work(self) -> None:
+        staging = self.tip.get("staging_checkpoint_generation")
+        retiring = self.tip.get("retiring_checkpoint_generation")
+        if staging is not None and retiring is not None:
+            raise CorruptExperienceStore("conflicting checkpoint work pointers")
+        generation = staging if staging is not None else retiring
+        if generation is None:
+            return
+        if (
+            not isinstance(generation, str)
+            or not generation
+            or generation
+            in (
+                self.tip.get("checkpoint_generation"),
+                self.tip.get("previous_checkpoint_generation"),
+                self.tip.get("recovery_generation"),
+            )
+        ):
+            raise CorruptExperienceStore("invalid checkpoint cleanup pointer")
+
+        if staging is not None:
+            # Revoke publication before the first delete, even if a retry
+            # starts under the same claim just after the last verification.
+            self._step(
+                lambda tx: tx.run(
+                    "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+                    "SET l.retiring_checkpoint_generation=l.staging_checkpoint_generation "
+                    "REMOVE l.staging_checkpoint_generation",
+                    life=self.life,
                 ).consume()
-                write_chunks(
+            )
+            self.tip["retiring_checkpoint_generation"] = self.tip.pop(
+                "staging_checkpoint_generation"
+            )
+
+        def discard(tx: ManagedTransaction) -> bool:
+            if (
+                tx.run(
+                    "MATCH (c:SophiaMemoryCheckpoint {life_id:$life,generation:$generation}) "
+                    "RETURN c.generation",
+                    life=self.life,
+                    generation=generation,
+                ).single()
+                is not None
+            ):
+                raise CorruptExperienceStore(
+                    "cannot discard a checkpoint with a manifest"
+                )
+            removed = tx.run(
+                "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:'payload'}) "
+                "WHERE c.position IS NOT NULL WITH c LIMIT $limit DELETE c RETURN count(*) AS n",
+                life=self.life,
+                key=_checkpoint_key(generation),
+                limit=_CHUNK_BATCH,
+            ).single(strict=True)["n"]
+            if removed == _CHUNK_BATCH:
+                return False
+            tx.run(
+                "MATCH (l:SophiaMemoryLife {life_id:$life}) REMOVE l.retiring_checkpoint_generation",
+                life=self.life,
+            ).consume()
+            return True
+
+        while not self._step(discard):
+            pass
+        self.tip.pop("retiring_checkpoint_generation")
+
+    def _prune(self) -> None:
+        keep = [self.tip["checkpoint_generation"]]
+        if self.tip.get("previous_checkpoint_generation") is not None:
+            keep.append(self.tip["previous_checkpoint_generation"])
+        generations = self._step(
+            lambda tx: [
+                record["generation"]
+                for record in tx.run(
+                    "MATCH (c:SophiaMemoryCheckpoint {life_id:$life}) "
+                    "WHERE NOT coalesce(c.quarantined,false) AND NOT c.generation IN $keep "
+                    "RETURN c.generation AS generation",
+                    life=self.life,
+                    keep=keep,
+                )
+            ]
+        )
+        for generation in generations:
+            if self._verified_manifest(generation) is None:
+                continue
+            # Remove the verified manifest and record the deletion intent together.
+            # A restart never mistakes a partially deleted copy for damaged evidence.
+            self._step(
+                lambda tx: tx.run(
+                    "MATCH (l:SophiaMemoryLife {life_id:$life}), "
+                    "(c:SophiaMemoryCheckpoint {life_id:$life,generation:$generation}) "
+                    "WHERE NOT coalesce(c.quarantined,false) "
+                    "SET l.retiring_checkpoint_generation=$generation DELETE c RETURN l.life_id",
+                    life=self.life,
+                    generation=generation,
+                ).single(strict=True)
+            )
+            self.tip["retiring_checkpoint_generation"] = generation
+            self._discard_work()
+
+    def _stage(self, generation: str, payload: bytes) -> None:
+        self._step(
+            lambda tx: tx.run(
+                "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+                "SET l.staging_checkpoint_generation=$generation",
+                life=self.life,
+                generation=generation,
+            ).consume()
+        )
+        self.tip["staging_checkpoint_generation"] = generation
+        batch_bytes = _CHUNK_BYTES * _CHUNK_BATCH
+        for offset in range(0, len(payload), batch_bytes):
+            self._step(
+                lambda tx: write_chunks(
                     tx,
-                    life_id,
+                    self.life,
                     _checkpoint_key(generation),
                     "payload",
-                    checkpoint.payload,
+                    payload[offset : offset + batch_bytes],
+                    first_position=offset // _CHUNK_BYTES,
                 )
-            if self._read_checkpoint(tx, life_id, generation, completed) != checkpoint:
-                raise CorruptExperienceStore("checkpoint staging verification failed")
-            # Publish only after the staged data verifies. All chunks and the
-            # pointer update share this transaction, so interrupted writes roll back.
-            tx.run(
-                "MATCH (l:SophiaMemoryLife {life_id:$life_id}) "
-                "SET l.checkpoint_generation=$generation, l.previous_checkpoint_generation=$previous "
-                "REMOVE l.recovery_writer, l.recovery_generation",
-                life_id=life_id,
-                generation=generation,
-                previous=previous_generation,
-            ).consume()
-            keep = [generation]
-            if previous_generation is not None:
-                keep.append(previous_generation)
-            self._prune_checkpoints(tx, life_id, completed, keep)
+            )
 
-        self._owned(life_id, writer_id, run)
+    def _publish(
+        self, generation: str, previous: str | None, manifest: Mapping[str, Any] | None
+    ) -> None:
+        def switch(tx: ManagedTransaction) -> dict[str, Any]:
+            if manifest is not None:
+                tx.run(
+                    "CREATE (c:SophiaMemoryCheckpoint "
+                    "{life_id:$life,generation:$generation,sequence:$sequence}) SET c += $manifest",
+                    life=self.life,
+                    generation=generation,
+                    sequence=self.completed,
+                    manifest=manifest,
+                ).consume()
+            record = tx.run(
+                "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+                "SET l.checkpoint_generation=$generation, l.previous_checkpoint_generation=$previous "
+                "REMOVE l.recovery_writer, l.recovery_generation, l.staging_checkpoint_generation "
+                "RETURN properties(l) AS state",
+                life=self.life,
+                generation=generation,
+                previous=previous,
+            ).single(strict=True)
+            return cast(dict[str, Any], record["state"])
+
+        self.tip = self._step(switch)
+
+    def save(self, checkpoint: Checkpoint) -> None:
+        self._discard_work()
+        manifest = chunk_manifest(checkpoint.payload, "payload")
+        active = self.tip.get("checkpoint_generation")
+        prior = self.tip.get("previous_checkpoint_generation")
+        recovery = self.tip.get("recovery_writer") == self.writer
+        # A format-level rejection may have selected a different base, including
+        # genesis. Never promote a rejected generation back to the fallback.
+        base = self.tip.get("recovery_generation") if recovery else active
+        current = self._verified_manifest(base) if base is not None else None
+        if (
+            not recovery
+            and active is not None
+            and current is not None
+            and current["sequence"] == checkpoint.sequence
+            and current["payload_digest"] == manifest["payload_digest"]
+        ):
+            if prior == active or (
+                prior is not None and self._verified_manifest(prior) is None
+            ):
+                prior = None
+            self._publish(active, prior, None)
+        else:
+            if (
+                current is None
+                and not recovery
+                and prior is not None
+                and prior != active
+            ):
+                base = prior
+                current = self._verified_manifest(base)
+            if base is not None and current is None:
+                self._step(
+                    lambda tx: self.store._verify_complete_journal(
+                        tx, self.life, self.admitted, self.completed
+                    )
+                )
+                base = None
+            # Physical copies are unique, including exact-byte repairs.
+            generation = (
+                f"{checkpoint.sequence}:{manifest['payload_digest']}:{uuid4().hex}"
+            )
+            self._stage(generation, checkpoint.payload)
+            self._verify(generation, manifest)
+            self._publish(generation, base, manifest)
+        self._prune()
