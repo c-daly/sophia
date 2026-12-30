@@ -709,6 +709,7 @@ async def _service_lifespan(
         resources.push_async_callback(graph.close)
 
     if experience_service is not None and _hcg_client is not None:
+        from sophia.api.conversations import TranscriptReads
         from sophia.cognition.conversation_transcript import ConversationTranscript
         from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
         from sophia.ingestion.association_delivery import AssociationDelivery
@@ -734,9 +735,12 @@ async def _service_lifespan(
             max_connection_pool_size=4,
         )
         resources.callback(replay_driver.close)
-        app.state.conversation_transcript = ConversationTranscript(
-            experiences, Neo4jExperienceStore(replay_driver, _hcg_client.database)
+        app.state.conversation_transcript = TranscriptReads(
+            ConversationTranscript(
+                experiences, Neo4jExperienceStore(replay_driver, _hcg_client.database)
+            )
         )
+        resources.push_async_callback(app.state.conversation_transcript.close)
         binding_registry = Neo4jGraphBindingRegistry(
             _hcg_client,
             experiences.life_id,
@@ -926,6 +930,10 @@ async def _service_lifespan(
         except asyncio.CancelledError:
             pass
         logger.info("Maintenance scheduler stopped")
+    if app.state.conversation_transcript is not None:
+        # A disconnected HTTP client can leave a worker decoding a receipt.
+        # Join it before releasing the owner, as well as on exceptional exit.
+        await app.state.conversation_transcript.close()
     if experience_service is not None:
         try:
             await experience_service.close()
