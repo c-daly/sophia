@@ -45,6 +45,8 @@ def delivery_queue():
         queue.CONTEXT_PREFIX + conversation,
         queue.GENERATION_PREFIX + conversation,
         queue.STAGES_PREFIX + conversation,
+        queue.RECOLLECTION_PREFIX
+        + json.dumps(["life", conversation], separators=(",", ":")),
     )
     client.delete(*keys)
     try:
@@ -170,6 +172,40 @@ def test_dead_letter_is_lossless_and_failure_leaves_processing_claim(delivery_qu
 def generation(timestamp: int, request: str, stage: int) -> str:
     token = hashlib.sha256(request.encode()).hexdigest()
     return f"{timestamp:020d}:{token}:{stage:02d}"
+
+
+def test_direct_recall_is_independent_of_graph_order_and_retry(delivery_queue):
+    queue, _, conversation = delivery_queue
+    key = queue.RECOLLECTION_PREFIX + json.dumps(
+        ["life", conversation], separators=(",", ":")
+    )
+    first = {"generation": generation(1, "first", 0), "evidence": [{"text": "one"}]}
+    assert queue.store_recollection("life", conversation, first, 120)
+    assert queue.get_context(conversation) == []
+    assert queue.redis.get(queue.GENERATION_PREFIX + conversation) is None
+    remaining = queue.redis.pttl(key)
+    assert 0 < remaining <= 120_000
+    assert queue.store_recollection("life", conversation, first, 3600)
+    assert not queue.store_recollection(
+        "life", conversation, {**first, "evidence": []}, 3600
+    )
+    assert 0 < queue.redis.pttl(key) <= remaining
+    assert queue.store_context(
+        conversation, [{"name": "graph"}], generation=generation(1, "first", 1)
+    )
+    assert json.loads(queue.redis.get(key)) == first
+
+    second = {"generation": generation(2, "second", 0), "evidence": []}
+    with ThreadPoolExecutor(2) as pool:
+        late = pool.submit(queue.store_recollection, "life", conversation, first, 120)
+        miss = pool.submit(queue.store_recollection, "life", conversation, second, 120)
+        assert miss.result()
+        late.result()
+    assert not queue.store_recollection("life", conversation, first, 120)
+    assert json.loads(queue.redis.get(key)) == second
+    assert queue.get_context(conversation) == [{"name": "graph"}]
+    assert queue.store_context(conversation, [], generation=generation(2, "second", 0))
+    assert json.loads(queue.redis.get(key)) == second
 
 
 def test_context_order_generation_retry_empty_completion_and_ttl(delivery_queue):

@@ -127,6 +127,24 @@ and the length of journal replay after a restart.
 
 ## Conversation evidence
 
+### Recall from speech
+
+When Sophia admits an utterance, AM looks for related earlier experiences.
+For a user message from Hermes, Sophia can pass along up to three excerpts
+from the same conversation, in the order returned by AM. Each excerpt
+identifies the original speaker, time and any truncation at 1,024 characters.
+Earlier replies can be recalled too. A quote records what was said and may
+be mistaken or superseded.
+
+Sophia publishes this result during intake, independently of graph work.
+Hermes can use it on a later request. A completed search without quotes
+replaces the earlier result. The Redis entry expires, while the original
+utterances remain in the journal. The provider record links the cue and
+quoted experiences for inspection. A later recollection cannot explain a
+reply that was already sent.
+
+### Recall from graph annotations
+
 Sophia consults Associative Memory (AM) for earlier occurrences sharing
 the complete set of grounded graph cues. Only earlier graph annotations
 from another request in the same conversation can support a shared mention.

@@ -209,6 +209,47 @@ def test_bulk_graph_caps_lists_preserves_receipt_and_full_event_detail():
     assert len(full.references) == 141
 
 
+def test_direct_speech_links_the_cue_and_support_without_a_graph_query():
+    context = committed(
+        "context",
+        3,
+        "system",
+        {
+            "payload": {
+                "provider_request_prepared": True,
+                "context_status": "hit",
+                "context": [
+                    {
+                        "kind": "association",
+                        "association": {
+                            "relation": "recollection",
+                            "cue_event_id": "question",
+                            "evidence": [
+                                {"event_id": "earlier", "text": "private quotation"}
+                            ],
+                        },
+                    }
+                ],
+            }
+        },
+        kind=ExperienceKind.CONTEXT,
+        source="hermes",
+    )
+    store = Mock()
+    store.inspect_page.return_value = JournalReadPage((context,), 3, None)
+    (record,) = (
+        CognitiveInspector(store, None)
+        .interactions("life", "chat", "turn", None, 50)
+        .records
+    )
+    assert [(ref.relation, ref.id) for ref in record.detail.association_references] == [
+        ("cached_cue", "question"),
+        ("cached_support", "earlier"),
+    ]
+    assert "private quotation" not in record.model_dump_json()
+    store.inspect_entry.assert_not_called()
+
+
 def test_bulk_graph_oversized_string_keeps_actual_receipt_only():
     entry = committed(
         "graph",

@@ -1192,6 +1192,13 @@ class CognitiveInspector:
                 continue
             association = item.get("association")
             if isinstance(association, dict):
+                if association.get("relation") == "recollection":
+                    reference(
+                        associations,
+                        "experience",
+                        association.get("cue_event_id"),
+                        "cached_cue",
+                    )
                 proposal_id = association.get("query_event_id")
                 reference(
                     associations,

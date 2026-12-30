@@ -34,6 +34,7 @@ def parts():
             created_at=datetime.now(UTC),
         ),
         context=[{"node_uuid": "node"}],
+        recollection=None,
     )
     worker = ProposalWorker(queue, coordinator, error_backoff=0.001)
     worker._running = True
@@ -56,6 +57,25 @@ async def test_raw_experience_acknowledged_without_context_publication(parts):
     coordinator.process_message.return_value.context = None
     await worker._process_one()
     coordinator.process_message.assert_called_once_with(MESSAGE)
+    queue.store_context.assert_not_called()
+    queue.ack.assert_called_once_with(CLAIM)
+
+
+@pytest.mark.asyncio
+async def test_uncertain_recollection_write_retries_before_ack_without_graph(parts):
+    worker, queue, coordinator = parts
+    outcome = coordinator.process_message.return_value
+    outcome.context = None
+    outcome.receipt = SimpleNamespace(life_id="life")
+    outcome.recollection = {"generation": GENERATION, "evidence": []}
+    queue.store_recollection.side_effect = [ConnectionError("uncertain"), True]
+    await worker._process_one()
+    queue.ack.assert_not_called()
+    await worker._process_one()
+    assert (
+        queue.store_recollection.call_args_list
+        == [call("life", "conversation", outcome.recollection, 3600)] * 2
+    )
     queue.store_context.assert_not_called()
     queue.ack.assert_called_once_with(CLAIM)
 

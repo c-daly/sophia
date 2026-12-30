@@ -12,7 +12,11 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Callable, Literal
 from uuid import uuid4
 
-from logos_events.language import assistant_output_id, user_observation_id
+from logos_events.language import (
+    assistant_output_id,
+    user_generation,
+    user_observation_id,
+)
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -57,6 +61,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 GENERATION_PATTERN = r"^[0-9]{20}:[0-9a-f]{64}:[0-9]{2}$"
+MAX_RECOLLECTIONS = 3
+MAX_QUOTE_CHARS = 1024
 # Milvus stores FLOAT_VECTOR values. Reject values that cannot reach its
 # numeric representation before journaling an unprocessable proposal.
 _FLOAT32_MAX = 3.4028234663852886e38
@@ -358,8 +364,9 @@ class DeliveryOutcome:
     graph_result: dict[str, Any] | None = None
     language_decision: LanguageDecisionPublication | None = None
     followup_communication: FollowupSelectionResult | None = None
-    # Internal candidates only. A shared cue does not establish a graph fact.
+    # Keep the original candidates for inspection even when nothing is quotable.
     associations: tuple[AdmissionReceipt, ...] = ()
+    recollection: dict[str, Any] | None = None
 
 
 class ConversationDeliveryCoordinator:
@@ -395,6 +402,68 @@ class ConversationDeliveryCoordinator:
             raise ConflictingDelivery(
                 "conflicting logical experience identity"
             ) from error
+
+    def _recollection(
+        self,
+        observation: Experience,
+        receipt: AdmissionReceipt,
+        associations: tuple[AdmissionReceipt, ...],
+    ) -> dict[str, Any] | None:
+        """Quote earlier speech in AM order, independently of proposal processing."""
+        try:
+            generation = user_generation(
+                observation.conversation_id,
+                observation.request_id,
+                observation.occurred_at,
+            )
+        except (OverflowError, ValueError):
+            # A historical occurrence outside the generation clock stays in AM.
+            return None
+        evidence = []
+        for prior in associations[:MAX_RECOLLECTIONS]:
+            if (
+                prior.life_id != receipt.life_id
+                or prior.sequence >= receipt.sequence
+                or prior.occurred_at > observation.occurred_at
+            ):
+                continue
+            earlier = self._experiences.readback(prior).experience
+            text = earlier.utterance()
+            if (
+                not text
+                or not text[:MAX_QUOTE_CHARS].strip()
+                or earlier.source != "hermes"
+                or earlier.conversation_id != observation.conversation_id
+                or earlier.request_id == observation.request_id
+            ):
+                continue
+            origin = (
+                user_observation_id if earlier.role == "user" else assistant_output_id
+            )
+            if earlier.event_id != origin(earlier.conversation_id, earlier.request_id):
+                continue
+            evidence.append(
+                {
+                    "event_id": earlier.event_id,
+                    "sequence": prior.sequence,
+                    "occurred_at": earlier.occurred_at.isoformat(),
+                    "source": earlier.source,
+                    "role": earlier.role,
+                    "text": text[:MAX_QUOTE_CHARS],
+                    "truncated": len(text) > MAX_QUOTE_CHARS,
+                }
+            )
+        # The observation occurred at Hermes' turn start, before either proposal.
+        # An empty result supersedes stale quotes too.
+        return {
+            "relation": "recollection",
+            "evidence_status": "unverified",
+            "cue_event_id": observation.event_id,
+            "request_id": observation.request_id,
+            "occurred_at": observation.occurred_at.isoformat(),
+            "generation": generation,
+            "evidence": evidence,
+        }
 
     def process_message(
         self, message: dict[str, Any], *, defer_graph: bool = False
@@ -433,11 +502,12 @@ class ConversationDeliveryCoordinator:
             )
             receipt = self._admit(experience)
             if delivery.kind == "experience":
+                is_speech = experience.utterance() is not None
                 associations = (
                     self._experiences.associate(
                         receipt, conversation_id=delivery.conversation_id
                     )
-                    if experience.utterance() is not None
+                    if is_speech
                     else ()
                 )
                 # A failed extraction has no new graph result; its known outcome
@@ -492,6 +562,11 @@ class ConversationDeliveryCoordinator:
                     language_decision=publication,
                     followup_communication=followup,
                     associations=associations,
+                    recollection=(
+                        self._recollection(experience, receipt, associations)
+                        if raw_origin and is_speech
+                        else None
+                    ),
                 )
             if defer_graph:
                 return DeliveryOutcome(delivery, receipt)
