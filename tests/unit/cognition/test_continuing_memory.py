@@ -744,6 +744,46 @@ def test_encoded_material_rejects_mismatched_payload_and_invalid_vectors():
         encoder.encode(experience("1"), torch.ones(1, 2048))
 
 
+def test_admission_decodes_once_and_rechecks_each_journal_load(monkeypatch):
+    reads = []
+
+    def count_read(rows):
+        reads.append(len(rows))
+        return read_utf8(rows)
+
+    monkeypatch.setattr("sophia.cognition.experience.read_utf8", count_read)
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    try:
+        event = experience("1", "first reading")
+        receipt = coordinator(memory).admit(event)
+        assert len(reads) == 1
+        payload = journal.entries[0].payload
+        for expected in (2, 3):
+            restored = EncodedExperience.from_bytes(payload)
+            assert restored.verified_provenance() == receipt.provenance
+            assert restored.to_bytes() == payload
+            assert len(reads) == expected
+
+        other, _ = experience("2", "different reading").split_material()
+        changed = vector_bytes(utf8_vectors(other))
+        with pytest.raises(ValueError, match="does not recover"):
+            replace(restored, material=changed).validate()
+    finally:
+        memory.close()
+
+
+def test_mutable_material_cannot_reuse_a_previous_decode():
+    encoded = ExperienceEncoder().encode(experience("1", "first reading"))
+    material = bytearray(encoded.material)
+    record = replace(encoded, material=material)
+    record.validate()
+    other, _ = experience("2", "different reading").split_material()
+    material[:] = vector_bytes(utf8_vectors(other))
+    with pytest.raises(ValueError, match="does not recover"):
+        record.validate()
+
+
 @pytest.mark.asyncio
 async def test_service_reuses_life_across_lifespans(monkeypatch):
     store = JournalDouble()
