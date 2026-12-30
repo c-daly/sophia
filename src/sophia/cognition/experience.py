@@ -274,7 +274,8 @@ class EncodedExperience:
         Each journal load or dataclass replacement creates a fresh record.
         The cached value lives only on this instance. Journal serialization is unchanged.
         """
-        return read_utf8(vector_rows(self.material))
+        text: str = read_utf8(vector_rows(self.material))
+        return text
 
     def verified_provenance(self) -> str | None:
         """Recover the exact original split for receipt reconstruction."""
