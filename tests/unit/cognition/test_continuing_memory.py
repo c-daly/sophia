@@ -242,6 +242,118 @@ def test_body_policy_uses_observed_consequences_and_rejects_uncertain_feedback()
         memory.close()
 
 
+class SetpointBody(BodyDouble):
+    """Continuous feedback with a deliberately unrelated range change."""
+
+    def describe(self):
+        manifest = super().describe()
+        manifest["sensors"].append({"name": "position", "shape": [2]})
+        manifest["sensors"].append({"name": "velocity", "shape": [1]})
+        manifest["actuators"] = [
+            {"name": "first", "control": "setpoint", "feedback": "position"},
+            {"name": "second", "control": "setpoint", "feedback": "velocity"},
+        ]
+        return manifest
+
+    def execute(self, command):
+        reply = super().execute(command)
+        reply["command_elapsed"] = 0.2
+        reply["before"]["observation"]["velocity"] = [0.5]
+        reply["observation"]["velocity"] = [0.3]
+        reply["before"]["observation"]["position"] = [0.1, -0.2]
+        reply["observation"]["position"] = [0.2, -0.4]
+        return reply
+
+
+def test_setpoint_feedback_retains_motion_without_learning_a_settled_range_effect():
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    body = SetpointBody(journal)
+    body.settled = False
+    loop = BodyEffectLoop(coordinator(memory), body)
+    try:
+        command = {"first": [0.3], "second": [-0.4]}
+        moving = loop.execute(command, decision={})
+        assert moving["status"] == "observed" and moving["effect"] is None
+        body.settled = True
+        partial = loop.execute({"second": [0.0]}, decision={})
+        assert partial["status"] == "observed" and partial["effect"] is None
+        assert loop.active and not body.closed
+        assert body.commands == [command, {"second": [0.0]}]
+        assert loop.predict(command) == {"events": [], "effect": None}
+        assert loop.choose([{"second": [0.0]}], 1) is None
+    finally:
+        memory.close()
+
+    recovered = ContinuingMemory(journal, "test-life")
+    try:
+        service = coordinator(recovered)
+        hits = service.recall(action_cue(loop.interface, command))
+        event = next(
+            x.experience for x in hits if x.experience.event_id == moving["event_id"]
+        )
+        assert event.kind == ExperienceKind.OBSERVATION
+        assert event.related_event_ids == (journal.entries[0].event_id,)
+        assert event.content["feedback"]["observation"]["position"] == [0.2, -0.4]
+        assert event.content["feedback"]["settled"] is False
+        assert len(body.commands) == 2
+    finally:
+        recovered.close()
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "other_axis", "shape", "bool", "stale", "timing", "settled"]
+)
+def test_setpoint_missing_or_invalid_measurement_interrupts_the_session(fault):
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    body = SetpointBody(journal)
+    dispatch = body.execute
+
+    def damaged(command):
+        reply = dispatch(command)
+        if fault == "missing":
+            del reply["observation"]["position"]
+        elif fault == "other_axis":
+            del reply["observation"]["velocity"]
+        elif fault == "timing":
+            reply["command_elapsed"] = -0.2
+        elif fault == "settled":
+            del reply["settled"]
+        elif fault == "shape":
+            reply["before"]["observation"]["position"] = [0.1]
+        elif fault == "bool":
+            reply["observation"]["position"][0] = True
+        else:
+            reply["capture_time"] = reply["before"]["capture_time"]
+        return reply
+
+    body.execute = damaged
+    loop = BodyEffectLoop(coordinator(memory), body)
+    try:
+        event = loop.execute({"first": [0.5]}, decision={})
+        assert event["status"] == "uncertain" and event["effect"] is None
+        assert body.closed and not loop.active
+    finally:
+        memory.close()
+
+
+def test_setpoint_admission_failure_releases_previous_movement():
+    journal = JournalDouble()
+    memory = ContinuingMemory(journal, "test-life")
+    body = SetpointBody(journal)
+    loop = BodyEffectLoop(coordinator(memory), body)
+    try:
+        loop.execute({"first": [0.1]}, decision={})
+        journal.fail = "after_append"
+        with pytest.raises(ConnectionError):
+            loop.execute({"second": [-0.1]}, decision={})
+        assert body.closed and not loop.active
+        assert body.commands == [{"first": [0.1]}]
+    finally:
+        memory.close()
+
+
 def test_old_action_outcomes_remain_available_after_upgrade():
     import hashlib
     import math
