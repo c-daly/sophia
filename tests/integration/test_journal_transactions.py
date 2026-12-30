@@ -1,5 +1,7 @@
 """Journal visibility and crash recovery across real Neo4j commits."""
 
+from uuid import uuid4
+
 import pytest
 
 from sophia.cognition import experience_store
@@ -153,6 +155,59 @@ def test_stale_writer_cannot_publish_over_replacement(journal, monkeypatch, take
     assert successor.load(life, "owner").entries == (
         JournalEntry(1, "other", b"replacement", None),
     )
+
+
+def test_reacquiring_same_writer_id_does_not_resume_old_attempt(journal, monkeypatch):
+    _, life, store = journal
+
+    def reclaim(count, visible):
+        if count == 2 and not visible:
+            # Leave the token and watermarks untouched. Only the claim changes.
+            store.release(life, "owner")
+            store.claim(life, "owner")
+
+    with monkeypatch.context() as patch:
+        _observe(patch, journal, "payload", reclaim)
+        with pytest.raises(OwnershipError, match="claim changed"):
+            store.append(life, "owner", "event", LARGE)
+    assert store.inspect_entry(life, "event") is None
+    store.append(life, "owner", "event", LARGE)
+    assert store.load(life, "owner").entries == (JournalEntry(1, "event", LARGE, None),)
+
+
+def test_receipt_cannot_replace_a_payload_reservation(journal):
+    driver, life, store = journal
+    original = store.append(life, "owner", "event", LARGE)
+    with driver.session(database="neo4j") as session:
+        session.run(
+            "MATCH (l:SophiaMemoryLife {life_id:$life}) SET l.staging_journal=$token",
+            life=life,
+            token=f"1:payload:{uuid4().hex}",
+        ).consume()
+    with pytest.raises(CorruptExperienceStore, match="staging disagrees"):
+        store.complete(life, "owner", 1, b"receipt")
+    assert store.load(life, "owner").entries == (original,)
+
+
+def test_rewound_watermark_cannot_discard_a_published_payload(journal):
+    driver, life, store = journal
+    original = store.append(life, "owner", "event", LARGE)
+    with driver.session(database="neo4j") as session:
+        session.run(
+            "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+            "SET l.admitted_sequence=0, l.staging_journal=$token",
+            life=life,
+            token=f"1:payload:{uuid4().hex}",
+        ).consume()
+        with pytest.raises(CorruptExperienceStore, match="already published"):
+            store.append(life, "owner", "other", b"replacement")
+        # Repair only the injected metadata to verify the original chunks.
+        session.run(
+            "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+            "SET l.admitted_sequence=1 REMOVE l.staging_journal",
+            life=life,
+        ).consume()
+    assert store.load(life, "owner").entries == (original,)
 
 
 def test_corrupted_staging_cannot_publish(journal, monkeypatch):
