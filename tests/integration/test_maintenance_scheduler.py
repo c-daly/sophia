@@ -25,6 +25,7 @@ import redis as redis_lib
 from logos_config import RedisConfig
 from logos_events import EventBus
 
+from sophia.ingestion.graph_startup import GraphServices, GraphStartup
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.job_queue import MaintenanceQueue, PRIORITY_ORDER
 from sophia.maintenance.scheduler import MaintenanceScheduler
@@ -334,6 +335,84 @@ class TestMaintenanceSchedulerIntegration:
         assert job3.priority == "low"
 
         assert queue.pending_count() == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("restart", [False, True])
+    async def test_graph_wait_survives_shutdown_without_spending_retries(
+        self, restart: bool
+    ) -> None:
+        release = threading.Event()
+        client = MagicMock()
+
+        def initialize():
+            assert release.wait(12)
+            return GraphServices(client, MagicMock())
+
+        graph = GraphStartup(initialize)
+        done = asyncio.Event()
+        corrected = asyncio.Event()
+        completed: list[str] = []
+
+        async def vector_work(case: str) -> None:
+            assert graph.require().milvus is client
+            completed.append(case)
+            if len(completed) == 2:
+                done.set()
+
+        async def correction() -> None:
+            corrected.set()
+
+        def consumer():
+            queue = MaintenanceQueue(
+                self.redis, graph_ready=lambda: graph.phase == "ready"
+            )
+            scheduler = MaintenanceScheduler(
+                queue,
+                self._make_mock_event_bus(),
+                MaintenanceConfig(
+                    periodic_enabled=False, rollup_enabled=False, max_concurrent_jobs=1
+                ),
+                {"vector": vector_work, "correction": correction},
+            )
+            return queue, scheduler
+
+        queue, scheduler = consumer()
+        older = queue.enqueue("vector", "low", {"case": "older"})
+        job = queue.dequeue(0)
+        assert job is not None
+        job.attempts = 1
+        queue.requeue(job)  # One genuine failure left before the retry limit.
+        high = queue.enqueue("vector", "high", {"case": "urgent"})
+        queue.enqueue("correction", "low")
+        start = asyncio.create_task(scheduler.start())
+        try:
+            # One worker. Reaching correction proves the blocked handlers
+            # released the slot even though the initializer is still waiting.
+            await asyncio.wait_for(corrected.wait(), 3)
+            assert not completed
+            if restart:
+                await asyncio.wait_for(scheduler.stop(), 3)
+                await start
+                queue, scheduler = consumer()
+                start = asyncio.create_task(scheduler.start())
+            assert queue.pending_count() == 2
+            assert queue.dequeue(0) is None
+            retained = {
+                row["id"]: row["attempts"]
+                for key in PRIORITY_ORDER
+                for row in map(json.loads, self.redis.lrange(key, 0, -1))
+            }
+            assert retained == {older: 2, high: 0}
+            release.set()
+            await asyncio.wait_for(done.wait(), 4)
+        finally:
+            release.set()
+            await asyncio.wait_for(scheduler.stop(), 3)
+            await start
+            await graph.close()
+        assert completed == ["urgent", "older"]
+        assert queue.pending_count() == 0
+        assert self.redis.llen(queue.FAILED_KEY) == 0
 
     @pytest.mark.parametrize("mode", ["idle", "delayed-listener", "pending"])
     def test_shutdown_is_bounded_in_external_process(self, mode: str) -> None:

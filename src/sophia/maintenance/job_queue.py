@@ -5,7 +5,7 @@ import logging
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -15,12 +15,10 @@ PRIORITY_KEYS = {
     "low": "sophia:maintenance:queue:low",
 }
 
-# Ordered from highest to lowest priority for brpop
-PRIORITY_ORDER = [
-    PRIORITY_KEYS["high"],
-    PRIORITY_KEYS["normal"],
-    PRIORITY_KEYS["low"],
-]
+# A job that reached a cold graph has already waited its turn. Resume it
+# ahead of new work of the same priority, including after a process restart.
+_ORDINARY_KEYS = list(PRIORITY_KEYS.values())
+PRIORITY_ORDER = [key for base in _ORDINARY_KEYS for key in (base + ":deferred", base)]
 
 # BRPOP with timeout 0 blocks indefinitely. An atomic ordered RPOP retains
 # priority and FIFO semantics without waiting for a producer on an empty list.
@@ -58,13 +56,21 @@ class MaintenanceQueue:
     FAILED_KEY = "sophia:maintenance:failed"
     MAX_RETRIES = 3
 
-    def __init__(self, redis_client: Any) -> None:
+    def __init__(
+        self,
+        redis_client: Any,
+        *,
+        graph_ready: Callable[[], bool] | None = None,
+    ) -> None:
         """Initialize queue with a Redis client.
 
         Args:
             redis_client: Redis client instance.
+            graph_ready: Local readiness of the vector-backed graph, checked
+                before each pop. Producers need no knowledge of readiness.
         """
         self.redis = redis_client
+        self._graph_ready = graph_ready
 
     def _key_for_priority(self, priority: str) -> str:
         """Return the Redis list key for the given priority.
@@ -125,15 +131,23 @@ class MaintenanceQueue:
         Returns:
             MaintenanceJob or None on timeout.
         """
+        keys = PRIORITY_ORDER
+        if self._graph_ready is not None and not self._graph_ready():
+            keys = _ORDINARY_KEYS
         if timeout == 0:
-            value = self.redis.eval(_POP_NOWAIT, len(PRIORITY_ORDER), *PRIORITY_ORDER)
+            value = self.redis.eval(_POP_NOWAIT, len(keys), *keys)
         else:
-            result = self.redis.brpop(PRIORITY_ORDER, timeout=timeout)
+            result = self.redis.brpop(keys, timeout=timeout)
             value = result[1] if result else None
         if value:
             data: dict = json.loads(value)
             return MaintenanceJob(**data)
         return None
+
+    def defer(self, job: MaintenanceJob) -> None:
+        """Retain work that could not start, preserving identity and attempts."""
+        key = self._key_for_priority(job.priority) + ":deferred"
+        self.redis.lpush(key, json.dumps(asdict(job)))
 
     def requeue(self, job: MaintenanceJob) -> None:
         """Put a job back on the queue with incremented attempt count.

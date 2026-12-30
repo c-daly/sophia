@@ -858,7 +858,11 @@ async def _service_lifespan(
             _maint_redis_config = RedisConfig()
             _maint_event_bus = EventBus(_maint_redis_config)
             _maint_redis = redis.from_url(_maint_redis_config.url)
-            _maint_queue = MaintenanceQueue(_maint_redis)
+            _maint_queue = MaintenanceQueue(
+                _maint_redis,
+                graph_ready=lambda: app.state.graph_startup is not None
+                and app.state.graph_startup.phase == "ready",
+            )
 
             _handlers = {}
             if _hcg_client is not None:
