@@ -182,3 +182,26 @@ async def test_close_joins_the_last_read_before_driver_teardown(reader):
     await asyncio.wait_for(closing, 2)
     assert not reads._reads
     assert not reads._expirations
+
+
+async def test_cancelled_close_and_cleanup_join_the_same_worker(reader):
+    owner, reads = reader
+    assert await reads.poll("one", 1, 1) is None
+    assert owner.started.is_set()
+    closing = asyncio.create_task(reads.close())
+    await asyncio.sleep(0)
+    closing.cancel()
+    cleanup = asyncio.create_task(reads.close())
+    try:
+        await asyncio.sleep(0)
+        assert not cleanup.done()
+        assert not closing.done()
+        with pytest.raises(OwnershipError):
+            await reads.poll("one", 1, 1)
+    finally:
+        owner.release.set()
+        await asyncio.wait_for(cleanup, 2)
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+    assert not reads._reads
+    assert not reads._expirations

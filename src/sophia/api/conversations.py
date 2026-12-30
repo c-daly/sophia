@@ -38,7 +38,7 @@ class TranscriptReads:
         self._transcript = transcript
         self._reads: dict[_Cursor, _Read] = {}
         self._expirations: dict[_Cursor, asyncio.TimerHandle] = {}
-        self._closed = False
+        self._closing: asyncio.Task[None] | None = None
 
     @property
     def life_id(self) -> str:
@@ -69,7 +69,7 @@ class TranscriptReads:
         from sophia.cognition.experience_store import OwnershipError
 
         key = (conversation_id, after_sequence, limit)
-        if self._closed:
+        if self._closing is not None:
             raise OwnershipError("conversation owner unavailable")
         self._transcript.check_readable()
         task = self._reads.get(key)
@@ -90,15 +90,13 @@ class TranscriptReads:
         done, _ = await asyncio.wait({task}, timeout=_POLL_BUDGET)
         if not done:
             return None
-        if self._closed:
+        if self._closing is not None:
             raise OwnershipError("conversation owner unavailable")
         self._transcript.check_readable()
         self._forget(key, task)
         return task.result()
 
-    async def close(self) -> None:
-        """Join outstanding thread reads before the replay driver closes."""
-        self._closed = True
+    async def _drain(self) -> None:
         reads = tuple(self._reads.values())
         self._reads.clear()
         for expiry in self._expirations.values():
@@ -106,6 +104,22 @@ class TranscriptReads:
         self._expirations.clear()
         if reads:
             await asyncio.gather(*reads, return_exceptions=True)
+
+    async def close(self) -> None:
+        """Join outstanding thread reads before the replay driver closes."""
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._drain())
+        # Cancelling to_thread leaves the thread using the driver. All cleanup
+        # paths must join the same drain, even if shutdown itself is cancelled.
+        cancelled = False
+        while not self._closing.done():
+            try:
+                await asyncio.shield(self._closing)
+            except asyncio.CancelledError:
+                cancelled = True
+        self._closing.result()
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 router = APIRouter(

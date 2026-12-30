@@ -21,7 +21,7 @@ from logos_events.language import (
 from sophia.api.conversations import TranscriptReads, router
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.conversation_transcript import ConversationTranscript
-from sophia.cognition.experience_store import JournalReadPage
+from sophia.cognition.experience_store import AdmissionInProgress, JournalReadPage
 from sophia.cognition.followup_communication import FollowupCommunicationSelector
 from sophia.cognition.followup_realization import FollowupCommunicationWorker
 from sophia.cognition.language_decisions import LanguageDecisionPublisher
@@ -317,6 +317,49 @@ async def test_verified_prefix_resumes_before_a_followup(selected):
     assert tuple(messages) == expected.messages
     assert after == expected.through_sequence
     assert not transcript.page(CONVERSATION, after_sequence=after).messages
+
+
+async def test_verified_page_survives_an_overlapping_admission(selected, monkeypatch):
+    journal, _, service, *_ = selected
+    transcript = ConversationTranscript(service, journal)
+    reads = TranscriptReads(transcript)
+    verified, writing, release = Event(), Event(), Event()
+    message, complete = transcript._message, journal.complete
+    decoded = []
+
+    def finish_decode(*args):
+        result = message(*args)
+        decoded.append(result)
+        verified.set()
+        assert writing.wait(5)
+        return result
+
+    def pause_commit(*args, **kwargs):
+        writing.set()
+        assert release.wait(5)
+        return complete(*args, **kwargs)
+
+    monkeypatch.setattr(transcript, "_message", finish_decode)
+    monkeypatch.setattr(journal, "complete", pause_commit)
+    monkeypatch.setattr("sophia.api.conversations._POLL_BUDGET", 5)
+    poll = asyncio.create_task(reads.poll(CONVERSATION, 0, 1))
+    assert await asyncio.to_thread(verified.wait, 3)
+    admission = asyncio.create_task(
+        asyncio.to_thread(
+            service.admit, observation("third", "next", "Still here.", OBSERVED_AT)
+        )
+    )
+    try:
+        with pytest.raises(AdmissionInProgress):
+            await poll
+    finally:
+        release.set()
+        await admission
+
+    page = await reads.poll(CONVERSATION, 0, 1)
+    assert page.messages == (decoded[0],)
+    assert len(decoded) == 1
+    await reads.close()
 
 
 async def test_chat_poll_during_admission_retries_only_while_writer_is_busy(

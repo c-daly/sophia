@@ -11,6 +11,7 @@ from logos_events.language import ConversationMessagePage, ConversationUtterance
 from sophia.cognition.experience import AdmissionReceipt, Experience, ExperienceKind
 from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.experience_store import (
+    AdmissionInProgress,
     CorruptExperienceStore,
     JournalReadPage,
     JournalReadRecord,
@@ -196,7 +197,13 @@ class ConversationTranscript:
             ):
                 next_sequence = record.sequence
                 break
-        self.check_readable()
+        try:
+            self.check_readable()
+        except AdmissionInProgress:
+            # A new admission cannot change the verified prefix. Keep it for
+            # the poller, which checks readability again before handing it out.
+            # Lost ownership and failed writes still propagate.
+            pass
         return ConversationMessagePage(
             life_id=self.life_id,
             conversation_id=conversation_id,
