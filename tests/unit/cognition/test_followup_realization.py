@@ -18,10 +18,10 @@ from logos_events.language import (
     user_observation_id,
 )
 
-from sophia.api.conversations import router
+from sophia.api.conversations import TranscriptReads, router
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.conversation_transcript import ConversationTranscript
-from sophia.cognition.experience_store import JournalReadPage
+from sophia.cognition.experience_store import AdmissionInProgress, JournalReadPage
 from sophia.cognition.followup_communication import FollowupCommunicationSelector
 from sophia.cognition.followup_realization import FollowupCommunicationWorker
 from sophia.cognition.language_decisions import LanguageDecisionPublisher
@@ -291,9 +291,137 @@ async def test_legacy_candidates_advance_cursor_without_leaking_unrelated_scope(
     skipped = transcript.page(CONVERSATION, after_sequence=5, limit=1)
     assert skipped.messages == () and skipped.has_more
     assert skipped.next_sequence == receipt.sequence
+    limited = transcript.page(CONVERSATION, after_sequence=5, time_budget=0.0)
+    assert limited == skipped
     page = transcript.page(CONVERSATION, after_sequence=skipped.next_sequence, limit=1)
     assert page.messages[0].event_id == next_message.event_id
     assert not page.has_more and page.next_sequence == next_message.sequence
+
+
+async def test_verified_prefix_resumes_before_a_followup(selected):
+    journal, _, service, _, _, _, _ = selected
+    transcript = ConversationTranscript(service, journal)
+    expected = transcript.page(CONVERSATION)
+    after = 0
+    messages = []
+    while True:
+        page = transcript.page(CONVERSATION, after_sequence=after, time_budget=0.0)
+        assert page.through_sequence == expected.through_sequence
+        assert page.next_sequence > after
+        assert len(page.messages) == 1
+        messages.extend(page.messages)
+        after = page.next_sequence
+        if not page.has_more:
+            break
+        assert after == page.messages[-1].sequence
+    assert tuple(messages) == expected.messages
+    assert after == expected.through_sequence
+    assert not transcript.page(CONVERSATION, after_sequence=after).messages
+
+
+async def test_verified_page_survives_an_overlapping_admission(selected, monkeypatch):
+    journal, _, service, *_ = selected
+    transcript = ConversationTranscript(service, journal)
+    reads = TranscriptReads(transcript)
+    verified, writing, release = Event(), Event(), Event()
+    message, complete = transcript._message, journal.complete
+    decoded = []
+
+    def finish_decode(*args):
+        result = message(*args)
+        decoded.append(result)
+        verified.set()
+        assert writing.wait(5)
+        return result
+
+    def pause_commit(*args, **kwargs):
+        writing.set()
+        assert release.wait(5)
+        return complete(*args, **kwargs)
+
+    monkeypatch.setattr(transcript, "_message", finish_decode)
+    monkeypatch.setattr(journal, "complete", pause_commit)
+    monkeypatch.setattr("sophia.api.conversations._POLL_BUDGET", 5)
+    poll = asyncio.create_task(reads.poll(CONVERSATION, 0, 1))
+    assert await asyncio.to_thread(verified.wait, 3)
+    admission = asyncio.create_task(
+        asyncio.to_thread(
+            service.admit, observation("third", "next", "Still here.", OBSERVED_AT)
+        )
+    )
+    try:
+        with pytest.raises(AdmissionInProgress):
+            await poll
+    finally:
+        release.set()
+        await admission
+
+    page = await reads.poll(CONVERSATION, 0, 1)
+    assert page.messages == (decoded[0],)
+    assert len(decoded) == 1
+    await reads.close()
+
+
+async def test_chat_poll_during_admission_retries_only_while_writer_is_busy(
+    selected, monkeypatch
+):
+    journal, memory, service, *_ = selected
+    entered, release = Event(), Event()
+    original = journal.complete
+
+    def pause_commit(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(journal, "complete", pause_commit)
+    monkeypatch.setenv("SOPHIA_API_TOKEN", "owner-fixture")
+    app = FastAPI()
+    app.include_router(router)
+    reads = TranscriptReads(ConversationTranscript(service, journal))
+    app.state.conversation_transcript = reads
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://fixture",
+        headers={"Authorization": "Bearer owner-fixture"},
+    ) as client:
+
+        async def poll():
+            return await client.get(
+                "/conversations/messages",
+                params={"conversation_id": CONVERSATION, "after_sequence": 5},
+            )
+
+        admission = asyncio.create_task(
+            asyncio.to_thread(
+                service.admit, observation("third", "next", "Still here.", OBSERVED_AT)
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            assert not memory.available
+            pending = await poll()
+            assert pending.status_code == 503
+            assert pending.headers.get("Retry-After") == "1"
+            with monkeypatch.context() as lost:
+                lost.setattr(memory, "_lease_healthy", False)
+                unavailable = await poll()
+                assert unavailable.status_code == 503
+                assert "Retry-After" not in unavailable.headers
+        finally:
+            release.set()
+            receipt = await admission
+
+        ready = await poll()
+        assert ready.status_code == 200
+        assert [m["event_id"] for m in ready.json()["messages"]] == [receipt.event_id]
+        # An interrupted admission can leave recovery pending with no active writer.
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(memory, "_dirty", True)
+            unavailable = await poll()
+            assert unavailable.status_code == 503
+            assert "Retry-After" not in unavailable.headers
+        await reads.close()
 
 
 async def test_authenticated_transcript_endpoint_and_scope(selected, monkeypatch):
@@ -302,7 +430,9 @@ async def test_authenticated_transcript_endpoint_and_scope(selected, monkeypatch
     monkeypatch.setenv("SOPHIA_API_TOKEN", "owner-fixture")
     app = FastAPI()
     app.include_router(router)
-    app.state.conversation_transcript = ConversationTranscript(service, journal)
+    app.state.conversation_transcript = TranscriptReads(
+        ConversationTranscript(service, journal)
+    )
     app.state.graph_startup = SimpleNamespace(phase="warming_up")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://fixture"

@@ -32,6 +32,7 @@ from sophia.cognition.experience import (
 )
 from sophia.cognition.experience_content import text_cues
 from sophia.cognition.experience_store import (
+    AdmissionInProgress,
     Checkpoint,
     CorruptExperienceStore,
     ExperienceStore,
@@ -147,12 +148,31 @@ class ContinuingMemory:
 
     @property
     def available(self) -> bool:
+        return self._has_live_lease() and not self._dirty
+
+    def _has_live_lease(self) -> bool:
         return (
             not self._closed
-            and not self._dirty
             and self._lease_healthy
             and monotonic() - self._last_renewed < self._store.lease_seconds
         )
+
+    def check_readable(self) -> None:
+        """Check a read without blocking on the writer or renewing its lease."""
+        if self.available:
+            return
+        if self._has_live_lease():
+            # Admission holds this lock from before marking memory dirty
+            # through publication of the receipt. A failed write can leave
+            # it dirty after releasing the lock and needs actual recovery.
+            if not self._lock.acquire(blocking=False):
+                raise AdmissionInProgress("experience admission in progress")
+            try:
+                if self.available:
+                    return
+            finally:
+                self._lock.release()
+        raise OwnershipError("active memory unavailable for readback")
 
     def _renew_lease(self) -> None:
         try:

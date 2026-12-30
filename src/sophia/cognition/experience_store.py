@@ -160,6 +160,10 @@ class OwnershipError(ExperienceStoreError):
     """Another writer holds the life, or the caller's lease has expired."""
 
 
+class AdmissionInProgress(ExperienceStoreError):
+    """A live writer is updating the memory used for verified reads."""
+
+
 class JournalConflictError(ExperienceStoreError):
     """A conflicting event identity, receipt or admission sequence."""
 

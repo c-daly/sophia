@@ -56,6 +56,9 @@ class ExperienceCoordinator:
     def available(self) -> bool:
         return self._memory.available
 
+    def check_readable(self) -> None:
+        self._memory.check_readable()
+
     def ensure_ready(self) -> None:
         self._memory.ensure_ready()
 

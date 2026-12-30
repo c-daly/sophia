@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from time import monotonic
 from typing import Literal, Protocol
 
 from logos_events.language import ConversationMessagePage, ConversationUtterance
@@ -10,10 +11,10 @@ from logos_events.language import ConversationMessagePage, ConversationUtterance
 from sophia.cognition.experience import AdmissionReceipt, Experience, ExperienceKind
 from sophia.cognition.experience_service import ExperienceCoordinator
 from sophia.cognition.experience_store import (
+    AdmissionInProgress,
     CorruptExperienceStore,
     JournalReadPage,
     JournalReadRecord,
-    OwnershipError,
 )
 from sophia.cognition.followup_communication import FollowupCommunicationSelector
 from sophia.cognition.followup_realization import verify_followup_output
@@ -46,6 +47,9 @@ class ConversationTranscript:
     @property
     def life_id(self) -> str:
         return self._experiences.life_id
+
+    def check_readable(self) -> None:
+        self._experiences.check_readable()
 
     def _read_occurrence(self, event_id: str) -> tuple[Experience, AdmissionReceipt]:
         entry = self._journal.inspect_entry(self.life_id, event_id)
@@ -163,31 +167,50 @@ class ConversationTranscript:
             raise CorruptExperienceStore("invalid retained message identity") from error
 
     def page(
-        self, conversation_id: str, *, after_sequence: int = 0, limit: int = 50
+        self,
+        conversation_id: str,
+        *,
+        after_sequence: int = 0,
+        limit: int = 50,
+        time_budget: float | None = None,
     ) -> ConversationMessagePage:
-        if not self._experiences.available:
-            raise OwnershipError("active conversation history unavailable")
+        """Finish at least one candidate, then yield a verified prefix if due."""
+        deadline = monotonic() + time_budget if time_budget is not None else None
+        self.check_readable()
         page = self._journal.inspect_conversation_messages(
             self.life_id, conversation_id, after_sequence=after_sequence, limit=limit
         )
         if page is None:
             raise CorruptExperienceStore("active life absent from conversation journal")
-        messages = tuple(
-            message
-            for record in page.records
-            if (message := self._message(record, conversation_id)) is not None
-        )
-        if not self._experiences.available:
-            raise OwnershipError("active conversation history unavailable")
+        messages = []
+        next_sequence = page.next_sequence
+        for index, record in enumerate(page.records):
+            message = self._message(record, conversation_id)
+            if message is not None:
+                messages.append(message)
+            # Even a legacy record filtered out by _message has been examined.
+            # Never jump to the high watermark over an unexamined candidate.
+            if (
+                deadline is not None
+                and index + 1 < len(page.records)
+                and monotonic() >= deadline
+            ):
+                next_sequence = record.sequence
+                break
+        try:
+            self.check_readable()
+        except AdmissionInProgress:
+            # A new admission cannot change the verified prefix. Keep it for
+            # the poller, which checks readability again before handing it out.
+            # Lost ownership and failed writes still propagate.
+            pass
         return ConversationMessagePage(
             life_id=self.life_id,
             conversation_id=conversation_id,
             through_sequence=page.high_watermark,
             next_sequence=(
-                page.next_sequence
-                if page.next_sequence is not None
-                else page.high_watermark
+                next_sequence if next_sequence is not None else page.high_watermark
             ),
-            has_more=page.next_sequence is not None,
-            messages=messages,
+            has_more=next_sequence is not None,
+            messages=tuple(messages),
         )

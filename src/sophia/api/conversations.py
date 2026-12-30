@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, cast
 
@@ -15,6 +16,112 @@ if TYPE_CHECKING:
     from sophia.cognition.conversation_transcript import ConversationTranscript
 
 logger = logging.getLogger(__name__)
+
+# Leave time for the proxy to deliver a reply within its two-second poll.
+_PAGE_BUDGET = 0.6
+_POLL_BUDGET = 1.5
+_HANDOFF_SECONDS = 8.0
+_MAX_READS = 8
+_Cursor = tuple[str, int, int]
+_Read = asyncio.Task[ConversationMessagePage]
+
+
+class TranscriptReads:
+    """Share an in-flight read only within this authenticated life and cursor.
+
+    One retained utterance can take longer to verify than a complete HTTP poll.
+    Let it finish once, even if the poller disconnects. A retry consumes the
+    result. Unclaimed results expire, and ordinary reads are never cached.
+    """
+
+    def __init__(self, transcript: ConversationTranscript) -> None:
+        self._transcript = transcript
+        self._reads: dict[_Cursor, _Read] = {}
+        self._expirations: dict[_Cursor, asyncio.TimerHandle] = {}
+        self._closing: asyncio.Task[None] | None = None
+
+    @property
+    def life_id(self) -> str:
+        return self._transcript.life_id
+
+    def _forget(self, key: _Cursor, task: _Read) -> None:
+        if self._reads.get(key) is task:
+            del self._reads[key]
+            expiry = self._expirations.pop(key, None)
+            if expiry is not None:
+                expiry.cancel()
+
+    def _finished(self, key: _Cursor, task: _Read) -> None:
+        if task.cancelled():
+            self._forget(key, task)
+            return
+        # Observe exceptions even if the waiter disconnected. A late failure
+        # must still reach the next poll or it can look pending forever.
+        task.exception()
+        if self._reads.get(key) is task:
+            self._expirations[key] = task.get_loop().call_later(
+                _HANDOFF_SECONDS, self._forget, key, task
+            )
+
+    async def poll(
+        self, conversation_id: str, after_sequence: int, limit: int
+    ) -> ConversationMessagePage | None:
+        from sophia.cognition.experience_store import OwnershipError
+
+        key = (conversation_id, after_sequence, limit)
+        if self._closing is not None:
+            raise OwnershipError("conversation owner unavailable")
+        self._transcript.check_readable()
+        task = self._reads.get(key)
+        if task is None:
+            if len(self._reads) >= _MAX_READS:
+                return None
+            task = asyncio.create_task(
+                asyncio.to_thread(
+                    self._transcript.page,
+                    conversation_id,
+                    after_sequence=after_sequence,
+                    limit=limit,
+                    time_budget=_PAGE_BUDGET,
+                )
+            )
+            self._reads[key] = task
+            task.add_done_callback(lambda read: self._finished(key, read))
+        done, _ = await asyncio.wait({task}, timeout=_POLL_BUDGET)
+        if not done:
+            return None
+        if self._closing is not None:
+            raise OwnershipError("conversation owner unavailable")
+        self._transcript.check_readable()
+        self._forget(key, task)
+        return task.result()
+
+    async def _drain(self) -> None:
+        reads = tuple(self._reads.values())
+        self._reads.clear()
+        for expiry in self._expirations.values():
+            expiry.cancel()
+        self._expirations.clear()
+        if reads:
+            await asyncio.gather(*reads, return_exceptions=True)
+
+    async def close(self) -> None:
+        """Join outstanding thread reads before the replay driver closes."""
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._drain())
+        # Cancelling to_thread leaves the thread using the driver. All cleanup
+        # paths must join the same drain, even if shutdown itself is cancelled.
+        cancelled = False
+        while not self._closing.done():
+            try:
+                await asyncio.shield(self._closing)
+            except asyncio.CancelledError:
+                cancelled = True
+        self._closing.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 router = APIRouter(
     prefix="/conversations", tags=["Conversation"], dependencies=[Depends(verify_token)]
 )
@@ -25,7 +132,7 @@ router = APIRouter(
     response_model=ConversationMessagePage,
     operation_id="listConversationMessages",
 )
-def messages(
+async def messages(
     request: Request,
     response: Response,
     conversation_id: str = Query(..., min_length=1, max_length=512, pattern=r"\S"),
@@ -34,7 +141,7 @@ def messages(
     limit: int = Query(50, ge=1, le=100),
 ) -> ConversationMessagePage:
     transcript = cast(
-        "ConversationTranscript | None",
+        "TranscriptReads | None",
         getattr(request.app.state, "conversation_transcript", None),
     )
     startup = getattr(request.app.state, "graph_startup", None)
@@ -46,12 +153,15 @@ def messages(
         raise HTTPException(
             409, "Conversation cursor belongs to a different active life"
         )
-    from sophia.cognition.experience_store import ExperienceStoreError
+    from sophia.cognition.experience_store import (
+        AdmissionInProgress,
+        ExperienceStoreError,
+    )
 
     try:
-        return transcript.page(
-            conversation_id, after_sequence=after_sequence, limit=limit
-        )
+        page = await transcript.poll(conversation_id, after_sequence, limit)
+    except AdmissionInProgress:
+        page = None
     except (ExperienceStoreError, DriverError, Neo4jError) as error:
         logger.warning("Conversation history read failed (%s)", type(error).__name__)
         raise HTTPException(
@@ -59,3 +169,10 @@ def messages(
         ) from error
     except ValueError as error:
         raise HTTPException(422, "Invalid conversation cursor") from error
+    if page is None:
+        raise HTTPException(
+            503,
+            "Conversation history pending",
+            headers={**headers, "Retry-After": "1"},
+        )
+    return page
