@@ -16,6 +16,14 @@ poetry run python -c 'from sophia.cognition.learner import Learner; from cliste.
 
 ## Reviewing graph changes
 
+During startup, jobs that need the shared graph client can be deferred
+until it is ready. Other jobs continue to run. A deferred job keeps its
+identity, priority and remaining attempts in Redis across a restart.
+Inspect the `deferred` maintenance event and the
+`sophia:maintenance:queue:<priority>:deferred` lists. Once the graph
+client is ready, the scheduler consumes those jobs before new work of
+the same priority. A handler failure still counts toward its retry limit.
+
 When the maintenance scheduler and Associative Memory (AM) are available,
 Sophia reviews final `IS_A` placements from type emergence, correction and
 rollup after the graph job finishes. It checks the unique parent and

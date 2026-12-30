@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from logos_observability.cognition import CognitiveCorrelation, MaintenanceDetail
 
+from sophia.ingestion.graph_startup import GraphNotReady
 from sophia.operational_inspection import OperationalInspectionRecorder
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.emergence_handler import ONTOLOGY_CHANGED_CHANNEL
@@ -419,13 +420,23 @@ class MaintenanceScheduler:
             logger.info("Maintenance job %s completed", job.id)
             self._observe_job(job, "handler_returned", started, prior_attempts)
         except Exception as error:
-            logger.exception("Maintenance job %s failed", job.id)
-            self._observe_job(
-                job, "handler_failed", started, prior_attempts, type(error).__name__
-            )
+            # The graph resolver raises before the handler can do any work.
+            # Return the job to Redis so other handlers can use this slot.
+            if isinstance(error, GraphNotReady):
+                return_job = self._queue.defer
+                status = "deferred"
+                logger.info("Maintenance job %s waiting for graph startup", job.id)
+            else:
+                logger.exception("Maintenance job %s failed", job.id)
+                self._observe_job(
+                    job, "handler_failed", started, prior_attempts, type(error).__name__
+                )
+                return_job = self._queue.requeue
+                status = "requeue_returned"
             try:
-                await asyncio.to_thread(self._queue.requeue, job)
+                await asyncio.to_thread(return_job, job)
             except Exception as requeue_error:
+                logger.exception("Unable to return maintenance job %s to Redis", job.id)
                 self._observe_job(
                     job,
                     "requeue_uncertain",
@@ -434,7 +445,7 @@ class MaintenanceScheduler:
                     type(requeue_error).__name__,
                 )
                 raise
-            self._observe_job(job, "requeue_returned", started, prior_attempts)
+            self._observe_job(job, status, started, prior_attempts)
 
     def _observe_job(
         self,

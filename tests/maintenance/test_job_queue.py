@@ -119,10 +119,32 @@ class TestMaintenanceQueue:
 
     def test_pending_count(self) -> None:
         """pending_count should return the sum of all priority queue lengths."""
-        self.mock_redis.llen.side_effect = [2, 3, 1]
+        self.mock_redis.llen.side_effect = [2, 3, 1, 0, 1, 0]
 
-        assert self.queue.pending_count() == 6
-        assert self.mock_redis.llen.call_count == 3
+        assert self.queue.pending_count() == 7
+        assert self.mock_redis.llen.call_count == len(PRIORITY_ORDER)
+
+    def test_cold_graph_keeps_deferred_work_out_of_both_pop_paths(self) -> None:
+        ready = MagicMock(return_value=False)
+        queue = MaintenanceQueue(self.mock_redis, graph_ready=ready)
+        job = MaintenanceJob("same", "type_rollup", "high", {"n": 1}, "then", 2)
+        queue.defer(job)
+        deferred_key, raw = self.mock_redis.lpush.call_args.args
+        assert MaintenanceJob(**json.loads(raw)) == job
+        assert job.attempts == 2
+        self.mock_redis.brpop.return_value = None
+        self.mock_redis.eval.return_value = None
+        assert queue.dequeue(timeout=1) is None
+        assert queue.dequeue(timeout=0) is None
+        active = list(PRIORITY_KEYS.values())
+        assert deferred_key not in active
+        self.mock_redis.brpop.assert_called_once_with(active, timeout=1)
+        assert self.mock_redis.eval.call_args.args[2:] == tuple(active)
+
+        ready.return_value = True
+        self.mock_redis.brpop.return_value = deferred_key, raw
+        assert queue.dequeue() == job
+        assert self.mock_redis.brpop.call_args.args[0][0] == deferred_key
 
     def test_requeue_increments_attempts(self) -> None:
         """Requeue should increment attempts and push back to correct priority key."""
