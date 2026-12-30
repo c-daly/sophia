@@ -86,6 +86,19 @@ Before rolling back to a version that only reads the intake lists, pause
 producers and let the current owner drain both pairs. Verify all four lengths
 are zero. Older workers cannot discover the separate graph lists.
 
+### Reading a transcript during a write
+
+`GET /conversations/messages` verifies each retained utterance before returning
+it. Keep the returned `life_id` and request the next page using `next_sequence`
+as `after_sequence`. A short or empty page can still have `has_more=true`.
+Advancing directly to `through_sequence` can skip messages.
+
+When a live write or slow verification needs another poll, the endpoint
+returns HTTP 503 with `Retry-After: 1`. Retry the same conversation, cursor
+and limit after one second. Concurrent polls can share the outstanding read.
+A 503 without the hint indicates unavailability. HTTP 409 means the cursor
+belongs to another life and must be discarded.
+
 ## Development
 
 See [AGENTS.md](AGENTS.md) for development guidelines.
