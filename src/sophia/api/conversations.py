@@ -69,8 +69,9 @@ class TranscriptReads:
         from sophia.cognition.experience_store import OwnershipError
 
         key = (conversation_id, after_sequence, limit)
-        if self._closed or not self._transcript.available:
+        if self._closed:
             raise OwnershipError("conversation owner unavailable")
+        self._transcript.check_readable()
         task = self._reads.get(key)
         if task is None:
             if len(self._reads) >= _MAX_READS:
@@ -89,9 +90,10 @@ class TranscriptReads:
         done, _ = await asyncio.wait({task}, timeout=_POLL_BUDGET)
         if not done:
             return None
-        self._forget(key, task)
-        if self._closed or not self._transcript.available:
+        if self._closed:
             raise OwnershipError("conversation owner unavailable")
+        self._transcript.check_readable()
+        self._forget(key, task)
         return task.result()
 
     async def close(self) -> None:
@@ -137,17 +139,15 @@ async def messages(
         raise HTTPException(
             409, "Conversation cursor belongs to a different active life"
         )
-    from sophia.cognition.experience_store import ExperienceStoreError
+    from sophia.cognition.experience_store import (
+        AdmissionInProgress,
+        ExperienceStoreError,
+    )
 
     try:
         page = await transcript.poll(conversation_id, after_sequence, limit)
-        if page is None:
-            raise HTTPException(
-                503,
-                "Conversation history pending",
-                headers={**headers, "Retry-After": "1"},
-            )
-        return page
+    except AdmissionInProgress:
+        page = None
     except (ExperienceStoreError, DriverError, Neo4jError) as error:
         logger.warning("Conversation history read failed (%s)", type(error).__name__)
         raise HTTPException(
@@ -155,3 +155,10 @@ async def messages(
         ) from error
     except ValueError as error:
         raise HTTPException(422, "Invalid conversation cursor") from error
+    if page is None:
+        raise HTTPException(
+            503,
+            "Conversation history pending",
+            headers={**headers, "Retry-After": "1"},
+        )
+    return page

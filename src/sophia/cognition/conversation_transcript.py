@@ -14,7 +14,6 @@ from sophia.cognition.experience_store import (
     CorruptExperienceStore,
     JournalReadPage,
     JournalReadRecord,
-    OwnershipError,
 )
 from sophia.cognition.followup_communication import FollowupCommunicationSelector
 from sophia.cognition.followup_realization import verify_followup_output
@@ -48,9 +47,8 @@ class ConversationTranscript:
     def life_id(self) -> str:
         return self._experiences.life_id
 
-    @property
-    def available(self) -> bool:
-        return self._experiences.available
+    def check_readable(self) -> None:
+        self._experiences.check_readable()
 
     def _read_occurrence(self, event_id: str) -> tuple[Experience, AdmissionReceipt]:
         entry = self._journal.inspect_entry(self.life_id, event_id)
@@ -177,8 +175,7 @@ class ConversationTranscript:
     ) -> ConversationMessagePage:
         """Finish at least one candidate, then yield a verified prefix if due."""
         deadline = monotonic() + time_budget if time_budget is not None else None
-        if not self._experiences.available:
-            raise OwnershipError("active conversation history unavailable")
+        self.check_readable()
         page = self._journal.inspect_conversation_messages(
             self.life_id, conversation_id, after_sequence=after_sequence, limit=limit
         )
@@ -199,8 +196,7 @@ class ConversationTranscript:
             ):
                 next_sequence = record.sequence
                 break
-        if not self._experiences.available:
-            raise OwnershipError("active conversation history unavailable")
+        self.check_readable()
         return ConversationMessagePage(
             life_id=self.life_id,
             conversation_id=conversation_id,

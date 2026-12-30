@@ -319,6 +319,68 @@ async def test_verified_prefix_resumes_before_a_followup(selected):
     assert not transcript.page(CONVERSATION, after_sequence=after).messages
 
 
+async def test_chat_poll_during_admission_retries_only_while_writer_is_busy(
+    selected, monkeypatch
+):
+    journal, memory, service, *_ = selected
+    entered, release = Event(), Event()
+    original = journal.complete
+
+    def pause_commit(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(journal, "complete", pause_commit)
+    monkeypatch.setenv("SOPHIA_API_TOKEN", "owner-fixture")
+    app = FastAPI()
+    app.include_router(router)
+    reads = TranscriptReads(ConversationTranscript(service, journal))
+    app.state.conversation_transcript = reads
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://fixture",
+        headers={"Authorization": "Bearer owner-fixture"},
+    ) as client:
+
+        async def poll():
+            return await client.get(
+                "/conversations/messages",
+                params={"conversation_id": CONVERSATION, "after_sequence": 5},
+            )
+
+        admission = asyncio.create_task(
+            asyncio.to_thread(
+                service.admit, observation("third", "next", "Still here.", OBSERVED_AT)
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            assert not memory.available
+            pending = await poll()
+            assert pending.status_code == 503
+            assert pending.headers.get("Retry-After") == "1"
+            with monkeypatch.context() as lost:
+                lost.setattr(memory, "_lease_healthy", False)
+                unavailable = await poll()
+                assert unavailable.status_code == 503
+                assert "Retry-After" not in unavailable.headers
+        finally:
+            release.set()
+            receipt = await admission
+
+        ready = await poll()
+        assert ready.status_code == 200
+        assert [m["event_id"] for m in ready.json()["messages"]] == [receipt.event_id]
+        # An interrupted admission can leave recovery pending with no active writer.
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(memory, "_dirty", True)
+            unavailable = await poll()
+            assert unavailable.status_code == 503
+            assert "Retry-After" not in unavailable.headers
+        await reads.close()
+
+
 async def test_authenticated_transcript_endpoint_and_scope(selected, monkeypatch):
     _, _, service, _, _, _, _ = selected
     journal = selected[0]
