@@ -169,6 +169,7 @@ class CorruptExperienceStore(ExperienceStoreError):
 
 
 _T = TypeVar("_T")
+_R = TypeVar("_R")
 _CHUNK_BYTES = 256 * 1024
 _CHUNK_BATCH = 16
 _BROWSE_CATEGORY_LIMIT = 32
@@ -318,6 +319,37 @@ def _verified_chunks(
 
 class _RunTransaction(Protocol):
     def __call__(self, operation: Callable[[ManagedTransaction], _T], /) -> _T: ...
+
+
+def _write_batches(
+    run: _RunTransaction, life: str, key: str, kind: str, data: bytes
+) -> None:
+    """Commit one bounded batch per transaction, not just per Bolt request."""
+    batch_bytes = _CHUNK_BYTES * _CHUNK_BATCH
+    for offset in range(0, len(data), batch_bytes):
+        run(
+            lambda tx: write_chunks(
+                tx,
+                life,
+                key,
+                kind,
+                data[offset : offset + batch_bytes],
+                first_position=offset // _CHUNK_BYTES,
+            )
+        )
+
+
+def _discard_batch(tx: ManagedTransaction, life: str, key: str, kind: str) -> bool:
+    """Remove at most one batch of explicitly retired or unpublished data."""
+    removed = tx.run(
+        "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:$kind}) "
+        "WHERE c.position IS NOT NULL WITH c LIMIT $limit DELETE c RETURN count(*) AS n",
+        life=life,
+        key=key,
+        kind=kind,
+        limit=_CHUNK_BATCH,
+    ).single(strict=True)["n"]
+    return bool(removed < _CHUNK_BATCH)
 
 
 def _chunk_stream(
@@ -1274,8 +1306,24 @@ class Neo4jExperienceStore:
     ) -> JournalEntry:
         _validate_id(event_id, "event ID")
         _validate_bytes(payload)
+        manifest = chunk_manifest(payload, "payload")
 
-        def run(tx: ManagedTransaction, state: dict[str, Any]) -> JournalEntry:
+        def publish(tx: ManagedTransaction, sequence: int) -> JournalEntry:
+            tx.run(
+                "CREATE (j:SophiaExperienceJournal {life_id:$life_id, event_id:$event_id, sequence:$sequence}) "
+                "SET j += $manifest, j += $metadata "
+                "WITH j MATCH (l:SophiaMemoryLife {life_id:$life_id}) SET l.admitted_sequence=$sequence",
+                life_id=life_id,
+                event_id=event_id,
+                sequence=sequence,
+                manifest=manifest,
+                metadata=metadata.properties() if metadata is not None else {},
+            ).consume()
+            return JournalEntry(sequence, event_id, payload, None)
+
+        def run(
+            tx: ManagedTransaction, state: dict[str, Any]
+        ) -> JournalEntry | _JournalStage:
             admitted, completed = self._watermarks(state)
             record = self._journal_record(tx, life_id, event_id=event_id)
             if record is not None:
@@ -1290,24 +1338,15 @@ class Neo4jExperienceStore:
                     "complete the pending journal entry before admitting another"
                 )
             sequence = admitted + 1
-            tx.run(
-                "CREATE (j:SophiaExperienceJournal {life_id:$life_id, event_id:$event_id, sequence:$sequence}) "
-                "SET j += $manifest, j += $metadata",
-                life_id=life_id,
-                event_id=event_id,
-                sequence=sequence,
-                manifest=chunk_manifest(payload, "payload"),
-                metadata=metadata.properties() if metadata is not None else {},
-            ).consume()
-            write_chunks(tx, life_id, _journal_key(sequence), "payload", payload)
-            tx.run(
-                "MATCH (l:SophiaMemoryLife {life_id:$life_id}) SET l.admitted_sequence=$sequence",
-                life_id=life_id,
-                sequence=sequence,
-            ).consume()
-            return JournalEntry(sequence, event_id, payload, None)
+            stage = _JournalStage.begin(
+                tx, life_id, state, sequence, "payload", payload
+            )
+            return stage if stage is not None else publish(tx, sequence)
 
-        return self._owned(life_id, writer_id, run)
+        result = self._owned(life_id, writer_id, run)
+        if isinstance(result, _JournalStage):
+            return result.finish(self, writer_id, payload, manifest, publish)
+        return result
 
     def complete(
         self, life_id: str, writer_id: str, sequence: int, receipt: bytes
@@ -1315,8 +1354,20 @@ class Neo4jExperienceStore:
         if type(sequence) is not int or sequence < 1:
             raise ValueError("invalid journal sequence")
         _validate_bytes(receipt)
+        manifest = chunk_manifest(receipt, "receipt")
 
-        def run(tx: ManagedTransaction, state: dict[str, Any]) -> None:
+        def publish(tx: ManagedTransaction, sequence: int) -> None:
+            tx.run(
+                "MATCH (j:SophiaExperienceJournal {life_id:$life_id,sequence:$sequence}) "
+                "SET j += $manifest "
+                "WITH j MATCH (l:SophiaMemoryLife {life_id:$life_id}) "
+                "SET l.completed_sequence=$sequence",
+                life_id=life_id,
+                sequence=sequence,
+                manifest=manifest,
+            ).consume()
+
+        def run(tx: ManagedTransaction, state: dict[str, Any]) -> _JournalStage | None:
             admitted, completed = self._watermarks(state)
             record = self._journal_record(tx, life_id, sequence=sequence)
             if record is None:
@@ -1328,23 +1379,21 @@ class Neo4jExperienceStore:
                     raise JournalConflictError(
                         "conflicting receipt for completed journal entry"
                     )
-                return
+                return None
             if sequence != completed + 1:
                 raise JournalConflictError(
                     "journal completion must follow admission order"
                 )
-            write_chunks(tx, life_id, _journal_key(sequence), "receipt", receipt)
-            tx.run(
-                "MATCH (j:SophiaExperienceJournal {life_id:$life_id,sequence:$sequence}) "
-                "SET j += $manifest "
-                "WITH j MATCH (l:SophiaMemoryLife {life_id:$life_id}) "
-                "SET l.completed_sequence=$sequence",
-                life_id=life_id,
-                sequence=sequence,
-                manifest=chunk_manifest(receipt, "receipt"),
-            ).consume()
+            stage = _JournalStage.begin(
+                tx, life_id, state, sequence, "receipt", receipt
+            )
+            if stage is None:
+                publish(tx, sequence)
+            return stage
 
-        self._owned(life_id, writer_id, run)
+        stage = self._owned(life_id, writer_id, run)
+        if stage is not None:
+            stage.finish(self, writer_id, receipt, manifest, publish)
 
     @staticmethod
     def _checkpoint_record(
@@ -1550,6 +1599,102 @@ class Neo4jExperienceStore:
         )
 
 
+@dataclass(frozen=True)
+class _JournalStage:
+    """Reserve the next unpublished payload or receipt under the existing life lock.
+
+    Only a published journal manifest makes its chunks readable. A fresh token
+    revokes any interrupted attempt before its partial batches are removed,
+    even when a retry uses the same writer and a shorter payload.
+    """
+
+    life: str
+    sequence: int
+    kind: str
+    token: str
+    fence: int
+    replacing: bool
+
+    @classmethod
+    def begin(
+        cls,
+        tx: ManagedTransaction,
+        life: str,
+        state: Mapping[str, Any],
+        sequence: int,
+        kind: Literal["payload", "receipt"],
+        data: bytes,
+    ) -> _JournalStage | None:
+        previous = state.get("staging_journal")
+        if previous is None and len(data) <= _CHUNK_BYTES * _CHUNK_BATCH:
+            write_chunks(tx, life, _journal_key(sequence), kind, data)
+            return None
+
+        prefix = f"{sequence}:{kind}:"
+        if previous is not None and (
+            not isinstance(previous, str) or not previous.startswith(prefix)
+        ):
+            raise CorruptExperienceStore(
+                "journal staging disagrees with the pending write"
+            )
+        if (
+            kind == "payload"
+            and Neo4jExperienceStore._journal_record(tx, life, sequence=sequence)
+            is not None
+        ):
+            raise CorruptExperienceStore("journal position is already published")
+
+        token = prefix + uuid4().hex
+        tx.run(
+            "MATCH (l:SophiaMemoryLife {life_id:$life}) SET l.staging_journal=$token",
+            life=life,
+            token=token,
+        ).consume()
+        return cls(life, sequence, kind, token, state["fence"], previous is not None)
+
+    def finish(
+        self,
+        store: Neo4jExperienceStore,
+        writer: str,
+        data: bytes,
+        manifest: Mapping[str, Any],
+        publish: Callable[[ManagedTransaction, int], _T],
+    ) -> _T:
+        key = _journal_key(self.sequence)
+        completed = self.sequence - 1
+        admitted = completed if self.kind == "payload" else self.sequence
+
+        def step(operation: Callable[[ManagedTransaction], _R]) -> _R:
+            def guarded(tx: ManagedTransaction, state: dict[str, Any]) -> _R:
+                if state["fence"] != self.fence:
+                    raise OwnershipError("journal writer claim changed")
+                if state.get("staging_journal") != self.token or store._watermarks(
+                    state
+                ) != (admitted, completed):
+                    raise JournalConflictError("journal write was superseded")
+                return operation(tx)
+
+            return store._owned(self.life, writer, guarded)
+
+        if self.replacing:
+            while not step(lambda tx: _discard_batch(tx, self.life, key, self.kind)):
+                pass
+        _write_batches(step, self.life, key, self.kind, data)
+
+        def commit(tx: ManagedTransaction) -> _T:
+            # Verify in bounded pages under the same lock as publication.
+            for _ in _verified_chunks(tx, self.life, key, self.kind, manifest):
+                pass
+            result = publish(tx, self.sequence)
+            tx.run(
+                "MATCH (l:SophiaMemoryLife {life_id:$life}) REMOVE l.staging_journal",
+                life=self.life,
+            ).consume()
+            return result
+
+        return step(commit)
+
+
 class _CheckpointRotation:
     """Rotate a full snapshot without keeping its payload in a write transaction.
 
@@ -1667,14 +1812,9 @@ class _CheckpointRotation:
                 raise CorruptExperienceStore(
                     "cannot discard a checkpoint with a manifest"
                 )
-            removed = tx.run(
-                "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:$key,kind:'payload'}) "
-                "WHERE c.position IS NOT NULL WITH c LIMIT $limit DELETE c RETURN count(*) AS n",
-                life=self.life,
-                key=_checkpoint_key(generation),
-                limit=_CHUNK_BATCH,
-            ).single(strict=True)["n"]
-            if removed == _CHUNK_BATCH:
+            if not _discard_batch(
+                tx, self.life, _checkpoint_key(generation), "payload"
+            ):
                 return False
             tx.run(
                 "MATCH (l:SophiaMemoryLife {life_id:$life}) REMOVE l.retiring_checkpoint_generation",
@@ -1730,18 +1870,9 @@ class _CheckpointRotation:
             ).consume()
         )
         self.tip["staging_checkpoint_generation"] = generation
-        batch_bytes = _CHUNK_BYTES * _CHUNK_BATCH
-        for offset in range(0, len(payload), batch_bytes):
-            self._step(
-                lambda tx: write_chunks(
-                    tx,
-                    self.life,
-                    _checkpoint_key(generation),
-                    "payload",
-                    payload[offset : offset + batch_bytes],
-                    first_position=offset // _CHUNK_BYTES,
-                )
-            )
+        _write_batches(
+            self._step, self.life, _checkpoint_key(generation), "payload", payload
+        )
 
     def _publish(
         self, generation: str, previous: str | None, manifest: Mapping[str, Any] | None
