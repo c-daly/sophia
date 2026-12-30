@@ -7,6 +7,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cached_property
 from typing import Literal
 
 import numpy as np
@@ -266,9 +267,24 @@ class EncodedExperience:
         self.verified_provenance()
         vector_rows(self.cues, allow_empty=True)
 
+    @cached_property
+    def _decoded_material(self) -> str:
+        """Reuse one decode through encoding, admission and receipt creation.
+
+        Each journal load or dataclass replacement creates a fresh record.
+        The cached value lives only on this instance. Journal serialization is unchanged.
+        """
+        text: str = read_utf8(vector_rows(self.material))
+        return text
+
     def verified_provenance(self) -> str | None:
         """Recover the exact original split for receipt reconstruction."""
-        text = read_utf8(vector_rows(self.material))
+        # A caller supplying a mutable buffer must get a fresh read on every check.
+        text = (
+            self._decoded_material
+            if isinstance(self.material, bytes)
+            else read_utf8(vector_rows(self.material))
+        )
         if self.codec_version == LEGACY_CODEC_VERSION:
             if self.experience.wire_text() != text:
                 raise ValueError("encoded material does not recover its experience")
