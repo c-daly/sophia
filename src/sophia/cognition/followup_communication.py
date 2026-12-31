@@ -268,6 +268,7 @@ class FollowupCommunicationSelector:
         )
         experience = self._action_experience(action)
         receipt = self._experiences.admit(experience)
-        if self.read_action(action_id) != (action, receipt):
+        self._publisher.verify_admission(experience, receipt)
+        if self.verify_action(experience, receipt) != action:
             raise CorruptExperienceStore("retained follow-up action readback disagrees")
         return FollowupSelectionResult("selected", action=action, receipt=receipt)

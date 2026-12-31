@@ -745,7 +745,7 @@ def test_encoded_material_rejects_mismatched_payload_and_invalid_vectors():
         encoder.encode(experience("1"), torch.ones(1, 2048))
 
 
-def test_admission_decodes_once_and_rechecks_each_journal_load(monkeypatch):
+def test_admission_skips_self_test_and_rechecks_each_journal_load(monkeypatch):
     reads = []
 
     def count_read(rows):
@@ -758,9 +758,9 @@ def test_admission_decodes_once_and_rechecks_each_journal_load(monkeypatch):
     try:
         event = experience("1", "first reading")
         receipt = coordinator(memory).admit(event)
-        assert len(reads) == 1
+        assert not reads
         payload = journal.entries[0].payload
-        for expected in (2, 3):
+        for expected in (1, 2):
             restored = EncodedExperience.from_bytes(payload)
             assert restored.verified_provenance() == receipt.provenance
             assert restored.to_bytes() == payload

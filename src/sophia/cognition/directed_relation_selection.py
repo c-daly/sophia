@@ -607,12 +607,16 @@ class DirectedRelationSelector:
                     content_json=canonical_json(snapshot.model_dump(mode="json")),
                 )
                 try:
-                    self._experiences.admit(occurrence)
+                    receipt = self._experiences.admit(occurrence)
                 except JournalConflictError:
                     # A second writer may have captured a graph update. Only
                     # the first committed snapshot defines this request.
-                    pass
-                existing = self._read(snapshot_id)
+                    existing = self._read(snapshot_id)
+                else:
+                    self._experiences.verify_admission(
+                        occurrence, receipt, inspect=self._journal.inspect_entry
+                    )
+                    existing = occurrence, receipt
                 if existing is None:
                     raise CorruptExperienceStore(
                         "directed snapshot admission was not retained"

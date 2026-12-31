@@ -82,7 +82,7 @@ Set `SOPHIA_TEST_REDIS_PORT` to an unused port as well when Redis is running
 locally. The test runners discover the published Compose mappings.
 
 The adapter uses the existing `Memory`, `byte_equal`, `content_digest`,
-`utf8_vectors`, and `read_utf8` implementations. When HCG storage is available,
+`utf8_vectors`, `SequenceCodebook` and `read_utf8` implementations. When HCG storage is available,
 Sophia restores one continuing experiential memory before starting its proposal
 worker. The life belongs to the Sophia deployment and its Neo4j database.
 
@@ -124,6 +124,32 @@ journal, transaction logs and any quarantined data. Sophia still holds the full
 serialized snapshot in memory. Saves remain synchronous and their duration
 grows with the amount of data. Changing the interval affects save frequency
 and the length of journal replay after a restart.
+
+### Codec checks
+
+Fresh admissions encode the source once and keep the split provenance on
+the immutable encoder result. New private receipts also include a SHA-256
+digest of the canonical source event. Checking a known write verifies the
+retained members and receipt directly. Reading a remembered experience
+decodes actual retained rows once and checks the reconstructed event against
+the digest. The digest cannot supply missing content. Existing receipts
+remain readable with their original member and identity checks. No existing
+receipt is rewritten to add a source digest.
+
+The reader uses the public row decoder with the byte alphabet and seed of
+the locked Cliste codecs 0.3.1 representation. Review those parameters when
+changing the wheel. Journal recovery and validation of imported or replaced
+records retain the strict reader. Restoring after a failed write can still
+require that integrity check on the next request.
+
+The [CI workflow](../.github/workflows/ci.yml) runs the cognition suite on
+pull requests, pushes to main and develop, and nightly at 03:00 UTC. Its
+[codec tests](../tests/unit/cognition/test_experience_codec.py) exercise
+the full encode, decode and re-encode comparison on synthetic data, including
+Unicode boundaries and malformed readings. A conversation regression forbids
+round-trip checks during ordinary turns and checks the recalled quotation.
+No timer or diagnostic worker runs inside Sophia. Run the checks locally with
+`poetry run pytest tests/unit/cognition/test_experience_codec.py`.
 
 ## Conversation evidence
 
