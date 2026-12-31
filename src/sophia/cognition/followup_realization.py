@@ -265,8 +265,10 @@ class FollowupCommunicationWorker:
             return previous
         output = _output_experience(action, realization, observed_at)
         receipt = self._experiences.admit(output)
-        if self._existing_output(action, action_receipt) != receipt:
-            raise CorruptExperienceStore("realized output readback disagrees")
+        self._experiences.verify_admission(
+            output, receipt, inspect=self._journal.inspect_entry
+        )
+        verify_followup_output(action, action_receipt, output, receipt)
         return receipt
 
     async def run_once(self, client: httpx.AsyncClient) -> int:

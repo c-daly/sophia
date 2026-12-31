@@ -5,14 +5,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import Literal
 
 import numpy as np
 import torch
-from cliste.codecs.text import read_utf8, utf8_vectors
+from cliste.codecs.text import SequenceCodebook, read_utf8, utf8_vectors
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -93,6 +93,10 @@ class Experience(BaseModel):
         data = self.model_dump(mode="json", exclude={"content_json"})
         data["content"] = self.content
         return canonical_json(data)
+
+    def source_digest(self) -> str:
+        """Bind the decoded event, including its provenance, to the original input."""
+        return hashlib.sha256(self.wire_text().encode("utf-8")).hexdigest()
 
     def utterance(self) -> str | None:
         """Use the actual utterance once, excluding request history and context copies."""
@@ -200,6 +204,29 @@ class EncodedExperience:
     cues: bytes
     codec_version: str = CODEC_VERSION
     text_cue_codec: str | None = None
+    _fresh_provenance: str | None = field(
+        default=None, init=False, compare=False, repr=False
+    )
+
+    @classmethod
+    def from_source(
+        cls,
+        experience: Experience,
+        cues: torch.Tensor | None,
+        text_cue_codec: str | None,
+    ) -> EncodedExperience:
+        """Split once and keep provenance only on the immutable encoder result."""
+        text, provenance = experience.split_material()
+        encoded = cls(
+            experience=experience,
+            text_cue_codec=text_cue_codec,
+            material=vector_bytes(utf8_vectors(text, dim=WIDTH)),
+            cues=vector_bytes(cues, allow_empty=True) if cues is not None else b"",
+        )
+        # This init=False field cannot be supplied by a journal or carried over
+        # by dataclasses.replace when either the event or the rows change.
+        object.__setattr__(encoded, "_fresh_provenance", provenance)
+        return encoded
 
     @property
     def derived_text_cues(self) -> bool:
@@ -269,16 +296,14 @@ class EncodedExperience:
 
     @cached_property
     def _decoded_material(self) -> str:
-        """Reuse one decode through encoding, admission and receipt creation.
-
-        Each journal load or dataclass replacement creates a fresh record.
-        The cached value lives only on this instance. Journal serialization is unchanged.
-        """
+        """Strictly validate imported material once per immutable record."""
         text: str = read_utf8(vector_rows(self.material))
         return text
 
     def verified_provenance(self) -> str | None:
         """Recover the exact original split for receipt reconstruction."""
+        if self._fresh_provenance is not None:
+            return self._fresh_provenance
         # A caller supplying a mutable buffer must get a fresh read on every check.
         text = (
             self._decoded_material
@@ -301,16 +326,9 @@ class ExperienceEncoder:
         text = experience.utterance() if cues is None else None
         if text is not None:
             cues = text_cues(text, WIDTH)
-        encoded = EncodedExperience(
-            experience=experience,
-            text_cue_codec=TEXT_CUE_CODEC if text is not None else None,
-            material=vector_bytes(
-                utf8_vectors(experience.split_material()[0], dim=WIDTH)
-            ),
-            cues=vector_bytes(cues, allow_empty=True) if cues is not None else b"",
+        return EncodedExperience.from_source(
+            experience, cues, TEXT_CUE_CODEC if text is not None else None
         )
-        encoded.validate()
-        return encoded
 
 
 class AdmissionReceipt(BaseModel):
@@ -329,6 +347,9 @@ class AdmissionReceipt(BaseModel):
     status: Literal["committed"] = "committed"
     # Stored alongside the journal receipt. Never an input to Cliste or a public projection.
     provenance: str | None = Field(default=None, repr=False, exclude=True)
+    source_digest: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", repr=False, exclude=True
+    )
 
     def in_conversation(self, conversation_id: str) -> bool:
         """Join a verified receipt to its conversation after Cliste returns it."""
@@ -339,11 +360,14 @@ class AdmissionReceipt(BaseModel):
         )
 
     def to_bytes(self) -> bytes:
-        if self.provenance is None:
+        if self.provenance is None and self.source_digest is None:
             return self.model_dump_json().encode("utf-8")
-        return canonical_json(
-            {**self.model_dump(mode="json"), "provenance": self.provenance}
-        ).encode("utf-8")
+        data = self.model_dump(mode="json")
+        if self.provenance is not None:
+            data["provenance"] = self.provenance
+        if self.source_digest is not None:
+            data["source_digest"] = self.source_digest
+        return canonical_json(data).encode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -365,6 +389,69 @@ class DecodedExperience:
     cues: torch.Tensor
 
 
+@lru_cache(maxsize=1)
+def _byte_codebook() -> SequenceCodebook:
+    """Cliste codecs 0.3.1 digital alphabet for utf8_vectors at Sophia's width."""
+    # One Latin-1 index per possible UTF-8 octet. The public row decoder
+    # discovers EOS without the full reader's encode-and-compare pass.
+    alphabet = "".join(chr(i) for i in range(245) if i not in (192, 193))
+    return SequenceCodebook(alphabet, dim=WIDTH, seed=19018)
+
+
+_DECODE_BATCH = 16
+
+
+@lru_cache(maxsize=1)
+def _byte_tables() -> tuple[torch.Tensor, torch.Tensor]:
+    """Cache only fixed position keys and character prototypes, never event data."""
+    codec = _byte_codebook()
+    # utf8_vectors at width 2048 holds up to 31 bytes plus an end pointer.
+    positions = codec.positions(torch.arange(WIDTH // 64)).conj_physical()
+    prototypes = torch.view_as_real(codec.prototypes).flatten(1).T
+    return positions, prototypes
+
+
+@torch.no_grad()
+def _decode_byte_batch(rows: torch.Tensor) -> str:
+    """Score every position of a bounded block against the complete byte alphabet."""
+    if rows.dtype != torch.complex64 or not torch.isfinite(rows).all():
+        raise ValueError("expected finite complex64 rows")
+    codec = _byte_codebook()
+    positions, prototypes = _byte_tables()
+    probes = rows[:, None, :] * positions
+    # Re(a * conj(b)) = a.real * b.real + a.imag * b.imag. Only the
+    # winning symbol is needed, so the positive scale 1 / WIDTH cancels.
+    with torch.autocast("cpu", enabled=False):
+        scores = torch.view_as_real(probes).flatten(2) @ prototypes
+    chunks = []
+    for indices in scores.argmax(dim=-1).tolist():
+        try:
+            end = indices.index(codec.end_id)
+        except ValueError as error:
+            raise ValueError("missing end of retained text") from error
+        word = "".join(codec.alphabet[i] for i in indices[:end])
+        chunks.append(word.encode("latin1").decode("utf-8"))
+    return "".join(chunks)
+
+
+def _read_retained_text(material: torch.Tensor, batched: bool = False) -> str:
+    """Decode receipt-checked rows once. Never use the journal as the answer."""
+    if material.ndim != 2 or material.shape[1] != WIDTH or not len(material):
+        raise ValueError("invalid retained material shape")
+    if batched and material.device.type == "cpu":
+        return "".join(
+            _decode_byte_batch(rows) for rows in material.split(_DECODE_BATCH)
+        )
+    codec = _byte_codebook()
+    chunks = []
+    for row in material:
+        result = codec.decode(row)
+        if not result["terminated"]:
+            raise ValueError("missing end of retained text")
+        chunks.append(result["text"].encode("latin1").decode("utf-8"))
+    return "".join(chunks)
+
+
 class ExperienceDecoder:
     """Read the actual retained material; the journal is never a readback source."""
 
@@ -377,7 +464,13 @@ class ExperienceDecoder:
             or content_digest(recalled.cues) != receipt.cue_members_digest
         ):
             raise ValueError("recalled members disagree with their durable receipt")
-        text = read_utf8(recalled.material)
+        # Only use the batched reduction when the reconstructed event can
+        # be checked independently against its original source digest.
+        text = _read_retained_text(
+            recalled.material,
+            receipt.codec_version == CODEC_VERSION
+            and receipt.source_digest is not None,
+        )
         if receipt.codec_version == LEGACY_CODEC_VERSION:
             experience = Experience.from_wire_text(text)
         else:
@@ -386,6 +479,11 @@ class ExperienceDecoder:
             experience = Experience.from_material(
                 text, receipt.provenance, receipt.codec_version
             )
+        if (
+            receipt.source_digest is not None
+            and experience.source_digest() != receipt.source_digest
+        ):
+            raise ValueError("decoded experience disagrees with its source digest")
         if (experience.life_id, experience.event_id, experience.occurred_at) != (
             receipt.life_id,
             receipt.event_id,

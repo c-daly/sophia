@@ -137,10 +137,7 @@ class LanguageDecisionPublisher:
                     raise LanguageDecisionConflict(
                         "conflicting decision identity"
                     ) from error
-                # Admission returns a durable receipt. Read the actual retained
-                # occurrence before exposing it through the delivery cache.
-                if self._experiences.readback(receipt).experience != experience:
-                    raise CorruptExperienceStore("retained decision material disagrees")
+                self._experiences.verify_admission(experience, receipt)
             else:
                 retained, receipt = self._readback(decision.life_id, entry)
                 if retained != experience:
@@ -195,6 +192,12 @@ class LanguageDecisionPublisher:
         if life_id != self._experiences.life_id:
             raise CorruptExperienceStore("retained receipt belongs to another life")
         return self._experiences.read_committed_occurrence(entry)
+
+    def verify_admission(self, expected: Experience, receipt: AdmissionReceipt) -> None:
+        """Verify a just-written action against both journal and memory."""
+        self._experiences.verify_admission(
+            expected, receipt, inspect=self._journal.inspect_entry
+        )
 
     def read_occurrence(
         self, event_id: str

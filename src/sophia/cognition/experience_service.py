@@ -15,6 +15,7 @@ from opentelemetry.trace import StatusCode
 
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.experience import (
+    CODEC_VERSION,
     AdmissionReceipt,
     DecodedExperience,
     Experience,
@@ -144,10 +145,34 @@ class ExperienceCoordinator:
         """Decode the actual retained occurrence addressed by a durable receipt."""
         return self._decoder.decode(self._memory.readback(receipt))
 
-    def read_committed_occurrence(
+    def verify_admission(
+        self,
+        expected: Experience,
+        receipt: AdmissionReceipt,
+        *,
+        inspect: Callable[[str, str], JournalReadRecord | None] | None = None,
+    ) -> None:
+        """Check a known write against retained rows without decoding it for a test."""
+        if inspect is not None:
+            entry = inspect(expected.life_id, expected.event_id)
+            if entry is None or self._committed_entry(entry) != (expected, receipt):
+                raise CorruptExperienceStore("journal disagrees with admission")
+        # readback verifies active ownership, both wholes, members, cues and time.
+        retained = self._memory.readback(receipt)
+        if receipt.source_digest is None or receipt.codec_version != CODEC_VERSION:
+            # A retry against an older receipt needs the actual content.
+            matches = self._decoder.decode(retained).experience == expected
+        else:
+            matches = (
+                receipt.source_digest == expected.source_digest()
+                and receipt.provenance == expected.split_material()[1]
+            )
+        if not matches:
+            raise CorruptExperienceStore("retained admission disagrees with source")
+
+    def _committed_entry(
         self, entry: JournalReadRecord
     ) -> tuple[Experience, AdmissionReceipt]:
-        """Verify journal identity and actual retained material in the active life."""
         if entry.receipt is None or entry.payload is None:
             raise CorruptExperienceStore("required occurrence is not committed")
         try:
@@ -165,6 +190,13 @@ class ExperienceCoordinator:
             entry.sequence,
         ):
             raise CorruptExperienceStore("retained receipt identity disagrees")
+        return journal_experience, receipt
+
+    def read_committed_occurrence(
+        self, entry: JournalReadRecord
+    ) -> tuple[Experience, AdmissionReceipt]:
+        """Verify journal identity and actual retained material in the active life."""
+        journal_experience, receipt = self._committed_entry(entry)
         decoded = self.readback(receipt)
         if decoded.experience != journal_experience:
             raise CorruptExperienceStore("retained experience disagrees with journal")

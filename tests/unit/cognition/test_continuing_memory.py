@@ -40,7 +40,8 @@ pytestmark = pytest.mark.unit
 class JournalDouble:
     """A small persistence test double with explicit uncertain-commit failures."""
 
-    def __init__(self):
+    def __init__(self, life_id="test-life"):
+        self.life_id = life_id
         self.lease_seconds = 120
         self.writer = None
         self.entries: list[JournalEntry] = []
@@ -48,12 +49,12 @@ class JournalDouble:
         self.fail = None
 
     def claim(self, life_id, writer_id):
-        assert life_id == "test-life"
+        assert life_id == self.life_id
         assert self.writer is None
         self.writer = writer_id
 
     def renew(self, life_id, writer_id):
-        assert life_id == "test-life" and self.writer == writer_id
+        assert life_id == self.life_id and self.writer == writer_id
 
     def run_owned(self, life_id, writer_id, operation):
         self.renew(life_id, writer_id)
@@ -744,7 +745,7 @@ def test_encoded_material_rejects_mismatched_payload_and_invalid_vectors():
         encoder.encode(experience("1"), torch.ones(1, 2048))
 
 
-def test_admission_decodes_once_and_rechecks_each_journal_load(monkeypatch):
+def test_admission_skips_self_test_and_rechecks_each_journal_load(monkeypatch):
     reads = []
 
     def count_read(rows):
@@ -757,9 +758,9 @@ def test_admission_decodes_once_and_rechecks_each_journal_load(monkeypatch):
     try:
         event = experience("1", "first reading")
         receipt = coordinator(memory).admit(event)
-        assert len(reads) == 1
+        assert not reads
         payload = journal.entries[0].payload
-        for expected in (2, 3):
+        for expected in (1, 2):
             restored = EncodedExperience.from_bytes(payload)
             assert restored.verified_provenance() == receipt.provenance
             assert restored.to_bytes() == payload

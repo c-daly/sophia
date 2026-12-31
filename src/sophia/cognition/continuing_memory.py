@@ -254,6 +254,7 @@ class ContinuingMemory:
             sequence=sequence,
             codec_version=encoded.codec_version,
             provenance=encoded.verified_provenance(),
+            source_digest=encoded.experience.source_digest(),
             whole_digest=content_digest(whole),
             material_digest=content_digest(material),
             material_members_digest=content_digest(material_rows),
@@ -402,10 +403,13 @@ class ContinuingMemory:
             self._store.complete(
                 self._life_id, self._writer_id, entry.sequence, receipt.to_bytes()
             )
-        elif (
-            self._read_receipt(entry.sequence, entry.event_id, entry.receipt) != receipt
-        ):
-            raise ValueError("replayed memory disagrees with its durable receipt")
+        else:
+            saved = self._read_receipt(entry.sequence, entry.event_id, entry.receipt)
+            if saved.source_digest is None:
+                # Keep older receipts byte-compatible after strict journal replay.
+                receipt = receipt.model_copy(update={"source_digest": None})
+            if saved != receipt:
+                raise ValueError("replayed memory disagrees with its durable receipt")
         return receipt
 
     def _ensure_ready(self) -> None:

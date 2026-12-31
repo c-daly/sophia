@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import torch
 
+from sophia.cognition.body_identity import BodyIdentity
 from sophia.cognition.experience import (
     LEGACY_CODEC_VERSION,
     WIDTH,
@@ -54,21 +55,10 @@ def _legacy_action_cue(
     return torch.polar(torch.ones_like(phase), phase).unsqueeze(0)
 
 
-class BodyEffectLoop:
-    """Retain measured body feedback and recall settled effects for a local range goal.
+class RangeAndSetpointEffects:
+    """Interpret Skala-style feedback without making any action decisions."""
 
-    Exploration opportunities and the desired sign of range change are supplied
-    externally. The policy uses only the described interface and its experiences.
-    """
-
-    def __init__(self, memory: ExperienceCoordinator, body: BodySession) -> None:
-        self.memory = memory
-        self.body = body
-        manifest = body.describe()
-        self.session_id = manifest["entity_id"]
-        self.interface = {
-            key: manifest[key] for key in ("sensors", "actuators", "clock")
-        }
+    def __init__(self, manifest: dict[str, Any]) -> None:
         sensors = {s["name"]: s for s in manifest["sensors"]}
         self.setpoints = {
             a["name"]: a["feedback"]
@@ -87,32 +77,6 @@ class BodyEffectLoop:
         ]
         if not self.front and not self.setpoints:
             raise ValueError("range sensor has no front-facing samples")
-        self.active = True
-
-    def _record(
-        self,
-        kind: ExperienceKind,
-        role: str,
-        request_id: str,
-        content: dict[str, Any],
-        *,
-        related: tuple[str, ...] = (),
-        cues: torch.Tensor | None = None,
-    ) -> str:
-        event = Experience(
-            life_id=self.memory.life_id,
-            event_id=uuid4().hex,
-            conversation_id=self.session_id,
-            request_id=request_id,
-            kind=kind,
-            source="body" if kind == ExperienceKind.OBSERVATION else "sophia",
-            role=role,
-            occurred_at=datetime.now(timezone.utc),
-            related_event_ids=related,
-            content_json=canonical_json(content),
-        )
-        self.memory.admit(event, cues)
-        return event.event_id
 
     def _range(self, observation: dict[str, Any]) -> float:
         scan = observation["observation"]["range_scan"]
@@ -126,7 +90,7 @@ class BodyEffectLoop:
             raise ValueError("front range unavailable")
         return float(mean(samples))
 
-    def _effect(self, command: dict[str, Any], reply: dict[str, Any]) -> float | None:
+    def measure(self, command: dict[str, Any], reply: dict[str, Any]) -> float | None:
         before = reply["before"]
         if not before["capture_time"] < reply["capture_time"]:
             raise ValueError("movement lacks fresh feedback")
@@ -160,6 +124,54 @@ class BodyEffectLoop:
         if reply.get("settled") is not True or not self.front:
             raise ValueError("movement lacks fresh settled feedback")
         return self._range(reply) - self._range(before)
+
+
+class BodyEffectLoop:
+    """Retain measured body feedback and recall settled effects for a local range goal.
+
+    Exploration opportunities and the desired sign of range change are supplied
+    externally. The policy uses only the described interface and its experiences.
+    """
+
+    def __init__(self, memory: ExperienceCoordinator, body: BodySession) -> None:
+        self.memory = memory
+        self.body = body
+        manifest = body.describe()
+        self.identity = BodyIdentity.bind(manifest, memory.life_id)
+        self.session_id = self.identity.session_id
+        self.interface = {
+            key: manifest[key] for key in ("sensors", "actuators", "clock")
+        }
+        self.effects = RangeAndSetpointEffects(manifest)
+        self.setpoints = self.effects.setpoints
+        self.active = True
+
+    def _record(
+        self,
+        kind: ExperienceKind,
+        role: str,
+        request_id: str,
+        content: dict[str, Any],
+        *,
+        related: tuple[str, ...] = (),
+        cues: torch.Tensor | None = None,
+    ) -> str:
+        if self.identity.body_id is not None:
+            content = {**content, "body_id": self.identity.body_id}
+        event = Experience(
+            life_id=self.memory.life_id,
+            event_id=uuid4().hex,
+            conversation_id=self.session_id,
+            request_id=request_id,
+            kind=kind,
+            source="body" if kind == ExperienceKind.OBSERVATION else "sophia",
+            role=role,
+            occurred_at=datetime.now(timezone.utc),
+            related_event_ids=related,
+            content_json=canonical_json(content),
+        )
+        self.memory.admit(event, cues)
+        return event.event_id
 
     def predict(self, command: dict[str, Any]) -> dict[str, Any]:
         """Recover actual action outcomes and the occurrences supporting a prediction."""
@@ -236,6 +248,11 @@ class BodyEffectLoop:
             raise RuntimeError("body session requires operator recovery")
         request_id = uuid4().hex
         try:
+            if (
+                BodyIdentity.bind(self.body.describe(), self.memory.life_id)
+                != self.identity
+            ):
+                raise ValueError("body session changed")
             self.memory.ensure_ready()
             intent = self._record(
                 ExperienceKind.OUTPUT,
@@ -251,9 +268,13 @@ class BodyEffectLoop:
         result: dict[str, Any] = {"command": command}
         try:
             feedback = self.body.execute(command)
+            self.identity.check(feedback)
+            self.identity.check(feedback["before"])
             canonical_json(feedback)
             result["feedback"] = feedback
-            result.update(status="observed", effect=self._effect(command, feedback))
+            result.update(
+                status="observed", effect=self.effects.measure(command, feedback)
+            )
         except Exception as exc:
             result.update(status="uncertain", reason=str(exc), effect=None)
             close_error = self._release()
