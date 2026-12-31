@@ -100,6 +100,8 @@ class BodyMemories:
 
     def __init__(self) -> None:
         self._owners: dict[str, ExperienceService | None] = {}
+        self._reads: dict[str, asyncio.Task[BodyRecall]] = {}
+        self._closing: dict[str, asyncio.Task[None]] = {}
         self._connected: set[str] = set()
         self._lock = Lock()
 
@@ -179,15 +181,29 @@ class BodyMemories:
         cue = observation_cue(sensor, value=value)
 
         async def search(name: str) -> BodyRecall:
-            owner = self._owners.get(name)
-            if owner is None:
-                return BodyRecall(name, "unavailable")
-            memory = owner.coordinator
+            def finished(task: asyncio.Task[BodyRecall]) -> None:
+                del self._reads[name]
+                if not task.cancelled():
+                    # A timed-out caller can no longer observe a late failure.
+                    task.exception()
+
             try:
                 async with asyncio.timeout(timeout):
-                    return await asyncio.to_thread(
-                        _read, name, memory, cue, sensor, value
+                    # A timeout cannot stop a thread. Wait for the previous read
+                    # within this caller's budget, without reusing its answer.
+                    while name in self._reads and self._owners.get(name) is not None:
+                        await asyncio.wait([self._reads[name]])
+                    owner = self._owners.get(name)
+                    if owner is None:
+                        return BodyRecall(name, "unavailable")
+                    task = asyncio.create_task(
+                        asyncio.to_thread(
+                            _read, name, owner.coordinator, cue, sensor, value
+                        )
                     )
+                    self._reads[name] = task
+                    task.add_done_callback(finished)
+                    return await asyncio.shield(task)
             except (OwnershipError, ConnectionError, TimeoutError) as exc:
                 return BodyRecall(name, "unavailable", error=type(exc).__name__)
             except Exception as exc:
@@ -196,11 +212,25 @@ class BodyMemories:
         results = await asyncio.gather(*(search(name) for name in names))
         return {result.body_id: result for result in results}
 
+    async def _drain(self, body_id: str, owner: ExperienceService) -> None:
+        if body_id in self._reads:
+            await asyncio.wait([self._reads[body_id]])
+        await owner.close()
+
     async def close_body(self, body_id: str) -> None:
+        """Stop admitting reads before draining the worker and releasing its lease."""
         owner = self._owners[body_id]
         if owner is not None:
             self._owners[body_id] = None
-            await owner.close()
+            self._closing[body_id] = asyncio.create_task(self._drain(body_id, owner))
+        if closing := self._closing.get(body_id):
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.shield(closing)
+                finally:
+                    raise
 
     async def close(self) -> None:
         """Attempt release of every lease, including after a shutdown error."""

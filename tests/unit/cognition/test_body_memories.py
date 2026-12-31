@@ -1,5 +1,6 @@
 """One native query across independent ordinary memory owners."""
 
+import asyncio
 from threading import Barrier, Event
 
 import pytest
@@ -148,10 +149,13 @@ async def test_wrong_owner_cannot_be_relabelled_as_a_local_answer(stores, monkey
 async def test_unresponsive_source_cannot_erase_a_completed_search(stores, monkeypatch):
     memories = await BodyMemories.start(None, "db", ["empty", "slow"])
     release = Event()
+    calls = []
+    closing = None
 
     def blocked(cues):
-        release.wait(timeout=5)
-        return ()
+        calls.append(cues)
+        assert release.wait(timeout=10)
+        raise ValueError("late read failure")
 
     try:
         monkeypatch.setattr(memories.coordinator("slow"), "recall", blocked)
@@ -159,6 +163,59 @@ async def test_unresponsive_source_cannot_erase_a_completed_search(stores, monke
         assert result["slow"].status == "unavailable"
         assert result["slow"].error == "TimeoutError"
         assert result["empty"].status == "no_match"
+        retries = await asyncio.gather(
+            *(memories.recall(timeout=0.25) for _ in range(3))
+        )
+        assert all(r["slow"].status == "unavailable" for r in retries)
+        assert all(r["empty"].status == "no_match" for r in retries)
+        assert len(calls) == 1
+
+        closing = asyncio.create_task(memories.close())
+        async with asyncio.timeout(5):
+            while stores["body:empty"].writer is not None:
+                await asyncio.sleep(0.01)
+        assert not closing.done()
+        assert stores["body:slow"].writer is not None
+        assert (await memories.recall(["slow"]))["slow"].status == "unavailable"
+    finally:
+        release.set()
+        if closing is not None:
+            await closing
+        await memories.close()
+    assert stores["body:slow"].writer is None
+
+
+async def test_cancelled_search_keeps_its_slot_until_the_worker_finishes(
+    stores, monkeypatch
+):
+    memories = await BodyMemories.start(None, "db", ["A"])
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    release = Event()
+    calls = []
+
+    def read(cues):
+        calls.append(cues)
+        if len(calls) == 1:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(timeout=10)
+            raise ValueError("abandoned search")
+        return ()
+
+    try:
+        monkeypatch.setattr(memories.coordinator("A"), "recall", read)
+        first = asyncio.create_task(memories.recall())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert (await memories.recall(timeout=0.1))["A"].error == "TimeoutError"
+        assert len(calls) == 1
+        release.set()
+        assert (await memories.recall(sensor="imu", timeout=5))[
+            "A"
+        ].status == "no_match"
+        assert len(calls) == 2
     finally:
         release.set()
         await memories.close()
