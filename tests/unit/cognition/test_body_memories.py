@@ -1,6 +1,6 @@
 """One native query across independent ordinary memory owners."""
 
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 
@@ -128,4 +128,37 @@ async def test_parallel_calls_and_failed_read_do_not_erase_healthy_result(
         assert results["B"].status == "failed"
         assert results["B"].error == "ValueError"
     finally:
+        await memories.close()
+
+
+async def test_wrong_owner_cannot_be_relabelled_as_a_local_answer(stores, monkeypatch):
+    memories = await BodyMemories.start(None, "db", ["A", "B"])
+    try:
+        capture(memories, "A", [2, 1], "session")
+        monkeypatch.setattr(
+            memories.coordinator("B"), "recall", memories.coordinator("A").recall
+        )
+        result = await memories.recall()
+        assert result["A"].status == "supported"
+        assert result["B"].status == "failed" and not result["B"].evidence
+    finally:
+        await memories.close()
+
+
+async def test_unresponsive_source_cannot_erase_a_completed_search(stores, monkeypatch):
+    memories = await BodyMemories.start(None, "db", ["empty", "slow"])
+    release = Event()
+
+    def blocked(cues):
+        release.wait(timeout=5)
+        return ()
+
+    try:
+        monkeypatch.setattr(memories.coordinator("slow"), "recall", blocked)
+        result = await memories.recall(timeout=1)
+        assert result["slow"].status == "unavailable"
+        assert result["slow"].error == "TimeoutError"
+        assert result["empty"].status == "no_match"
+    finally:
+        release.set()
         await memories.close()
