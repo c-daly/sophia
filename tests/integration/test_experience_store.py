@@ -1278,10 +1278,23 @@ def test_real_owner_renews_short_lease_while_restore_validation_is_blocked(
         revived.close()
 
 
+@pytest.mark.parametrize("with_body", [False, True])
 async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before_hcg_close(
-    isolated_life, monkeypatch, tmp_path
+    isolated_life, monkeypatch, tmp_path, with_body, request
 ):
     driver, life = isolated_life
+    body_life = "body:" + life
+
+    def remove_empty_body():
+        with driver.session(database="neo4j") as session:
+            session.run(
+                "MATCH (l:SophiaMemoryLife {life_id:$name}) DELETE l",
+                name=body_life,
+            ).consume()
+
+    if with_body:
+        request.addfinalizer(remove_empty_body)
+    monkeypatch.setenv("SOPHIA_BODY_IDS", canonical_json([life] if with_body else []))
     api = importlib.import_module("sophia.api.app")
     milvus = importlib.import_module("logos_hcg.sync")
     queue_module = importlib.import_module("sophia.feedback.proposal_queue")
@@ -1344,6 +1357,13 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
                     life=life,
                 ).single(strict=True)
             assert state["writer"] is None and state["sequence"] == 1
+            if with_body:
+                with driver.session(database=self.database) as session:
+                    body = session.run(
+                        "MATCH (l:SophiaMemoryLife {life_id:$name}) RETURN l.writer_id AS writer",
+                        name=body_life,
+                    ).single(strict=True)
+                assert body["writer"] is None
             order.append("hcg-close-after-checkpoint")
 
     class IdleWorker:
@@ -1429,6 +1449,11 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
     async with active.router.lifespan_context(active):
         await asyncio.sleep(0)
         coordinator = active.state.experience_coordinator
+        if with_body:
+            result = await active.state.body_memories.recall()
+            assert result[life].status == "no_match"
+        else:
+            assert active.state.body_memories is None
         receipt = coordinator.admit(experience, cue)
         assert coordinator.recall(cue)[0].receipt == receipt
         with driver.session(database="neo4j") as session:
@@ -1438,6 +1463,7 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
             ).single(strict=True)
             assert saved["checkpoint"] is None
     assert active.state.experience_coordinator is None
+    assert active.state.body_memories is None
 
     active = api.create_app()
     async with active.router.lifespan_context(active):

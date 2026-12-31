@@ -427,6 +427,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 yield
     finally:
         app.state.experience_coordinator = None
+        app.state.body_memories = None
         app.state.delivery_coordinator = None
         app.state.cognitive_inspector = None
         app.state.conversation_transcript = None
@@ -953,6 +954,13 @@ async def _service_lifespan(
         # A disconnected HTTP client can leave a worker decoding a receipt.
         # Join it before releasing the owner, as well as on exceptional exit.
         await app.state.conversation_transcript.close()
+    if app.state.body_memories is not None:
+        try:
+            await app.state.body_memories.close()
+        except Exception:
+            logger.exception("Error closing body memories")
+        finally:
+            app.state.body_memories = None
     if experience_service is not None:
         try:
             await experience_service.close()
