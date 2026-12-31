@@ -242,40 +242,40 @@ class Planner:
         return plan_steps
 
     def _trace_prerequisites(self, action_id: str) -> List[Dict[str, Any]]:
-        """Trace prerequisites for an action using backward chaining.
+        """Return prerequisites in execution order, or no plan for a cycle."""
+        # Preserve the original node insertion order even when edges were added
+        # in a different order. Only the chosen action's ancestors must be acyclic.
+        parents: dict[str, list[str]] = {}
+        for source in self._kg._nodes:
+            for edge in self._kg.get_edges_from(source):
+                if edge.relation.upper() == "ENABLES":
+                    parents.setdefault(edge.target, []).append(source)
 
-        Args:
-            action_id: ID of the action to trace
+        plan: list[Step] = []
+        active: set[str] = set()
+        complete: set[str] = set()
+        pending = [(action_id, False)]
 
-        Returns:
-            Ordered list of actions leading to the target action
-        """
-        plan: List[Dict[str, Any]] = []
-        visited = set()
+        while pending:
+            current, leaving = pending.pop()
+            if leaving:
+                active.remove(current)
+                complete.add(current)
+                node = self._kg.get_node(current)
+                if node:
+                    plan.append(self._action_step(node))
+                continue
 
-        def trace(current_id: str) -> None:
-            if current_id in visited:
-                return
-            visited.add(current_id)
+            if current in complete:
+                continue  # A shared prerequisite has already run.
+            if current in active:
+                return []  # Discard even a valid prefix and try the next achiever.
 
-            # Find actions that enable this action
-            prerequisites = []
-            for node_id in self._kg._nodes.keys():
-                edges = self._kg.get_edges_from(node_id)
-                for edge in edges:
-                    if edge.target == current_id and edge.relation.upper() == "ENABLES":
-                        prerequisites.append(node_id)
+            active.add(current)
+            pending.append((current, True))
+            for parent in reversed(parents.get(current, [])):
+                pending.append((parent, False))
 
-            # Recursively trace prerequisites
-            for prereq_id in prerequisites:
-                trace(prereq_id)
-
-            # Add current action to plan
-            node = self._kg.get_node(current_id)
-            if node:
-                plan.append(self._action_step(node))
-
-        trace(action_id)
         return plan
 
     @staticmethod
