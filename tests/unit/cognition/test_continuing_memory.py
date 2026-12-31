@@ -40,7 +40,8 @@ pytestmark = pytest.mark.unit
 class JournalDouble:
     """A small persistence test double with explicit uncertain-commit failures."""
 
-    def __init__(self):
+    def __init__(self, life_id="test-life"):
+        self.life_id = life_id
         self.lease_seconds = 120
         self.writer = None
         self.entries: list[JournalEntry] = []
@@ -48,12 +49,12 @@ class JournalDouble:
         self.fail = None
 
     def claim(self, life_id, writer_id):
-        assert life_id == "test-life"
+        assert life_id == self.life_id
         assert self.writer is None
         self.writer = writer_id
 
     def renew(self, life_id, writer_id):
-        assert life_id == "test-life" and self.writer == writer_id
+        assert life_id == self.life_id and self.writer == writer_id
 
     def run_owned(self, life_id, writer_id, operation):
         self.renew(life_id, writer_id)

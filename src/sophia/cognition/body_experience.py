@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import torch
 
+from sophia.cognition.body_identity import BodyIdentity
 from sophia.cognition.experience import (
     LEGACY_CODEC_VERSION,
     WIDTH,
@@ -65,7 +66,8 @@ class BodyEffectLoop:
         self.memory = memory
         self.body = body
         manifest = body.describe()
-        self.session_id = manifest["entity_id"]
+        self.identity = BodyIdentity.bind(manifest, memory.life_id)
+        self.session_id = self.identity.session_id
         self.interface = {
             key: manifest[key] for key in ("sensors", "actuators", "clock")
         }
@@ -99,6 +101,8 @@ class BodyEffectLoop:
         related: tuple[str, ...] = (),
         cues: torch.Tensor | None = None,
     ) -> str:
+        if self.identity.body_id is not None:
+            content = {**content, "body_id": self.identity.body_id}
         event = Experience(
             life_id=self.memory.life_id,
             event_id=uuid4().hex,
@@ -236,6 +240,11 @@ class BodyEffectLoop:
             raise RuntimeError("body session requires operator recovery")
         request_id = uuid4().hex
         try:
+            if (
+                BodyIdentity.bind(self.body.describe(), self.memory.life_id)
+                != self.identity
+            ):
+                raise ValueError("body session changed")
             self.memory.ensure_ready()
             intent = self._record(
                 ExperienceKind.OUTPUT,
@@ -251,6 +260,8 @@ class BodyEffectLoop:
         result: dict[str, Any] = {"command": command}
         try:
             feedback = self.body.execute(command)
+            self.identity.check(feedback)
+            self.identity.check(feedback["before"])
             canonical_json(feedback)
             result["feedback"] = feedback
             result.update(status="observed", effect=self._effect(command, feedback))
