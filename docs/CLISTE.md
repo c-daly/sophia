@@ -136,9 +136,17 @@ the digest. The digest cannot supply missing content. Existing receipts
 remain readable with their original member and identity checks. No existing
 receipt is rewritten to add a source digest.
 
-The reader uses the public row decoder with the byte alphabet and seed of
-the locked Cliste codecs 0.3.1 representation. Review those parameters when
-changing the wheel. Journal recovery and validation of imported or replaced
+For current CPU receipts with a source digest, Sophia scores up to 16 rows
+together with PyTorch. At width 2,048 each row holds up to 31 UTF-8 bytes
+and an end symbol. Only fixed position keys and character prototypes are
+reused. A full block of complex probes occupies 8 MiB per active reader.
+Each row still needs its own end symbol and valid UTF-8, and the reconstructed
+event must match the source digest. The stored representation is unchanged.
+
+Older receipts and other devices use the public row decoder. Both paths use
+the byte alphabet, seed and position keys of the locked Cliste codecs 0.3.1
+representation. Review those parameters and the row capacity when changing
+the wheel. Journal recovery and validation of imported or replaced
 records retain the strict reader. Restoring after a failed write can still
 require that integrity check on the next request.
 

@@ -398,10 +398,50 @@ def _byte_codebook() -> SequenceCodebook:
     return SequenceCodebook(alphabet, dim=WIDTH, seed=19018)
 
 
-def _read_retained_text(material: torch.Tensor) -> str:
+_DECODE_BATCH = 16
+
+
+@lru_cache(maxsize=1)
+def _byte_tables() -> tuple[torch.Tensor, torch.Tensor]:
+    """Cache only fixed position keys and character prototypes, never event data."""
+    codec = _byte_codebook()
+    # utf8_vectors at width 2048 holds up to 31 bytes plus an end pointer.
+    positions = codec.positions(torch.arange(WIDTH // 64)).conj_physical()
+    prototypes = torch.view_as_real(codec.prototypes).flatten(1).T
+    return positions, prototypes
+
+
+@torch.no_grad()
+def _decode_byte_batch(rows: torch.Tensor) -> str:
+    """Score every position of a bounded block against the complete byte alphabet."""
+    if rows.dtype != torch.complex64 or not torch.isfinite(rows).all():
+        raise ValueError("expected finite complex64 rows")
+    codec = _byte_codebook()
+    positions, prototypes = _byte_tables()
+    probes = rows[:, None, :] * positions
+    # Re(a * conj(b)) = a.real * b.real + a.imag * b.imag. Only the
+    # winning symbol is needed, so the positive scale 1 / WIDTH cancels.
+    with torch.autocast("cpu", enabled=False):
+        scores = torch.view_as_real(probes).flatten(2) @ prototypes
+    chunks = []
+    for indices in scores.argmax(dim=-1).tolist():
+        try:
+            end = indices.index(codec.end_id)
+        except ValueError as error:
+            raise ValueError("missing end of retained text") from error
+        word = "".join(codec.alphabet[i] for i in indices[:end])
+        chunks.append(word.encode("latin1").decode("utf-8"))
+    return "".join(chunks)
+
+
+def _read_retained_text(material: torch.Tensor, batched: bool = False) -> str:
     """Decode receipt-checked rows once. Never use the journal as the answer."""
     if material.ndim != 2 or material.shape[1] != WIDTH or not len(material):
         raise ValueError("invalid retained material shape")
+    if batched and material.device.type == "cpu":
+        return "".join(
+            _decode_byte_batch(rows) for rows in material.split(_DECODE_BATCH)
+        )
     codec = _byte_codebook()
     chunks = []
     for row in material:
@@ -424,7 +464,13 @@ class ExperienceDecoder:
             or content_digest(recalled.cues) != receipt.cue_members_digest
         ):
             raise ValueError("recalled members disagree with their durable receipt")
-        text = _read_retained_text(recalled.material)
+        # Only use the batched reduction when the reconstructed event can
+        # be checked independently against its original source digest.
+        text = _read_retained_text(
+            recalled.material,
+            receipt.codec_version == CODEC_VERSION
+            and receipt.source_digest is not None,
+        )
         if receipt.codec_version == LEGACY_CODEC_VERSION:
             experience = Experience.from_wire_text(text)
         else:
