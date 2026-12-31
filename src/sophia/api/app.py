@@ -1,6 +1,7 @@
 """Main FastAPI application for Sophia service."""
 
 import asyncio
+import json
 import os
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -476,6 +477,7 @@ async def _service_lifespan(
     # Startup
     logger.info("Starting Sophia API service...")
     app.state.experience_coordinator = None
+    app.state.body_memories = None
     app.state.delivery_coordinator = None
     app.state.cognitive_inspector = None
     app.state.conversation_transcript = None
@@ -583,6 +585,19 @@ async def _service_lifespan(
         from sophia.operational_inspection import OperationalInspectionRecorder
 
         life_id = get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia") or "sophia"
+        body_ids = json.loads(get_env_value("SOPHIA_BODY_IDS", default="[]") or "[]")
+        if not isinstance(body_ids, list):
+            raise ValueError("SOPHIA_BODY_IDS must be a JSON array of body names")
+        if body_ids:
+            from sophia.cognition.body_identity import body_life_id
+            from sophia.cognition.body_memories import BodyMemories
+
+            if life_id in map(body_life_id, body_ids):
+                raise ValueError("body memory would share Sophia's primary life")
+            app.state.body_memories = await BodyMemories.start(
+                _hcg_client.driver, _hcg_client.database, body_ids
+            )
+            resources.push_async_callback(app.state.body_memories.close)
         operational_recorder = OperationalInspectionRecorder(life_id)
         # Restore the continuing life before starting any proposal consumers.
         try:

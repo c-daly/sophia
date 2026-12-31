@@ -107,7 +107,12 @@ class BodyObservationSession:
             raise ValueError("invalid sensor age policy")
         self._read_payload = read_payload
         self._last_capture = -math.inf
+        self._closed = False
         self._last_times: dict[str, float] = {}
+
+    def close(self) -> None:
+        """Invalidate this reader without closing the borrowed transport."""
+        self._closed = True
 
     def payload(self, sample: dict[str, Any]) -> bytes:
         """Resolve an opaque reference through the body's reader and recheck its bytes."""
@@ -195,6 +200,8 @@ class BodyObservationSession:
 
     def observe(self) -> AdmissionReceipt:
         """Admit only fresh envelopes. Keep missing or unusable modalities explicit."""
+        if self._closed:
+            raise RuntimeError("body observation session is closed")
         if self.body.describe() != self._manifest:
             raise ValueError("body manifest changed during the session")
         frame = self.body.observe()
