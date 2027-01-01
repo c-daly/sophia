@@ -56,58 +56,79 @@ exactly that core version. Check both packages from the locked installation.
 poetry run python -c 'from importlib.metadata import version; from cliste.core.credit import Critic; assert version("cliste-core") == version("cliste-codecs") == "0.3.1"'
 ```
 
-## Contextual reliability in shadow mode
+## Manual contextual reliability report
 
-Once the actor has ranked a choice and the critic has replied,
-[JudgmentHistory](../src/sophia/cognition/goal_evaluation.py) estimates
-whether the desired state will follow. It uses the same recalled feedback
-as the critic, in receipt order, for the exact starting facts, goal and
-choice. The operation adds no recall, separate journal write, conversation
-work or device request. The plan and its eventual feedback carry an
-optional `decision.shadow` snapshot. The planner continues to rank from
-ordinary actor credit. The snapshot is excluded from the assessment cue.
-
-The [estimator](../src/sophia/cognition/reliability.py) learns from the
-observed outcomes following a signal. Even repeated negative advice can
-predict success. It accepts an ordered history for one source and context.
-The first application uses the critic's reply as the signal and observed
-goal attainment as the binary outcome. Oracle feedback, missing desired
-facts and explicitly unresolved trials contribute no evidence. Complete
-historical observations can contribute even if they predate the snapshot.
-
-Version 1 weights the latest resolved matching signal by 1, the preceding
-match by 1/2, then 1/3 and so on. It adds one positive and one negative
-example for smoothing. No support or a tie means abstention. This is an
-initial estimate, with calibration still to be measured. The recorded counts
-allow comparison with simple frequencies in the whole context and among
-matching signals. Only the sign of actor credit is kept as a diagnostic.
-Zero is uncommitted. That sign cannot reconstruct the actor's ranking.
-
-### Read the results
-
-With the same Neo4j configuration as Sophia, run the following from this
-repository. Supply the relevant memory life and database if they differ
-from these defaults.
+Run the [report](../src/sophia/cognition/reliability_report.py) from this
+repository with Sophia's Neo4j connection settings. Supply the memory life
+and database to inspect.
 
 ```bash
 poetry run python -m sophia.cognition.reliability_report --life-id sophia --database neo4j
 ```
 
-The report uses bounded, read-only journal pages through a fixed upper
-sequence. It prints aggregates for actions and pursued prerequisites
-separately. Reviews split into oracle, missing snapshot, unresolved,
-abstained, correct and wrong, in that order. Pending rows have no completed
-receipt and are counted separately. Each comparison includes only joint
-predictions. Compare `shadow_only_correct` with `other_only_correct`
-alongside `paired` and the two agreement counts. No forecast is reconstructed
-from later outcomes.
+Forecasts run only on request. The report reads committed `action_feedback`
+in journal order through a fixed upper sequence. It prints aggregate JSON
+for actions and pursued prerequisites separately. It writes nothing to the
+journal and does not replay the planner or run a learner. Conversations,
+demonstrations without judgments and graph maintenance supply no reviews.
+
+### Inspecting decisions in Apollo
+
+Open **Forecasts** in Apollo and choose **Run report**. The authenticated
+`GET /diagnostics/cognition/forecasts` endpoint accepts an optional
+`life_id`, `start_sequence` and `end_sequence`. Bounds include both
+endpoints and refer to review receipts. Earlier observations remain
+available as evidence for those decisions. The response gives the life,
+journal high watermark, pending count in the interval and up to 5,000
+reviews with prediction, support, outcome and comparison directions.
+Larger selections return HTTP 422 so a smaller interval can be chosen.
+The CLI streams the same scoring logic over a full life without this
+display limit. The viewer returns no underlying facts or execution IDs.
+
+### How replay avoids hindsight
+
+[JudgmentHistory](../src/sophia/cognition/goal_evaluation.py) retains the
+last matching feedback sequence and the number of matches from the critic's
+existing recall. Both are zero when there were no matches. The plan carries
+this `decision.feedback_ref` into the eventual review. The reference stays
+in provenance, outside encoded facts and cues. Ranking and dispatch continue
+to use the same actor credit and critic reply.
+
+The report groups reviews by exact starting facts, desired state and choice.
+For each judgment it uses only the matching history through the saved
+sequence. If two decisions precede either result, neither gets to learn
+from the other. The current result joins the history after prediction.
+The report also reconstructs the sign of actor credit from all replies in
+that prefix. Zero is uncommitted.
+
+The [estimator](../src/sophia/cognition/reliability.py) predicts goal
+attainment given the critic's reply. Repeated negative advice can predict
+success. Version 1 weights the latest resolved match by 1, the preceding
+match by 1/2, then 1/3 and so on. It adds one positive and one negative
+example for smoothing. Oracle grades, incomplete observations and explicitly
+unresolved trials supply no outcome evidence. Eligible older observations
+can inform later decisions even if their own forecasts are unavailable.
+
+### Reading the counts
+
+- `replayed` counts estimates reconstructed from decision-time references.
+  `recorded` counts historical `decision.shadow` snapshots read as stored.
+- `without_shadow` counts older reviews with neither a snapshot nor a
+  reference. `history_mismatch` counts inconsistent references, including
+  a different number of matching reviews at the saved sequence. Both are
+  excluded from scoring. `oracle` counts teacher reviews separately.
+- Each recorded or replayed estimate contributes to exactly one of
+  `unresolved`, `abstained` (no matching signal or a tie), `correct` or
+  `wrong`. `pending_rows` counts journal rows awaiting a committed receipt.
+- Comparisons use only joint predictions. Read `shadow_only_correct` and
+  `other_only_correct` alongside `paired` and the two agreement counts.
+  Baselines are the critic, actor credit sign and simple majorities over
+  the whole context and over matching signals.
 
 Only followed choices can produce these observations. Rejected options
 have no measured outcome. Use a separate test life for simulated traffic.
-The initial integration covers goal recall and its execution feedback.
-Other sources still need a definition of the signal, context and later
-evidence resolving each prediction. [Sophia #282](https://github.com/c-daly/sophia/issues/282)
-tracks the evidence review before any decision policy changes.
+[Sophia #282](https://github.com/c-daly/sophia/issues/282) tracks calibration
+and evidence review before any decision policy changes.
 
 ## Container installation
 

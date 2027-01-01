@@ -3,14 +3,36 @@
 import pytest
 
 from sophia.cognition.continuing_memory import ContinuingMemory
-from sophia.cognition.goal_evaluation import Appraisal, Feedback, JudgmentHistory
+from sophia.cognition.experience import WIDTH, EncodedExperience, ExperienceEncoder
+from sophia.cognition.experience_content import content_cue
+from sophia.cognition.goal_evaluation import (
+    Appraisal,
+    Feedback,
+    FeedbackRef,
+    JudgmentHistory,
+)
 from sophia.cognition.goal_recall import GoalRecall
 from sophia.cognition.reliability import forecast
+from sophia.cognition.reliability_report import Replay
 from tests.unit.cognition.test_continuing_memory import JournalDouble, coordinator
 from tests.unit.cognition.test_goal_recall import ask, teach, life  # noqa: F401
 from tests.unit.cognition.test_goal_teacher import receipts
 
 pytestmark = pytest.mark.unit
+
+
+def replay(journal, next_decision):
+    reader = Replay()
+    for row in journal.entries:
+        event = EncodedExperience.from_bytes(row.payload).experience
+        if event.role == "action_feedback":
+            yield reader.add(
+                row.sequence, Feedback.model_validate_json(event.content_json)
+            )
+    # Supply no outcome for the new decision.
+    yield reader.add(
+        journal.entries[-1].sequence + 1, Feedback(decision=next_decision, observed={})
+    )
 
 
 def test_outcome_depends_on_signal_in_both_directions():
@@ -39,10 +61,10 @@ def test_same_counts_different_chronology_and_exact_tie():
 def test_intervening_feedback_cannot_revise_a_commitment(life):  # noqa: F811
     teach(life, "off", "press", "lit")
     first = ask(life).steps[0]
-    assert first.action.shadow.forecast.prediction is None
-    assert first.action.shadow.actor_positive is None
+    assert first.action.feedback_ref == FeedbackRef(sequence=0, count=0)
     assert set(first.action.evidence()) == {"present", "wanted", "choice"}
     committed = first.model_dump(mode="json")
+    assert "shadow" not in committed["action"]
     life.critic.review(first.action, {"phase": "lit"}, execution_id="other")
     life.observe(
         first.effect.model_copy(update={"after": {"phase": "off"}}),
@@ -55,9 +77,42 @@ def test_intervening_feedback_cannot_revise_a_commitment(life):  # noqa: F811
     assert first_review["decision"] == second_review["decision"] == committed["action"]
     assert first_review["observed"] != second_review["observed"]
     later = ask(life).steps[0].action
-    assert later.shadow.forecast.resolved == 2
-    assert later.shadow.forecast.prediction is False
-    assert later.shadow.forecast.hits == 1
+    original, overlapping, latest = replay(life.memory._memory._store, later)
+    assert original == overlapping
+    assert original.forecast.prediction is None
+    assert original.actor_positive is None
+    assert latest.forecast.resolved == 2
+    assert latest.forecast.prediction is False
+    assert latest.forecast.hits == 1
+
+
+def test_live_feedback_preserves_encoded_facts(life, monkeypatch):  # noqa: F811
+    def unexpected(*args, **kwargs):
+        pytest.fail("forecast work during judgment or review")
+
+    monkeypatch.setattr(Feedback, "observed_outcome", unexpected)
+    context = ({"a": 0}, {"b": True}, {"do": "x"})
+    for i in range(2):
+        decision = life.critic.judge(*context)
+        assert decision.shadow is None
+        life.critic.review(decision, {"b": True}, execution_id=str(i))
+    encoded = EncodedExperience.from_bytes(
+        life.memory._memory._store.entries[-1].payload
+    )
+    event = encoded.experience
+    saved = Feedback.model_validate_json(event.content_json)
+    assert saved.decision.feedback_ref == FeedbackRef(sequence=1, count=1)
+    original = event.model_copy(
+        update={
+            "content_json": saved.model_dump_json(
+                exclude={"decision": {"feedback_ref"}}
+            )
+        }
+    )
+    cues = content_cue({"assessment": decision.evidence()}, WIDTH)[None]
+    baseline = ExperienceEncoder().encode(original, cues)
+    assert encoded.material == baseline.material
+    assert encoded.cues == baseline.cues
 
 
 def test_prior_receipts_predict_against_the_critic_without_changing_its_reply():
@@ -75,18 +130,20 @@ def test_prior_receipts_predict_against_the_critic_without_changing_its_reply():
                 Appraisal(**context, reply=signal), {"ok": result}, execution_id=str(i)
             )
         before = actor.judge(**context)
-        assert before.reply == 1 and before.shadow.forecast.prediction is False
-        assert before.shadow.actor_positive is False
+        *missing, estimate = replay(journal, before)
+        assert missing == [None] * 5
+        assert before.reply == 1 and estimate.forecast.prediction is False
+        assert estimate.actor_positive is False
         assert actor.action_value(**context) == -8
-        assert before.shadow.forecast.support == 2
-        assert before.shadow.forecast.positive == 3
-        assert before.shadow.forecast.resolved == 5
+        assert estimate.forecast.support == 2
+        assert estimate.forecast.positive == 3
+        assert estimate.forecast.resolved == 5
         for name, new in (
             ("present", {"stage": "different"}),
             ("wanted", {"ok": False}),
             ("choice", {"op": "other"}),
         ):
-            assert actor.judge(**{**context, name: new}).shadow.forecast.resolved == 0
+            assert actor.judge(**{**context, name: new}).feedback_ref.count == 0
         assert len(journal.entries) == 5
     finally:
         memory.close()
@@ -116,8 +173,11 @@ def test_no_grade_or_oracle_leak_and_only_one_recall(life, monkeypatch):  # noqa
     monkeypatch.setattr(life.memory, "recall", permute)
     decision = life.critic.judge(**context)
     assert len(seen) == 1
-    assert decision.shadow.forecast.resolved == 0
-    assert decision.shadow.forecast.prediction is None
+    assert decision.feedback_ref == FeedbackRef(sequence=2, count=2)
+    _, _, estimate = replay(life.memory._memory._store, decision)
+    assert estimate.forecast.resolved == 0
+    assert estimate.forecast.prediction is None
+    assert estimate.actor_positive == (life.critic.action_value(**context) > 0)
     assert (
         Feedback(
             decision=decision, observed={"b": True}, reward=None
@@ -136,16 +196,19 @@ def test_shadow_is_not_an_input_to_actor_or_critic(life):  # noqa: F811
     teach(life, "off", "press", "lit")
     step = ask(life).steps[0]
     stored = step.model_dump(mode="json")
-    stored["action"]["shadow"]["actor_positive"] = False
-    stored["action"]["shadow"]["forecast"].update(
-        probability=0.0, resolved=99, positive=0, support=99, hits=0
+    stored["action"].pop("feedback_ref")
+    stored["action"]["shadow"] = dict(
+        actor_positive=False,
+        forecast=dict(probability=0.0, resolved=99, positive=0, support=99, hits=0),
     )
     life.observe(step.effect, execution_id="tried", source="sensor", decision=stored)
     later = ask(life)
     assert later.utility == step.action.reply
     assert later.steps[0].action.reply == 1
-    assert later.steps[0].action.shadow.forecast.resolved == 1
-    assert later.steps[0].action.shadow.forecast.positive == 1
+    legacy, latest = replay(life.memory._memory._store, later.steps[0].action)
+    assert legacy.forecast.resolved == 99
+    assert latest.forecast.resolved == 1
+    assert latest.forecast.positive == 1
     assert len(list(receipts(life))) == 1
     frozen = GoalRecall(life.memory, frozen=True)
     frozen.critic.review(step.action, {"phase": "off"}, execution_id="frozen")

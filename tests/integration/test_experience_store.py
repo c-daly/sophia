@@ -36,7 +36,7 @@ from sophia.cognition.experience_store import (
 pytestmark = pytest.mark.integration
 
 
-def test_reliability_report_reads_frozen_forecasts_across_restart(isolated_life):
+def test_reliability_report_replays_judgments_across_restart(isolated_life):
     from sophia.cognition.experience_service import ExperienceCoordinator
     from sophia.cognition.goal_evaluation import JudgmentHistory
     from sophia.cognition.reliability_report import report
@@ -51,12 +51,14 @@ def test_reliability_report_reads_frozen_forecasts_across_restart(isolated_life)
                 ExperienceCoordinator(owner, ExperienceEncoder(), ExperienceDecoder())
             )
             decision = observer.judge(*context)
-            assert decision.shadow.forecast.support == index
+            assert decision.shadow is None
+            assert decision.feedback_ref.count == index
             # Hold the first reply stable, then test the forecast on a reversal.
             result = decision.reply == 1 if index == 0 else decision.reply != 1
             observer.review(decision, {"on": result}, execution_id=str(index))
             during = report(store, life)
             assert during["high_watermark"] == index + 1
+            assert during["actions"]["replayed"] == index + 1
             assert during["actions"]["abstained"] == 1
             assert during["actions"]["wrong"] == index
         finally:
