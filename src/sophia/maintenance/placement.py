@@ -44,7 +44,7 @@ _GRAFTABLE_REALMS = frozenset({"entity", "concept", "process"})
 _PROTECTED_NAMES = frozenset({"root", "node", "cognition"})
 
 # The traceability tags every IS_A edge this module writes must carry, proving
-# placement was parent-driven, not centroid-driven (DESIGN sec 6). Callers
+# placement was parent-driven (DESIGN sec 6). Callers
 # validate their ``placed_by`` against this set.
 PLACED_BY_REASONS = frozenset({"parent_resolution", "name_reuse", "root_fallback"})
 

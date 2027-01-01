@@ -17,7 +17,8 @@ class _FakeHCG:
         self._batch = batch or {}
         self._type_defs = type_defs or []
 
-    def get_members_of_type(self, type_uuid):
+    def get_members_of_type(self, type_uuid, *, instances_only):
+        assert instances_only is True
         return list(self._members_by_type.get(type_uuid, []))
 
     def list_all_nodes(self, node_type=None):
@@ -92,8 +93,7 @@ def test_load_type_members_builds_member_with_signature():
 
 
 def test_build_member_falls_back_to_unknown_when_embedding_model_missing():
-    # A legacy/partial Milvus payload with no embedding_model must not propagate a
-    # null model into update_centroid (Milvus rejects null) -- fall back to "unknown".
+    # A legacy embedding with no model must remain explicitly unknown.
     hcg = _FakeHCG(
         members_by_type={
             "type_entity": [{"uuid": "u1", "name": "x", "type": "entity"}]
@@ -216,9 +216,9 @@ def test_member_read_uses_is_a_edge_query_for_realm_root_and_minted():
     calls: list[tuple[str, object]] = []
 
     class _RecordingHCG(_FakeHCG):
-        def get_members_of_type(self, type_uuid):
+        def get_members_of_type(self, type_uuid, *, instances_only):
             calls.append(("get_members_of_type", type_uuid))
-            return super().get_members_of_type(type_uuid)
+            return super().get_members_of_type(type_uuid, instances_only=instances_only)
 
         def get_nodes_by_type_uuid(self, type_uuid):  # must NOT be used
             calls.append(("get_nodes_by_type_uuid", type_uuid))

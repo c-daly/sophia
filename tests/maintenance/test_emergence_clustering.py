@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from sophia.maintenance.emergence_clustering import find_emergent_clusters
+from sophia.maintenance.emergence_clustering import _variance_of, find_emergent_clusters
 from sophia.maintenance.emergence_types import Member
 
 VT = 1.0  # variance_threshold for these well-separated fixtures
@@ -22,6 +22,16 @@ def _m(uuid: str, vec: list[float], sig_key: tuple[str, str]) -> Member:
         hermes_type_hint=None,
         neighbors=[],
     )
+
+
+def test_dispersion_is_mean_squared_distance_in_the_current_pool():
+    # Both points lie five units from the center. The variance threshold
+    # applies to the whole vector, so averaging across coordinates is wrong.
+    a = _m("a", [0.0, 0.0], ("A", "t"))
+    b = _m("b", [6.0, 8.0], ("B", "t"))
+    assert _variance_of([]) == 0
+    assert _variance_of([a, a]) == 0
+    assert _variance_of([a, b]) == 25
 
 
 def test_two_coherent_groups_split():

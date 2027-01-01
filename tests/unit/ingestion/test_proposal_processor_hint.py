@@ -10,9 +10,6 @@ def test_hermes_type_hint_persisted():
     mock_hcg.add_node.return_value = "new-uuid"
     mock_milvus = MagicMock()
     mock_milvus.search_similar.return_value = []
-    mock_milvus.find_nearest_types.return_value = [
-        {"uuid": "type_entity", "score": 0.1}
-    ]
 
     processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
     processor.process(

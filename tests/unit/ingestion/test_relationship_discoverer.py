@@ -13,9 +13,6 @@ class TestRelationshipDiscoverer:
         mock_milvus.search_similar.return_value = [
             {"uuid": "node-in-other-cluster", "score": 0.3},
         ]
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_process", "score": 0.8},  # far from own centroid
-        ]
 
         discoverer = RelationshipDiscoverer(milvus=mock_milvus)
         candidates = discoverer.find_candidates(

@@ -16,6 +16,28 @@ poetry run python -c 'from sophia.cognition.learner import Learner; from cliste.
 
 ## Reviewing graph changes
 
+Hermes encodes each learned type's name. Sophia stores the resulting embedding
+in the same Milvus content index as ordinary nodes. The graph UUID is the storage
+key. For example, the vector for `planet` stays the same when a new planet
+joins the group. The `IS_A` edges record which nodes belong to that group.
+These are graph search embeddings. AM continues to encode its own states.
+
+Type emergence fills missing name embeddings during normal maintenance.
+If Hermes or Milvus is unavailable, the type and its memberships survive
+and a later scan can fill the gap. Existing content vectors are preserved
+when a node acquires members. The seeded structural and reserved nodes
+need no vectors. No migration of old member averages is required.
+
+Type rollup uses explicit relationships by default. Setting
+`SOPHIA_MAINTENANCE_ROLLUP_SIM_THRESHOLD` to a value from 0 to 1 also
+enables proposals from the names of ungrouped types directly under
+`entity`. Choose a threshold for the configured encoder. A threshold
+calibrated on member averages has a different meaning for name embeddings.
+Unset it to keep only explicit rollup. The former
+`SOPHIA_MAINTENANCE_TYPE_MATCH_THRESHOLD` no longer selects a parent.
+
+### Scheduling and AM review
+
 During startup, jobs that need the shared graph client can be deferred
 until it is ready. Other jobs continue to run. A deferred job keeps its
 identity, priority and remaining attempts in Redis across a restart.
@@ -284,7 +306,8 @@ those nodes must still match the live candidates.
 | --- | --- |
 | One candidate matches the trimmed name exactly | Reuse that node. |
 | Multiple candidates match and exactly one occurred with another unambiguous item in this proposal | Reuse the supported node if the readback was complete. |
-| Competing or missing support for same-name candidates | Allocate a separate node and record the ambiguity. |
+| Unresolved same-name candidates tied at the nearest distance | Leave the mention and its name-only edges unresolved. |
+| Other competing or missing support for same-name candidates | Allocate a separate node and record the ambiguity. |
 | Only differently named neighbors, even at zero distance | Keep the mention separate and record a possible alias. |
 | One nearby pending node has the same name | Reuse that pending node before its vector is indexed. |
 | Several nearby pending nodes have the same name | Keep a separate identity and record all compatible pending candidates. |

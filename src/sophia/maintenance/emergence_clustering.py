@@ -27,7 +27,6 @@ from typing import cast
 
 import numpy as np
 
-from sophia.ingestion.type_emergence import _mean_vector, _variance
 from sophia.maintenance.emergence_types import EmergentCluster, Member
 
 # Above this membership we sample (seeded) before clustering, to bound the
@@ -36,8 +35,11 @@ _MAX_CLUSTER_INPUT = 800
 
 
 def _variance_of(members: list[Member]) -> float:
-    vectors = [m.embedding for m in members]
-    return float(_variance(vectors, _mean_vector(vectors)))
+    """Measure current member dispersion without storing any type statistics."""
+    if not members:
+        return 0.0
+    vectors = np.asarray([m.embedding for m in members], dtype=np.float64)
+    return float(vectors.var(axis=0).sum())
 
 
 def _euclidean(a: list[float], b: list[float]) -> float:
@@ -180,28 +182,10 @@ def find_emergent_clusters(
 
 @dataclass
 class HierarchyNode:
-    """A node in the emergent type hierarchy.
+    """A proposed group and the existing types it covers."""
 
-    Leaf nodes (``children == []``) are the fine clusters from
-    :func:`find_emergent_clusters`; internal nodes group child nodes discovered
-    by running the SAME clustering on the children's centroids (treating each
-    cluster as a point). This rolls fine types up into super-types -- e.g.
-    "linear algebra" + "calculus" -> a "mathematics" super-type.
-    """
-
-    members: list[Member]  # all leaf members beneath this node
-    centroid: list[float]
+    members: list[Member]
     children: list["HierarchyNode"] = field(default_factory=list)
-
-
-def _centroid(vectors: list[list[float]]) -> list[float]:
-    n = len(vectors)
-    dim = len(vectors[0])
-    acc = [0.0] * dim
-    for v in vectors:
-        for i, x in enumerate(v):
-            acc[i] += x
-    return [x / n for x in acc]
 
 
 def find_emergent_hierarchy_threshold(
@@ -212,7 +196,7 @@ def find_emergent_hierarchy_threshold(
 ) -> list[HierarchyNode]:
     """Neighborhood-frame super-clustering for the type layer (sophia #220).
 
-    Groups type-centroids by cosine-threshold connected components instead of
+    Groups type name embeddings by cosine-threshold connected components instead of
     silhouette-argmax over agglomeration, which on the type layer collapses to one
     diffuse blob and selects no families. Each connected component of
     >= ``min_supercluster_size`` types becomes ONE super-type: an internal node
@@ -249,14 +233,10 @@ def find_emergent_hierarchy_threshold(
         if len(comp) < min_supercluster_size:
             continue
         comp_members = [members[j] for j in comp]
-        children = [
-            HierarchyNode(members=[m], centroid=m.embedding, children=[])
-            for m in comp_members
-        ]
+        children = [HierarchyNode(members=[m]) for m in comp_members]
         nodes.append(
             HierarchyNode(
                 members=comp_members,
-                centroid=_centroid([m.embedding for m in comp_members]),
                 children=children,
             )
         )

@@ -9,6 +9,7 @@ Neo4j and Milvus services. The test stack must be running:
 These tests make HTTP requests to the running Sophia service.
 """
 
+from contextlib import ExitStack
 import os
 from typing import Generator
 from uuid import uuid4
@@ -205,6 +206,45 @@ def http_client(sophia_url: str, verify_sophia) -> Generator[httpx.Client, None,
     """Create an HTTP client for making requests to Sophia."""
     with httpx.Client(base_url=sophia_url, timeout=30.0) as client:
         yield client
+
+
+@pytest.fixture(scope="module")
+def embedding_stores(
+    neo4j_uri, neo4j_username, neo4j_password, milvus_host, milvus_port
+):
+    """Use a private vector index for direct ingestion tests on the shared stack."""
+    from logos_hcg.client import HCGConnectionError
+    from logos_hcg.sync import COLLECTION_NAMES, HCGMilvusSync, MilvusSyncError
+    from pymilvus import utility
+
+    from sophia.hcg_client import HCGClient
+    from sophia.ingestion.proposal_processor import ALL_MILVUS_COLLECTIONS
+
+    prefix = "sophia_test_" + uuid4().hex
+    with pytest.MonkeyPatch.context() as patch, ExitStack() as stack:
+        for key in COLLECTION_NAMES:
+            patch.setitem(COLLECTION_NAMES, key, f"{prefix}_{key}")
+        try:
+            hcg = stack.enter_context(
+                HCGClient(
+                    neo4j_uri=neo4j_uri,
+                    neo4j_username=neo4j_username,
+                    neo4j_password=neo4j_password,
+                )
+            )
+            sync = stack.enter_context(
+                HCGMilvusSync(
+                    milvus_host=milvus_host, milvus_port=str(milvus_port), alias=prefix
+                )
+            )
+        except (HCGConnectionError, MilvusSyncError):
+            if os.getenv("RUN_SOPHIA_INTEGRATION") == "1":
+                raise
+            pytest.skip("Neo4j and Milvus are required for embedding checks")
+        for key in ALL_MILVUS_COLLECTIONS:
+            sync.ensure_collection(key, int(os.getenv("LOGOS_EMBEDDING_DIM", "384")))
+            stack.callback(utility.drop_collection, COLLECTION_NAMES[key], using=prefix)
+        yield hcg, sync
 
 
 @pytest.fixture(scope="module")

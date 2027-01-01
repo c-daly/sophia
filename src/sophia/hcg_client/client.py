@@ -647,7 +647,9 @@ class HCGClient(LogosHCGClient):
             if len(values) == 1 and values[0][0] is not None
         }
 
-    def get_members_of_type(self, type_uuid: str) -> list[dict]:
+    def get_members_of_type(
+        self, type_uuid: str, *, instances_only: bool = False
+    ) -> list[dict]:
         """Fetch content nodes that are members of *type_uuid* via an IS_A edge.
 
         Membership is the instance->type ``IS_A`` edge (entity -> type): an
@@ -662,7 +664,8 @@ class HCGClient(LogosHCGClient):
         no top-level ``type_uuid`` key because membership is the edge now.
 
         Calling this with a REALM-ROOT uuid yields the drainage pool of
-        that realm -- the entities parked directly under the realm root.
+        that realm. Instance clustering requests only leaves, since any member
+        with incoming IS_A edges already represents a type and its subtree.
         """
         # Anchor on the type's uuid (the UNIQUE-constraint index) and walk the
         # INCOMING :TO -> edge -> :FROM, so the plan is O(this type's members),
@@ -674,6 +677,12 @@ class HCGClient(LogosHCGClient):
         query = """
         MATCH (:Node {uuid: $type_uuid})<-[:TO]-(edge:Node {relation: 'IS_A'})-[:FROM]->(m:Node)
         WHERE m.relation IS NULL
+        """
+        if instances_only:
+            query += """
+            AND NOT EXISTS { MATCH (m)<-[:TO]-(:Node {relation: 'IS_A'}) }
+            """
+        query += """
         RETURN m.uuid as uuid, m.name as name, m.type as type,
                properties(m) as props
         """

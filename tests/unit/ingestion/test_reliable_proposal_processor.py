@@ -100,7 +100,10 @@ def test_skips_memory_when_no_choice_can_use_an_encounter(mentions, matches):
     reader.assert_not_called()
 
 
-def test_incomplete_recall_cannot_break_a_tie_and_reader_failure_precedes_writes():
+@pytest.mark.parametrize("other_distance", [0.0, 0.1])
+def test_incomplete_recall_cannot_break_a_tie_and_reader_failure_precedes_writes(
+    other_distance,
+):
     hcg, milvus = MagicMock(), MagicMock()
     hcg.get_nodes_batch.return_value = [
         {"uuid": "first", "name": "Taylor"},
@@ -110,7 +113,10 @@ def test_incomplete_recall_cannot_break_a_tie_and_reader_failure_precedes_writes
 
     def search(**query):
         ids = ["second", "first"] if query["query_embedding"] == [0.0] else ["anchor"]
-        return [{"uuid": uid, "score": 0.0} for uid in ids]
+        return [
+            {"uuid": uid, "score": other_distance if uid == "first" else 0.0}
+            for uid in ids
+        ]
 
     milvus.search_similar.side_effect = search
     proposal = {
@@ -140,7 +146,11 @@ def test_incomplete_recall_cannot_break_a_tie_and_reader_failure_precedes_writes
     result = ProposalProcessor(hcg, milvus).process(
         proposal, recognition=lambda *_: incomplete
     )
-    assert result["stored_node_ids"] == ["new"]
+    if other_distance == 0.0:
+        assert result["stored_node_ids"] == []
+        hcg.add_node.assert_not_called()
+    else:
+        assert result["stored_node_ids"] == ["new"]
     assert [item["node_uuid"] for item in result["relevant_context"]] == ["anchor"]
 
 
@@ -184,6 +194,60 @@ def test_lost_ownership_after_committed_graph_effect_preserves_receipt():
     ]
     assert hcg.add_node.call_count == 1
     assert recovered.process(proposal, processing_id="p") == result
+
+
+@pytest.mark.parametrize("first, second", [("type", "item"), ("item", "type")])
+def test_identical_vectors_do_not_assign_a_relationship_by_search_order(first, second):
+    """A newly searchable type and an existing node can carry the same name."""
+    hcg, milvus, journal = MagicMock(), MagicMock(), MemoryJournal()
+    nodes = {key: {"uuid": key, "name": "pilot"} for key in (first, second)}
+    hcg.get_node.side_effect = nodes.get
+    hcg.get_nodes_batch.side_effect = lambda ids: [nodes[k] for k in ids]
+    hcg.find_nodes_by_names.side_effect = lambda names: {
+        key: {"uuid": key} for key in names
+    }
+    matches = [{"uuid": first, "score": 0.0}, {"uuid": second, "score": 0.0}]
+    milvus.search_similar.side_effect = lambda node_type, query_embedding, top_k: (
+        matches[:top_k] if node_type == "Entity" else []
+    )
+    processor = ProposalProcessor(hcg, milvus, processing_store=journal)
+    proposal = {
+        "proposal_id": "p",
+        "document_embedding": {"embedding": [0.6, 0.4]},
+        "proposed_nodes": [{"name": "pilot", "embedding": [1.0, 0.0]}],
+        "proposed_edges": [
+            {"source_name": "pilot", "relation": "FLIES", "target_name": "plane"}
+        ],
+    }
+    result = processor.process(proposal, processing_id="p")
+    assert not result["resolved_mentions"]
+    assert not result["stored_node_ids"] and not result["stored_edge_ids"]
+    assert {c["node_uuid"] for c in result["relevant_context"]} == {first, second}
+    assert journal.steps["node:0"]["action"] == "ambiguous"
+    assert journal.steps["edge:0"]["action"] == "unresolved"
+    hcg.add_node.assert_not_called()
+    hcg.add_edge.assert_not_called()
+    assert processor.process(proposal, processing_id="p") == result
+
+
+def test_a_stale_vector_does_not_hide_a_live_type_with_the_same_embedding():
+    hcg, milvus, journal = MagicMock(), MagicMock(), MemoryJournal()
+    live = {"uuid": "live", "name": "pilot"}
+    hcg.get_node.side_effect = {"live": live}.get
+    hcg.get_nodes_batch.return_value = [live]
+    hcg.find_nodes_by_names.return_value = {}
+    milvus.search_similar.return_value = [
+        {"uuid": "stale", "score": 0.0},
+        {"uuid": "live", "score": 0.0},
+    ]
+    result = ProposalProcessor(hcg, milvus, processing_store=journal).process(
+        {"proposal_id": "p", "proposed_nodes": [{"name": "pilot", "embedding": [1.0]}]},
+        processing_id="p",
+    )
+    assert result["resolved_mentions"] == [
+        {"index": 0, "name": "pilot", "node_uuid": "live"}
+    ]
+    hcg.add_node.assert_not_called()
 
 
 def test_reliable_identity_requires_durable_store():

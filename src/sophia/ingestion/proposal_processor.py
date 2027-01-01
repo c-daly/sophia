@@ -9,6 +9,7 @@ prior encounters before attaching any proposed edges.
 """
 
 import logging
+import math
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ from uuid import uuid4
 
 from neo4j import ManagedTransaction
 
+from sophia.hcg_client.embeddings import CONTENT_COLLECTION
 from sophia.ingestion.proposal_processing_store import (
     ProcessingState,
     ProposalProcessingError,
@@ -35,10 +37,8 @@ logger = logging.getLogger(__name__)
 class EmbeddingPersistenceError(RuntimeError):
     """Raised when flushing pending embeddings to Milvus fails.
 
-    Ingestion must not silently swallow a failed embedding write: an empty
-    ``hcg_*_embeddings`` collection starves the type classifier and emergent
-    type discovery. This error surfaces the failure to the caller so a
-    partially-ingested batch is reported instead of being reported as success.
+    Retrieval and type discovery both depend on the content index. Surface
+    failed writes so the caller can retry a partially ingested batch.
     """
 
     def __init__(
@@ -112,10 +112,8 @@ ALL_MILVUS_COLLECTIONS: Tuple[NodeType, ...] = (
 # Milvus collection types to search for context.
 SEARCHABLE_COLLECTIONS = ("Entity", "Concept", "State", "Process")
 
-# Naming-driven typing (#505, DESIGN s3/s5): a content node's `node_type` is its
-# REALM (entity/concept/process) -- an infrastructure label for Milvus collection
-# routing, NOT a membership assertion. Membership is the instance->type IS_A edge,
-# parked at the realm root at ingest and refined by drainage.
+# A node's realm (entity, concept or process) selects its initial parent.
+# IS_A records membership. Every realm shares the same content index (#505).
 #
 # Realm triage collapses the hermes NER ontology type (`ONTOLOGY_TYPES`) to one of
 # the 3 realms, LLM-free (the NER already ran). It is a tunable heuristic over the
@@ -139,12 +137,6 @@ _ONTOLOGY_TYPE_TO_REALM = {
     "plan": "concept",
     "capability": "concept",
 }
-
-# Single content embedding collection, keyed by uuid: every content node type shares
-# ONE collection (Chris: "one collection is how it's supposed to be"). The realm
-# `node_type` does not select a collection. The separate TypeCentroid and
-# media/visual (CLIP/JEPA) collections are unaffected.
-_CONTENT_COLLECTION = "Entity"
 
 # Keys that must not be overwritten by untrusted proposal properties.
 _BINDING_PROPERTIES = frozenset({"cliste_bindings", "__sophia_binding_lock"})
@@ -191,7 +183,7 @@ def _collection_for(node_type: str) -> str:
     Content embeds into one collection keyed by uuid; ``node_type`` (the realm) is
     not a collection selector (#505).
     """
-    return _CONTENT_COLLECTION
+    return CONTENT_COLLECTION
 
 
 def _squared_l2_distance(a: list[float], b: list[float]) -> float:
@@ -489,7 +481,7 @@ class ProposalProcessor:
         # A retried proposal must not acquire a newer view of the world.
         state = self._reply_state(proposal)
         relevant_context: list[dict] = []
-        names: dict[str, str] = {}
+        names: dict[str, str | None] = {}
         doc_emb = proposal.get("document_embedding")
         if not doc_emb or not doc_emb.get("embedding"):
             return {
@@ -539,11 +531,11 @@ class ProposalProcessor:
                 if node:
                     relevant_context.append(self._context_entry(node, match))
                     if node.get("name"):
-                        if node["name"] in names:
-                            logger.warning(
-                                "Name collision in proposal context; using latest match"
-                            )
-                        names[node["name"]] = match["uuid"]
+                        # A shared label can describe several graph nodes. Keep
+                        # the context, but never bind an edge by arrival order.
+                        key = node["name"]
+                        if names.setdefault(key, match["uuid"]) != match["uuid"]:
+                            names[key] = None
             relevant_context.sort(key=lambda item: item.get("score", float("inf")))
         return {
             "relevant_context": relevant_context[:10],
@@ -603,7 +595,7 @@ class ProposalProcessor:
             if name and proposed.get("embedding"):
                 try:
                     matches = self._milvus.search_similar(
-                        node_type=_CONTENT_COLLECTION,
+                        node_type=CONTENT_COLLECTION,
                         query_embedding=proposed["embedding"],
                         top_k=ENTITY_CANDIDATES,
                     )
@@ -669,6 +661,13 @@ class ProposalProcessor:
                 inspection.update(
                     nearest_uuid=nearest["uuid"], distance=nearest["score"]
                 )
+            if reason == "ambiguous":
+                # A learned type and an instance can share a name vector.
+                # Only live, compatible candidates count, after grounded recall.
+                scores = sorted(n["score"] for n in group if n["name"].strip() == name)
+                inspection["tied_candidates"] = math.isclose(
+                    scores[0], scores[1], abs_tol=1e-7
+                )
             context = None
             if selected is not None:
                 inspection.update(
@@ -709,6 +708,8 @@ class ProposalProcessor:
             )
             selected = inspection.get("selected_uuid")
             context = plan["context"]
+            if inspection.get("tied_candidates"):
+                return {"action": "ambiguous", "name": name, "inspection": inspection}
             if selected is None:
                 # Same-proposal repeats are not visible in Milvus yet.
                 compatible: dict[str, float] = {}
@@ -998,6 +999,7 @@ class ProposalProcessor:
         stored_ids: list[str] = []
         stored_edge_ids: list[str] = []
         resolved_mentions: list[dict[str, Any]] = []
+        unresolved_names: set[str] = set()
         pending: dict[str, list[dict]] = {}
         strict = attempt is not None
 
@@ -1039,6 +1041,10 @@ class ProposalProcessor:
                     if decision["action"] == "skip":
                         continue
                     name = decision["name"]
+                    if decision["action"] == "ambiguous":
+                        # Suppress the name-only edge fallback as well.
+                        unresolved_names.add(name)
+                        continue
                     if decision["action"] == "reuse":
                         resolved_mentions.append(
                             {
@@ -1098,6 +1104,8 @@ class ProposalProcessor:
                     names[name] = (
                         next(iter(identities)) if len(identities) == 1 else None
                     )
+                for name in unresolved_names:
+                    names[name] = None
                 names.update(
                     _step(
                         attempt,

@@ -208,7 +208,7 @@ def _build_maintenance_handlers(
         run_rollup = build_type_rollup_handler(
             config=config,
             hcg=hcg,
-            milvus=graph_milvus(),
+            milvus=graph_milvus() if config.rollup_sim_threshold is not None else None,
             event_bus=event_bus,
             hermes_url=hermes_url,
             token=token,
@@ -2365,11 +2365,8 @@ def create_app() -> FastAPI:
             nodes = _hcg_client.list_all_nodes(node_type=entity_type, limit=limit)
 
             # Optionally attach stored content vectors so Apollo's explorer can
-            # lay nodes out by embedding (semantic layout). All content node
-            # types share ONE Milvus collection keyed by uuid (#505, Chris:
-            # "one collection is how it's supposed to be"); the realm
-            # (Entity/Concept/State/Process) does NOT select a collection, so
-            # every uuid is looked up in that single content collection. The
+            # lay nodes out by embedding (semantic layout). Learned types and
+            # instances share the same content index across realms (#505). The
             # `uuid in [...]` filter is batched: a single list of up to 10k
             # 36-char uuids is ~400 KB and exceeds Milvus's expression cap,
             # which would throw and (via the except) null *everything*. uuid is
@@ -2381,11 +2378,9 @@ def create_app() -> FastAPI:
                     from pymilvus import Collection
 
                     from logos_hcg.sync import COLLECTION_NAMES
-                    from sophia.ingestion.proposal_processor import (
-                        _CONTENT_COLLECTION,
-                    )
+                    from sophia.hcg_client.embeddings import CONTENT_COLLECTION
 
-                    _cname = COLLECTION_NAMES[_CONTENT_COLLECTION]
+                    _cname = COLLECTION_NAMES[CONTENT_COLLECTION]
                     _uuids = [str(_n["uuid"]) for _n in nodes]
                     _col = Collection(_cname)
                     _col.load()

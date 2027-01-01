@@ -7,6 +7,7 @@ they are. Existing category labels travel along for naming consistency.
 from __future__ import annotations
 
 import logging
+import math
 import random
 
 import httpx
@@ -20,6 +21,36 @@ from sophia.maintenance.emergence_types import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def embed_name(
+    name: str, *, hermes_url: str, token: str, timeout: float = 5.0
+) -> tuple[list[float], str]:
+    """Encode the node's own name with the provider used for Hermes proposals."""
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    TraceContextTextMapPropagator().inject(headers)
+    response = httpx.post(
+        f"{hermes_url.rstrip('/')}/embed_text",
+        json={"text": name},
+        headers=headers,
+        timeout=httpx.Timeout(timeout),
+    )
+    response.raise_for_status()
+    data = response.json()
+    vector, model = data["embedding"], data["model"]
+    if (
+        not isinstance(model, str)
+        or not model.strip()
+        or model == "unknown"
+        or not isinstance(vector, list)
+        or not vector
+        or type(data["dimension"]) is not int
+        or data["dimension"] != len(vector)
+        or not all(type(x) in (float, int) and math.isfinite(x) for x in vector)
+        or not any(vector)
+    ):
+        raise ValueError("Invalid Hermes name embedding")
+    return vector, model
 
 
 def _sample_members(members: list[Member], max_members: int | None) -> list[Member]:

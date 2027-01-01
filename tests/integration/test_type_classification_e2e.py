@@ -1,290 +1,180 @@
-"""End-to-end test for Sophia-driven type classification.
+"""Exercise type identity through normal proposal ingestion, Neo4j and Milvus."""
 
-Requires: Neo4j (bolt://localhost:7687) and Milvus (localhost:19530) running.
-Does NOT require Sophia or Hermes HTTP services — tests ProposalProcessor directly.
-
-SUPERSEDED (#505): ingest no longer classifies node types by embedding-space
-centroid proximity. The TypeClassifier was removed and replaced by LLM-free
-realm triage (``_realm_for`` over the hermes NER ontology type). These tests
-assert the removed "centroid overrides Hermes" contract -- the inverse of the
-current design (realm triage trusts the NER ontology type). Restoring live e2e
-coverage as realm-triage assertions is soak-prep work (#27); skipped until then.
-"""
-
-import logging
+from collections import Counter
 import os
+from unittest.mock import Mock
+from uuid import uuid4
 
+import httpx
 import pytest
 
-from logos_hcg.sync import HCGMilvusSync
-
-from sophia.hcg_client import HCGClient
 from sophia.ingestion.proposal_processor import ProposalProcessor
+from sophia.maintenance.config import MaintenanceConfig
+from sophia.maintenance.emergence_handler import (
+    build_emergence_handler,
+    load_type_members,
+)
+from sophia.maintenance.emergence_types import EmergentCluster, Member, NameResult
+from sophia.maintenance.type_minting import mint_type
 
-logger = logging.getLogger(__name__)
-
-# Mark all tests as integration; skipped pending realm-triage rewrite.
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.skip(
-        reason="centroid-based ingest classification removed (#505); rewrite as "
-        "realm-triage e2e at soak-prep (#27)"
-    ),
-]
-
-# Embedding dimension — must match logos_hcg default (384)
+pytestmark = pytest.mark.integration
 DIM = int(os.getenv("LOGOS_EMBEDDING_DIM", "384"))
-
-# --- Synthetic embedding helpers ---
-# We create centroids as unit-ish vectors pointing in different directions,
-# then create test embeddings close to specific centroids.
+MODEL = "synthetic-test"
 
 
-def _make_centroid(index: int) -> list[float]:
-    """Create a centroid vector with energy concentrated at `index`."""
-    vec = [0.0] * DIM
-    vec[index % DIM] = 1.0
-    # Add small spread so it's not perfectly sparse
-    for i in range(DIM):
-        vec[i] += 0.01
-    return vec
+def vector(index):
+    row = [0.0] * DIM
+    row[index] = 1.0
+    return row
 
 
-def _make_near(centroid: list[float], noise: float = 0.05) -> list[float]:
-    """Create a vector close to `centroid` with slight perturbation."""
-    return [v + noise * (0.5 - (i % 3) * 0.25) for i, v in enumerate(centroid)]
+@pytest.fixture
+def created(embedding_stores):
+    hcg, _ = embedding_stores
+    keys = []
+    yield keys
+    for key in reversed(keys):
+        hcg.delete_node(key)
 
 
-# Centroids for each type (placed at distinct directions in embedding space)
-LOCATION_CENTROID = _make_centroid(0)
-CONCEPT_CENTROID = _make_centroid(50)
-ENTITY_CENTROID = _make_centroid(200)
-
-# Reserved internal types — centroids placed far from general knowledge
-RESERVED_STATE_CENTROID = _make_centroid(300)  # CWM states only
-RESERVED_PROCESS_CENTROID = _make_centroid(350)  # Plan execution only
-
-SEED_TYPES = {
-    "type_location": LOCATION_CENTROID,
-    "type_concept": CONCEPT_CENTROID,
-    "type_entity": ENTITY_CENTROID,
-    "type_reserved_state": RESERVED_STATE_CENTROID,
-    "type_reserved_process": RESERVED_PROCESS_CENTROID,
-}
-
-
-@pytest.fixture(scope="module")
-def milvus_sync():
-    """Connect to real Milvus and seed type centroids."""
-    host = os.getenv("MILVUS_HOST", "localhost")
-    port = os.getenv("MILVUS_PORT", "19530")
-
-    sync = HCGMilvusSync(milvus_host=host, milvus_port=port)
-    sync.connect()
-
-    # Isolation: start from a clean embedding space. Post-#146 a failed embedding
-    # write is no longer swallowed, so embeddings actually persist — which means
-    # nodes ingested by *earlier* integration modules survive in the shared test
-    # Milvus and get returned by this module's similarity/dedup search (e.g. an
-    # ENTITY_CENTROID node from test_embedding_persistence_e2e), causing this
-    # module's near-duplicate ingests to be skipped. Drop first so the module's
-    # assertions see only its own seeded centroids and ingested nodes.
-    from pymilvus import utility
-
-    for _name in utility.list_collections(using=sync.alias):
-        utility.drop_collection(_name, using=sync.alias)
-    # The drops above bypass HCGMilvusSync's internal collection cache; clear it
-    # so ensure_collection rebuilds fresh handles. Without this, v0.7.2's #542
-    # fast-path returns a stale Collection pointing at the just-dropped id and
-    # upserts fail with "collection not found".
-    sync._collections.clear()
-
-    # Ensure all collections exist
-    for node_type in ["Entity", "Concept", "State", "Process", "Edge", "TypeCentroid"]:
-        sync.ensure_collection(node_type, DIM)
-
-    # Seed type centroids
-    for type_uuid, centroid in SEED_TYPES.items():
-        sync.update_centroid(
-            type_uuid=type_uuid,
-            centroid=centroid,
-            model="synthetic-test",
-        )
-    logger.info("Seeded %d type centroids in Milvus", len(SEED_TYPES))
-
-    yield sync
-
-    sync.disconnect()
-
-
-@pytest.fixture(scope="module")
-def hcg_client():
-    """Connect to real Neo4j."""
-    uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
-    user = os.getenv("NEO4J_USER", "neo4j")
-    password = os.getenv("NEO4J_PASSWORD", "logosdev")
-
-    client = HCGClient(
-        neo4j_uri=uri,
-        neo4j_username=user,
-        neo4j_password=password,
-    )
-    yield client
-    client.close()
-
-
-@pytest.fixture(scope="module")
-def processor(hcg_client, milvus_sync):
-    """Create a ProposalProcessor with real backends."""
-    return ProposalProcessor(
-        hcg_client=hcg_client,
-        milvus_sync=milvus_sync,
-    )
-
-
-class TestTypeClassificationE2E:
-    """Sophia classifies nodes by embedding proximity, not Hermes type hints."""
-
-    def test_location_classified_despite_hermes_saying_state(
-        self, processor, hcg_client, milvus_sync
-    ):
-        """Dublin's embedding is near the location centroid.
-
-        Hermes says 'state' but Sophia should classify it as 'location'.
-        """
-        dublin_embedding = _make_near(LOCATION_CENTROID)
-
-        proposal = {
-            "proposal_id": "e2e-type-class-1",
-            "source_service": "hermes",
-            "confidence": 0.8,
-            "raw_text": "Dublin is a city in Ireland",
-            "proposed_nodes": [
-                {
-                    "name": "Dublin_e2e_test",
-                    "type": "state",  # Wrong Hermes classification
-                    "embedding": dublin_embedding,
-                    "embedding_id": "emb-dublin-e2e",
-                    "dimension": DIM,
-                    "model": "synthetic-test",
-                    "properties": {"start": 0, "end": 6},
-                }
-            ],
-            "proposed_edges": [],
-            "document_embedding": {
-                "embedding": dublin_embedding,
-                "embedding_id": "doc-e2e-1",
-                "dimension": DIM,
-                "model": "synthetic-test",
-            },
-        }
-
-        result = processor.process(proposal)
-
-        # Node should have been created
-        assert len(result["stored_node_ids"]) == 1
-        node_uuid = result["stored_node_ids"][0]
-
-        # Verify in Neo4j: node should be classified as location, NOT state
-        node = hcg_client.get_node(node_uuid)
-        assert node is not None, f"Node {node_uuid} not found in Neo4j"
-
-        node_type = node.get("type", "")
-        logger.info("Dublin_e2e_test classified as: %s (Hermes said: state)", node_type)
-        assert node_type == "location", (
-            f"Expected 'location' but got '{node_type}'. "
-            "Sophia should override Hermes type hint using centroid proximity."
+def test_learned_type_is_searchable_and_missing_name_is_repaired(
+    embedding_stores, created, monkeypatch
+):
+    hcg, sync = embedding_stores
+    parent = hcg.add_node(name="group", node_type="concept")
+    created.append(parent)
+    members = []
+    for i, name in enumerate(["calculus", "algebra"]):
+        key = hcg.add_node(name=name, node_type="concept")
+        created.append(key)
+        sync.upsert_embedding("Entity", key, vector(i), MODEL)
+        members.append(
+            Member(key, name, vector(i), Counter(), "concept", None, model=MODEL)
         )
 
-        # Verify confidence metadata was stored
-        props = node.get("properties", {})
-        assert "type_confidence" in props, "type_confidence should be in properties"
-        assert props["type_confidence"] > 0, "Confidence should be positive"
+    embed = Mock(return_value=(vector(2), MODEL))
+    key = mint_type(
+        EmergentCluster(members),
+        NameResult("mathematics", "", 0.8),
+        hcg=hcg,
+        milvus=sync,
+        embed=embed,
+        parent_type_uuid=parent,
+        source_cluster_id=str(uuid4()),
+        realm="concept",
+    )
+    created.append(key)
+    embed.assert_called_once_with("mathematics")
+    for member in members:
+        hcg.add_edge(member.uuid, key, "IS_A")
+    expected = {m.uuid: key for m in members} | {key: parent}
+    edges = hcg.get_unique_is_a_edges(list(expected))
+    assert {u: e[0] for u, e in edges.items()} == expected
 
-    def test_concept_classified_correctly(self, processor, hcg_client, milvus_sync):
-        """An embedding near the concept centroid gets classified as concept."""
-        concept_embedding = _make_near(CONCEPT_CENTROID)
+    row = sync.get_embedding("Entity", key)
+    assert row["embedding_model"] == MODEL
+    assert list(row["embedding"]) == vector(2)
+    assert [n["uuid"] for n in hcg.get_members_of_type(parent)] == [key]
+    assert load_type_members(hcg, sync, parent) == []
+    assert {m.uuid for m in load_type_members(hcg, sync, key)} == {
+        m.uuid for m in members
+    }
 
-        proposal = {
-            "proposal_id": "e2e-type-class-2",
-            "source_service": "hermes",
-            "confidence": 0.7,
-            "raw_text": "Democracy is a system of governance",
+    sync.delete_embedding("Entity", key)
+    assert sync.get_embedding("Entity", key) is None
+    post = Mock(
+        return_value=httpx.Response(
+            200,
+            json={"embedding": vector(2), "model": MODEL, "dimension": DIM},
+            request=httpx.Request("POST", "http://hermes/embed_text"),
+        )
+    )
+    monkeypatch.setattr(httpx, "post", post)
+    scan = build_emergence_handler(
+        config=MaintenanceConfig(min_cluster_size=3),
+        hcg=hcg,
+        milvus=sync,
+        event_bus=None,
+        hermes_url="http://hermes",
+        token="",
+    )
+    for _ in range(3):
+        scan(key)
+    post.assert_called_once()
+    assert post.call_args.kwargs["json"] == {"text": "mathematics"}
+    assert list(sync.get_embedding("Entity", key)["embedding"]) == vector(2)
+
+    # Changing the mention or its realm hint cannot move the existing type.
+    result = ProposalProcessor(hcg, sync).process(
+        {
+            "proposal_id": str(uuid4()),
             "proposed_nodes": [
                 {
-                    "name": "Democracy_e2e_test",
-                    "type": "entity",  # Hermes says entity
-                    "embedding": concept_embedding,
-                    "embedding_id": "emb-democracy-e2e",
-                    "dimension": DIM,
-                    "model": "synthetic-test",
-                    "properties": {},
+                    "name": "maths",
+                    "type": "entity",
+                    "embedding": vector(2),
+                    "model": MODEL,
                 }
             ],
-            "proposed_edges": [],
-            "document_embedding": {
-                "embedding": concept_embedding,
-                "embedding_id": "doc-e2e-2",
-                "dimension": DIM,
-                "model": "synthetic-test",
-            },
         }
+    )
+    created.extend(result["stored_node_ids"])
+    assert not result["stored_node_ids"]
+    assert [item["node_uuid"] for item in result["relevant_context"]] == [key]
+    assert hcg.get_unique_is_a_edges(list(expected)) == edges
 
-        result = processor.process(proposal)
+    # An older graph can already contain a separate content node with
+    # the very same label. Searching the shared index must not pick one
+    # arbitrarily and attach a relationship to it.
+    other = hcg.add_node(name="mathematics", node_type="entity")
+    created.append(other)
+    sync.upsert_embedding("Entity", other, vector(2), MODEL)
+    tied = ProposalProcessor(hcg, sync).process(
+        {
+            "proposal_id": str(uuid4()),
+            "document_embedding": {"embedding": vector(2), "model": MODEL},
+            "proposed_nodes": [
+                {"name": "mathematics", "embedding": vector(2), "model": MODEL},
+                {"name": "calculus", "embedding": vector(0), "model": MODEL},
+            ],
+            "proposed_edges": [
+                {
+                    "source_name": "mathematics",
+                    "relation": "INCLUDES",
+                    "target_name": "calculus",
+                }
+            ],
+        }
+    )
+    created.extend(tied["stored_node_ids"])
+    assert not tied["stored_node_ids"] and not tied["stored_edge_ids"]
+    assert {key, other} <= {n["node_uuid"] for n in tied["relevant_context"]}
+    assert hcg.get_unique_is_a_edges(list(expected)) == edges
 
-        assert len(result["stored_node_ids"]) == 1
-        node_uuid = result["stored_node_ids"][0]
 
-        node = hcg_client.get_node(node_uuid)
-        assert node is not None
-        assert (
-            node.get("type") == "concept"
-        ), f"Expected 'concept' but got '{node.get('type')}'"
-
-    def test_general_entity_not_assigned_reserved_type(
-        self, processor, hcg_client, milvus_sync
-    ):
-        """An entity embedding near 'entity' centroid should NOT land in reserved types.
-
-        Photosynthesis is a real-world process but 'reserved_process' is for
-        Sophia plan execution only. General knowledge goes to Entity/Concept.
-        """
-        entity_embedding = _make_near(ENTITY_CENTROID)
-
-        proposal = {
-            "proposal_id": "e2e-type-class-3",
-            "source_service": "hermes",
-            "confidence": 0.7,
-            "raw_text": "Photosynthesis converts light to energy",
+@pytest.mark.parametrize(
+    "hint, realm, coordinate",
+    [("location", "entity", 3), ("goal", "concept", 4), ("action", "process", 5)],
+)
+def test_ingestion_keeps_realm_triage_with_one_shared_index(
+    embedding_stores, created, hint, realm, coordinate
+):
+    hcg, sync = embedding_stores
+    uid = str(uuid4())
+    result = ProposalProcessor(hcg, sync).process(
+        {
+            "proposal_id": uid,
             "proposed_nodes": [
                 {
-                    "name": "Photosynthesis_e2e_test",
-                    "type": "process",  # Hermes says process
-                    "embedding": entity_embedding,
-                    "embedding_id": "emb-photo-e2e",
-                    "dimension": DIM,
-                    "model": "synthetic-test",
-                    "properties": {},
+                    "name": f"sample {hint}",
+                    "type": hint,
+                    "embedding": vector(coordinate),
+                    "model": MODEL,
                 }
             ],
-            "proposed_edges": [],
-            "document_embedding": {
-                "embedding": entity_embedding,
-                "embedding_id": "doc-e2e-3",
-                "dimension": DIM,
-                "model": "synthetic-test",
-            },
         }
-
-        result = processor.process(proposal)
-
-        assert len(result["stored_node_ids"]) == 1
-        node_uuid = result["stored_node_ids"][0]
-
-        node = hcg_client.get_node(node_uuid)
-        assert node is not None
-        node_type = node.get("type", "")
-        assert node_type not in (
-            "reserved_state",
-            "reserved_process",
-        ), f"General knowledge should not be assigned reserved type '{node_type}'"
+    )
+    created.extend(result["stored_node_ids"])
+    (key,) = result["stored_node_ids"]
+    assert hcg.get_node(key)["type"] == realm
+    assert list(sync.get_embedding("Entity", key)["embedding"]) == vector(coordinate)

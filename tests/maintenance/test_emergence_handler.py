@@ -47,7 +47,7 @@ class _RecordingMilvus:
         return None
 
     def update_centroid(self, *a, **k):
-        return None
+        raise AssertionError("Placing a member must leave type embeddings alone")
 
 
 class _FakeHCG:
