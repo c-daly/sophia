@@ -633,6 +633,7 @@ class ProposalProcessor:
 
         candidates: list[list[dict]] = []
         anchors: set[str] = set()
+        competing: list[set[str]] = []
         for name, scores in zip(names, distances, strict=True):
             group = [
                 {**live[uid], "score": scores[uid]}
@@ -643,12 +644,16 @@ class ProposalProcessor:
             compatible = {n["uuid"] for n in group if n["name"].strip() == name}
             if len(compatible) == 1:
                 anchors.update(compatible)
+            elif len(compatible) > 1:
+                competing.append(compatible)
 
-        memory = (
-            recognition(names, candidates)
-            if recognition is not None
-            else {"status": "unavailable"}
-        )
+        # Only a distinct, unambiguous companion can break a tie in _choose.
+        if all(anchors.issubset(group) for group in competing):
+            memory = {"status": "not_needed"}
+        elif recognition is None:
+            memory = {"status": "unavailable"}
+        else:
+            memory = recognition(names, candidates)
         mentions = []
         for name, group in zip(names, candidates, strict=True):
             selected, reason, support = _choose(name, group, anchors, memory)
@@ -706,24 +711,31 @@ class ProposalProcessor:
             context = plan["context"]
             if selected is None:
                 # Same-proposal repeats are not visible in Milvus yet.
+                compatible: dict[str, float] = {}
                 for sibling in siblings:
                     distance = _squared_l2_distance(embedding, sibling["embedding"])
-                    if distance >= ENTITY_MATCH_THRESHOLD:
+                    if not 0 <= distance < ENTITY_MATCH_THRESHOLD:
                         continue
                     if name == sibling["name"]:
-                        selected = sibling["uuid"]
-                        inspection.update(
-                            selected_uuid=selected,
-                            distance=distance,
-                            recognition="repeated",
-                        )
-                        break
+                        compatible[sibling["uuid"]] = distance
                     if distance < inspection.get("distance", ENTITY_MATCH_THRESHOLD):
                         inspection.update(
                             nearest_uuid=sibling["uuid"], distance=distance
                         )
                         if inspection["recognition"] == "new":
                             inspection["recognition"] = "possible_alias"
+                if len(compatible) == 1:
+                    selected, distance = next(iter(compatible.items()))
+                    inspection.update(
+                        selected_uuid=selected,
+                        distance=distance,
+                        recognition="repeated",
+                    )
+                elif compatible:
+                    inspection.update(
+                        recognition="ambiguous",
+                        pending_candidate_uuids=sorted(compatible),
+                    )
             if selected:
                 return {
                     "action": "reuse",
@@ -1006,7 +1018,6 @@ class ProposalProcessor:
                 lambda: self._initial_context(proposal, strict=strict),
             )
             relevant_context = list(context["relevant_context"])
-            names = dict(context["names"])
             roots = _step(
                 attempt, "realm_roots", lambda: self._realm_roots(strict=strict)
             )
@@ -1029,7 +1040,6 @@ class ProposalProcessor:
                         continue
                     name = decision["name"]
                     if decision["action"] == "reuse":
-                        names[name] = decision["uuid"]
                         resolved_mentions.append(
                             {
                                 "index": index,
@@ -1055,7 +1065,6 @@ class ProposalProcessor:
                     if node_uuid is None:
                         continue
                     stored_ids.append(node_uuid)
-                    names[name] = node_uuid
                     resolved_mentions.append(
                         {"index": index, "name": name, "node_uuid": node_uuid}
                     )
@@ -1077,6 +1086,18 @@ class ProposalProcessor:
 
             with tracer.start_as_current_span("proposal_processor.ingest_edges"):
                 proposed_edges = proposal.get("proposed_edges") or []
+                # An edge supplies only names. Keep ambiguous names present
+                # but unresolved so neither context nor fallback can pick one.
+                names = dict(context["names"])
+                mentioned: dict[str, set[str]] = {}
+                for mention in resolved_mentions:
+                    mentioned.setdefault(mention["name"], set()).add(
+                        mention["node_uuid"]
+                    )
+                for name, identities in mentioned.items():
+                    names[name] = (
+                        next(iter(identities)) if len(identities) == 1 else None
+                    )
                 names.update(
                     _step(
                         attempt,

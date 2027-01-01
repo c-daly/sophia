@@ -68,6 +68,38 @@ def test_close_alias_and_ambiguous_names_without_memory_stay_separate():
     assert result["relevant_context"] == []
 
 
+@pytest.mark.parametrize(
+    "mentions, matches",
+    [
+        ([{"name": "Taylor"}], []),
+        ([{"name": "Taylor", "embedding": [0.0]}], [["a"]]),
+        ([{"name": "Taylor", "embedding": [0.0]}], [["a", "b"]]),
+        (
+            [
+                {"name": "Taylor", "embedding": [0.0]},
+                {"name": "Taylor", "embedding": [1.0]},
+            ],
+            [["a", "b"], ["a"]],
+        ),
+    ],
+    ids=["no-vector", "single", "no-anchor", "anchor-is-a-candidate"],
+)
+def test_skips_memory_when_no_choice_can_use_an_encounter(mentions, matches):
+    hcg, milvus = MagicMock(), MagicMock()
+    hcg.find_nodes_by_names.return_value = {}
+    hcg.get_nodes_batch.side_effect = lambda ids: [
+        {"uuid": uid, "name": "Taylor"} for uid in ids
+    ]
+    milvus.search_similar.side_effect = [
+        [{"uuid": uid, "score": 0.1} for uid in group] for group in matches
+    ]
+    reader = MagicMock(return_value={"status": "miss"})
+    ProposalProcessor(hcg, milvus).process(
+        {"proposed_nodes": mentions}, recognition=reader
+    )
+    reader.assert_not_called()
+
+
 def test_incomplete_recall_cannot_break_a_tie_and_reader_failure_precedes_writes():
     hcg, milvus = MagicMock(), MagicMock()
     hcg.get_nodes_batch.return_value = [

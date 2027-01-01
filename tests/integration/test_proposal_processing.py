@@ -160,6 +160,43 @@ def proposal_for(event):
     }
 
 
+@pytest.mark.parametrize("points", [(0.0, 1.0, 0.6), (1.0, 0.0, 0.6)])
+def test_competing_pending_mentions_stay_separate_in_either_order(
+    delivery_graph, points
+):
+    hcg, life, event, _ = delivery_graph
+    milvus = ControlledMilvus()
+    store = Neo4jProposalProcessingStore(hcg.driver, life)
+    processor = ProposalProcessor(hcg, milvus, processing_store=store)
+    proposal = {
+        "proposal_id": event,
+        "proposed_nodes": [
+            *({"name": "Taylor", "embedding": [x]} for x in points),
+            {"name": "cove", "embedding": [4.0]},
+        ],
+        "proposed_edges": [
+            {
+                "source_name": "cove",
+                "target_name": "Taylor",
+                "relation": "HAS_RESIDENT",
+            },
+            {"source_name": "Taylor", "target_name": "cove", "relation": "LIVES_AT"},
+        ],
+    }
+    result = processor.process(proposal, processing_id=event)
+    ids = [m["node_uuid"] for m in result["resolved_mentions"]]
+    assert len(set(ids)) == 4
+    assert set(milvus.rows["Entity"]) == set(ids)
+    steps = store.begin(event, proposal).steps
+    decision = steps["node:2"]["inspection"]
+    assert decision["recognition"] == "ambiguous"
+    assert set(decision["pending_candidate_uuids"]) == set(ids[:2])
+    assert "selected_uuid" not in decision
+    assert not result["stored_edge_ids"]
+    assert steps["edge:0"]["action"] == steps["edge:1"]["action"] == "unresolved"
+    assert processor.process(proposal, processing_id=event) == result
+
+
 @pytest.mark.parametrize("stored", [True, False], ids=["existing", "same-proposal"])
 def test_nearby_nights_keep_their_own_edge_targets(delivery_graph, stored):
     hcg, life, event, create = delivery_graph
@@ -193,15 +230,11 @@ def test_nearby_nights_keep_their_own_edge_targets(delivery_graph, stored):
     store = Neo4jProposalProcessingStore(hcg.driver, life)
     processor = ProposalProcessor(hcg, mill, processing_store=store)
 
-    def recognize(names, candidates):
-        assert names == ["bell", *nights]
-        assert not mill.writes
-        assert not hcg.find_nodes_by_names(["bell", "night three"])
-        if stored:
-            assert candidates[3][0]["uuid"] == previous
-        return {"status": "miss"}
-
-    result = processor.process(proposal, processing_id=event, recognition=recognize)
+    result = processor.process(
+        proposal,
+        processing_id=event,
+        recognition=lambda *_: pytest.fail("no competing stored candidates"),
+    )
     mentions = {m["name"]: m["node_uuid"] for m in result["resolved_mentions"]}
     assert len(set(mentions.values())) == 5
     assert len(result["stored_edge_ids"]) == 4
@@ -215,6 +248,7 @@ def test_nearby_nights_keep_their_own_edge_targets(delivery_graph, stored):
         assert edge["target"] == mentions[expected["target_name"]]
         assert edge["relation"] == expected["relation"]
     steps = store.begin(event, proposal).steps
+    assert steps["recognition"]["memory"]["status"] == "not_needed"
     assert steps["node:3"]["inspection"]["recognition"] == "possible_alias"
     assert steps["node:3"]["inspection"]["distance"] == pytest.approx(0.3814)
     assert steps["edge:4"]["action"] == "unresolved"
