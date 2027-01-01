@@ -253,7 +253,7 @@ def test_a_stale_vector_does_not_hide_a_live_type_with_the_same_embedding():
 def test_claim_requires_two_explicit_and_unambiguous_mentions():
     hcg = MagicMock()
     processor = ProposalProcessor(hcg, MagicMock())
-    reports = [({"source_name": "A", "target_name": "B"}, "edge", True)]
+    reports = [({"source_name": "A", "target_name": "B"}, "edge", True, "edge:0")]
     one = {"name": "A", "node_uuid": "a"}
     two = {"name": "B", "node_uuid": "b"}
     for mentions in ([one], [one, two, {"name": "B", "node_uuid": "other"}]):

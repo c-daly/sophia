@@ -4,11 +4,9 @@ Dispatched by MaintenanceScheduler as handlers['type_emergence'](type_uuid=...).
 Dependencies (load_members / name_fn / mint_fn) are injected so the
 orchestration is unit-testable without Neo4j / Milvus / Hermes.
 
-Drainage is FLAT and parent-driven (DESIGN sec 5 / sec 6): embeddings only
-PROPOSE clusters; the graph ASSERTS placement via the parent the LLM names,
-validated through sophia.maintenance.placement. Depth accumulates across passes and
-structure (the single upward IS_A edge) is the only membership -- no ancestors
-snapshot and no type_<name> slug (names resolve via the in-pass catalog map).
+Each cluster gets a proposed type and placement. A direct IS_A assertion
+establishes membership. Every other supported membership remains intact.
+Names resolve through the current catalog.
 """
 
 from __future__ import annotations
@@ -59,14 +57,9 @@ def current_categories(hcg: Any) -> list[str]:
 def _member_rows(hcg: Any, type_uuid: str) -> list[dict[str, Any]]:
     """Resolve the node rows that are members of ``type_uuid``.
 
-    Membership is the instance->type ``IS_A`` edge (B2/B3, DESIGN §3): a node is
-    a member of ``type_uuid`` iff its single upward IS_A edge points there. The
-    edge query is anchored on the type uuid, so it serves both cases uniformly --
-    a REALM-ROOT uuid yields that realm's drainage pool (entities parked directly
-    under the root) and a minted-type uuid yields that type's members. There is
-    no node-type scan and no ``type_uuid``-property/slug read any more (de-slug);
-    a member re-pointed away from this type is excluded automatically because its
-    edge no longer targets it.
+    Every active upward IS_A assertion contributes to its own parent's
+    membership. Only instances are eligible for instance clustering. A
+    content node with children belongs in type-level rollup.
     """
     rows = hcg.get_members_of_type(type_uuid, instances_only=True)
     return [n for n in (rows or []) if n and "uuid" in n]
@@ -272,7 +265,9 @@ class EmergenceHandler:
             # Attach: re-point the cohort's instance->type IS_A edges onto the
             # existing type (membership is the edge -- no mint, no type_uuid
             # stamp), regardless of realm.
-            self._place_members(fitting, existing, "name_reuse", children_of)
+            self._place_members(
+                fitting, existing, "name_reuse", children_of, realm_root_uuid
+            )
             logger.info(
                 "emergence: attached %d members to %s (name_reuse)",
                 len(fitting),
@@ -323,7 +318,7 @@ class EmergenceHandler:
         # Re-point each fitting member's instance->type IS_A edge onto the
         # freshly-minted type, carrying the SAME placed_by the type was placed by
         # (parent_resolution / root_fallback). Membership is the edge (DESIGN §3).
-        self._place_members(fitting, new_uuid, placed_by, children_of)
+        self._place_members(fitting, new_uuid, placed_by, children_of, realm_root_uuid)
         # In-pass dedup: a later same-named cluster reuses this freshly-minted
         # uuid instead of re-minting a sibling.
         uuid_by_name[tc.name.strip().lower()] = new_uuid
@@ -350,16 +345,9 @@ class EmergenceHandler:
         type_uuid: str,
         placed_by: str,
         children_of: dict[str, list[str]],
+        realm_root_uuid: str,
     ) -> None:
-        """Re-point each member's single upward instance->type IS_A edge to a type.
-
-        Membership is the edge now (B2/B3, DESIGN §3): for every member,
-        :func:`placement.reparent` drops its stale realm/parent IS_A edge and
-        writes the new one to ``type_uuid`` carrying ``placed_by`` (the SAME
-        reason the type itself was placed by). No ``type_uuid``/``type`` property
-        is stamped. Members are leaves, so the cycle guard is trivially false and
-        the type-layer hierarchy in ``children_of`` is unaffected.
-        """
+        """Add the proposed membership and retire only provisional parking."""
         for member in members:
             placement.reparent(
                 member.uuid,
@@ -367,6 +355,7 @@ class EmergenceHandler:
                 hcg=self._hcg,
                 children_of=children_of,
                 placed_by=placed_by,
+                parking_root=realm_root_uuid,
             )
 
 

@@ -58,18 +58,30 @@ def test_relation_vocabulary_counts_only_descriptive_edges(client: HCGClient) ->
 def test_get_type_summaries_shapes_rows(
     monkeypatch: pytest.MonkeyPatch, client: HCGClient
 ) -> None:
-    """Positional type rows are shaped to {uuid, name, member_count, parent}."""
+    """Include the parent list alongside the unambiguous legacy field."""
     monkeypatch.setattr(
         client,
         "_execute_read",
         MagicMock(
             return_value=[
-                {"uuid": "t1", "name": "cell", "member_count": 49, "parent": "entity"}
+                {
+                    "uuid": "t1",
+                    "name": "cell",
+                    "member_count": 49,
+                    "parent": "entity",
+                    "parents": ["entity"],
+                }
             ]
         ),
     )
     assert client.get_type_summaries() == [
-        {"uuid": "t1", "name": "cell", "member_count": 49, "parent": "entity"}
+        {
+            "uuid": "t1",
+            "name": "cell",
+            "member_count": 49,
+            "parent": "entity",
+            "parents": ["entity"],
+        }
     ]
 
 

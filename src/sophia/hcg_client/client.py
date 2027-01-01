@@ -18,7 +18,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional, cast
+from typing import Any, Dict, List, Mapping, Optional, TypeVar, cast
 from uuid import uuid4
 
 from logos_config import get_env_value
@@ -27,9 +27,11 @@ from neo4j import ManagedTransaction
 
 from sophia.hcg_client import claim_evidence
 from sophia.hcg_client.confidence import FIELDS, REPORTS, prior, probability
+from sophia.hcg_client.relationships import Relationships
 from sophia.hcg_client.shacl_validator import SHACLValidator
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 # Bind only this client's operations in the current execution context. Other
 # callers, including concurrent maintenance threads, retain their own sessions.
@@ -104,6 +106,23 @@ class HCGClient(LogosHCGClient):
             # not open a separate auto-commit session for any read or write.
             return list(bound[1].run(query, parameters or {}))
         return super()._execute_query(query, parameters, retry_count)
+
+    def write_transaction(self, operation: Callable[[], _T]) -> _T:
+        """Join an ingestion transaction or run one retriable graph-only operation."""
+        bound = _BOUND_TRANSACTION.get()
+        if bound is not None and bound[0] is self:
+            return operation()
+
+        def run(tx: ManagedTransaction) -> _T:
+            with self.in_transaction(tx):
+                return operation()
+
+        with self.driver.session(database=self.database) as session:
+            return session.execute_write(run)
+
+    @property
+    def relationships(self) -> Relationships:
+        return Relationships(self)
 
     def repair_confidence(self) -> int:
         """Reconcile old and explicitly attributed claims off the request path."""
@@ -512,7 +531,7 @@ class HCGClient(LogosHCGClient):
                     for k, v in encoded.items()
                     if k not in FIELDS
                     and k not in props
-                    and k not in ("uuid", "created_at")
+                    and k not in ("uuid", "created_at", "__sophia_revision")
                 }
             )
         estimate = prior(
@@ -530,12 +549,13 @@ class HCGClient(LogosHCGClient):
                       edge.confidence = $estimate,
                       edge.name = src.name + '_' + $relation + '_' + tgt.name
         ON MATCH SET edge.confidence = CASE
+            WHEN edge:WithdrawnRelationship THEN edge.confidence
             WHEN NOT $preserve AND edge.source_service = 'hermes'
                  AND edge.proposal_processing_id IS NOT NULL
                  AND edge.extraction_confidence IS NULL AND edge.confidence_prior IS NULL
                  AND $props.extraction_confidence IS NOT NULL THEN 0.5
             ELSE coalesce(edge.confidence, $estimate) END,
-            edge += CASE WHEN $preserve THEN {} ELSE $props END
+            edge += CASE WHEN $preserve OR edge:WithdrawnRelationship THEN {} ELSE $props END
         MERGE (edge)-[:FROM]->(src)
         MERGE (edge)-[:TO]->(tgt)
         RETURN edge.uuid AS uuid
@@ -681,30 +701,81 @@ class HCGClient(LogosHCGClient):
     def get_unique_is_a_edges(
         self, uuids: list[str]
     ) -> dict[str, tuple[str, str | None]]:
-        """Read the parent and its exact membership edge in one batch."""
-        if not uuids:
-            return {}
+        """Return one parent only for callers that require an unambiguous answer."""
+        memberships, incomplete = self._read_memberships(uuids)
+        return {
+            child: next(iter(parents.items()))
+            for child, parents in memberships.items()
+            if len(parents) == 1 and child not in incomplete
+        }
 
+    def get_is_a_edges(
+        self, uuids: list[str], *, strict: bool = False
+    ) -> dict[str, dict[str, str | None]]:
+        """Index every current direct membership by subject and parent.
+
+        A damaged pair cannot justify choosing an arbitrary parent. Other
+        intact pairs can still receive evidence. Ancestry and cycle checks
+        require the complete adjacency and therefore request strict reads.
+        """
+        parents, incomplete = self._read_memberships(uuids)
+        if strict and incomplete:
+            raise RuntimeError("Inconsistent upward IS_A edge")
+        return parents
+
+    def _read_memberships(
+        self, uuids: list[str]
+    ) -> tuple[dict[str, dict[str, str | None]], set[str]]:
+        if not uuids:
+            return {}, set()
         query = """
         UNWIND $uuids AS uuid
-        MATCH (edge:Node)-[:FROM]->(src:Node {uuid: uuid})
-        WHERE edge.relation = 'IS_A'
-        OPTIONAL MATCH (edge)-[:TO]->(tgt:Node)
+        MATCH (src:Node {uuid:uuid})
+        CALL {
+            WITH src
+            MATCH (edge:Node)-[:FROM]->(src)
+            WHERE edge.relation = 'IS_A'
+            RETURN edge
+            UNION
+            WITH src
+            MATCH (edge:Node {source:src.uuid, relation:'IS_A'})
+            WHERE edge.target IS NOT NULL
+            RETURN edge
+        }
+        WITH src, edge WHERE NOT edge:WithdrawnRelationship
         RETURN src.uuid AS source, edge.uuid AS edge_uuid,
-               CASE WHEN edge.source = src.uuid AND edge.target = tgt.uuid
-                    THEN tgt.uuid ELSE null END AS target
+               CASE WHEN edge.source = src.uuid
+                    AND [(edge)-[:FROM]->(n) | n.uuid] = [src.uuid]
+                    AND [(edge)-[:TO]->(tgt:Node) | tgt.uuid] = [edge.target]
+                    THEN edge.target ELSE null END AS target
         """
         records = self._execute_read(query, {"uuids": sorted(set(uuids))})
-        parents: dict[str, list[tuple[str | None, str | None]]] = {}
+        parents: dict[str, dict[str, str | None]] = {}
+        incomplete: set[str] = set()
+        duplicates: set[tuple[str, str]] = set()
         for record in records:
-            parents.setdefault(record["source"], []).append(
-                (record["target"], record.get("edge_uuid"))
-            )
-        return {
-            child: (values[0][0], values[0][1])
-            for child, values in parents.items()
-            if len(values) == 1 and values[0][0] is not None
-        }
+            child, target = record["source"], record["target"]
+            if not target:
+                incomplete.add(child)
+                continue
+            current = parents.setdefault(child, {})
+            if target in current or (child, target) in duplicates:
+                incomplete.add(child)
+                duplicates.add((child, target))
+                current.pop(target, None)
+                continue
+            current[target] = record.get("edge_uuid")
+        return {key: value for key, value in parents.items() if value}, incomplete
+
+    def get_ancestors(self, uuid: str) -> set[str]:
+        """Traverse each reachable parent once, including converging paths."""
+        visited = {uuid}
+        frontier = {uuid}
+        while frontier:
+            parents = self.get_is_a_edges(sorted(frontier), strict=True)
+            frontier = {p for values in parents.values() for p in values} - visited
+            visited.update(frontier)
+        return visited - {uuid}
 
     def get_members_of_type(
         self, type_uuid: str, *, instances_only: bool = False
@@ -729,17 +800,17 @@ class HCGClient(LogosHCGClient):
         # Anchor on the type's uuid (the UNIQUE-constraint index) and walk the
         # INCOMING :TO -> edge -> :FROM, so the plan is O(this type's members),
         # not a scan of every IS_A edge graph-wide. Leading with
-        # (:Node {relation:'IS_A'}) would let the planner use the broad
+        # (:Node&!WithdrawnRelationship {relation:'IS_A'}) would let the planner use the broad
         # Node.relation index and scan ALL IS_A edges -- the membership read must
         # stay anchored on the uuid seek (the only type_uuid index that exists is
         # the uniqueness constraint on Node.uuid; there is no type_uuid index).
         query = """
-        MATCH (:Node {uuid: $type_uuid})<-[:TO]-(edge:Node {relation: 'IS_A'})-[:FROM]->(m:Node)
+        MATCH (:Node {uuid: $type_uuid})<-[:TO]-(edge:Node&!WithdrawnRelationship {relation: 'IS_A'})-[:FROM]->(m:Node)
         WHERE m.relation IS NULL
         """
         if instances_only:
             query += """
-            AND NOT EXISTS { MATCH (m)<-[:TO]-(:Node {relation: 'IS_A'}) }
+            AND NOT EXISTS { MATCH (m)<-[:TO]-(:Node&!WithdrawnRelationship {relation: 'IS_A'}) }
             """
         query += """
         RETURN m.uuid as uuid, m.name as name, m.type as type,
@@ -808,7 +879,7 @@ class HCGClient(LogosHCGClient):
         WHERE edge.relation IS NOT NULL
         OPTIONAL MATCH (edge)-[:FROM]->(src:Node)
         OPTIONAL MATCH (edge)-[:TO]->(tgt:Node)
-        RETURN edge.uuid as id,
+        RETURN edge.uuid as id, edge:WithdrawnRelationship AS withdrawn,
                edge.source as source,
                edge.target as target,
                edge.relation as relation,
@@ -836,6 +907,8 @@ class HCGClient(LogosHCGClient):
         props = self._decode_properties(props)
         return {
             "id": records[0]["id"],
+            "withdrawn": bool(records[0].get("withdrawn")),
+            "revision": props.pop("__sophia_revision", None),
             "source": records[0]["source"],
             "target": records[0]["target"],
             "relation": records[0]["relation"],
@@ -851,16 +924,16 @@ class HCGClient(LogosHCGClient):
         """
         query = """
         MATCH (n:Node {uuid: $uuid})
-        // Find neighbors via outgoing edges (n is source)
-        OPTIONAL MATCH (n)<-[:FROM]-(:Node)-[:TO]->(out_neighbor:Node)
-        WHERE out_neighbor.relation IS NULL
-        // Find neighbors via incoming edges (n is target)
-        OPTIONAL MATCH (n)<-[:TO]-(:Node)-[:FROM]->(in_neighbor:Node)
-        WHERE in_neighbor.relation IS NULL
-        // Collect and return unique neighbors
-        WITH collect(DISTINCT out_neighbor) + collect(DISTINCT in_neighbor) as all_neighbors
-        UNWIND all_neighbors as neighbor
-        WHERE neighbor IS NOT NULL AND neighbor.uuid <> $uuid
+        CALL {
+            WITH n
+            MATCH (n)<-[:FROM]-(:Node&!WithdrawnRelationship)-[:TO]->(neighbor:Node)
+            RETURN neighbor
+            UNION
+            WITH n
+            MATCH (n)<-[:TO]-(:Node&!WithdrawnRelationship)-[:FROM]->(neighbor:Node)
+            RETURN neighbor
+        }
+        WITH neighbor WHERE neighbor.relation IS NULL AND neighbor.uuid <> $uuid
         RETURN DISTINCT neighbor.uuid as uuid, neighbor.name as name,
                neighbor.type as type, properties(neighbor) as props
         """
@@ -881,20 +954,24 @@ class HCGClient(LogosHCGClient):
             )
         return neighbors
 
-    def query_edges_from(self, uuid: str) -> List[Dict[str, Any]]:
+    def query_edges_from(
+        self, uuid: str, *, include_withdrawn: bool = False
+    ) -> List[Dict[str, Any]]:
         """Return outgoing reified edges where the node is the source."""
         query = """
         MATCH (edge:Node)-[:FROM]->(src:Node {uuid: $uuid})
-        WHERE edge.relation IS NOT NULL
+        WHERE edge.relation IS NOT NULL AND ($history OR NOT edge:WithdrawnRelationship)
         OPTIONAL MATCH (edge)-[:TO]->(tgt:Node)
-        RETURN edge.uuid as id,
+        RETURN edge.uuid as id, edge:WithdrawnRelationship AS withdrawn,
                edge.source as source,
                edge.target as target,
                edge.relation as relation,
                edge.bidirectional as bidirectional,
                properties(edge) as props
         """
-        records = self._execute_read(query, {"uuid": uuid})
+        records = self._execute_read(
+            query, {"uuid": uuid, "history": include_withdrawn}
+        )
         edges: List[Dict[str, Any]] = []
         for record in records:
             props = dict(record["props"])
@@ -908,12 +985,14 @@ class HCGClient(LogosHCGClient):
                 "bidirectional",
                 "created_at",
                 "updated_at",
+                "__sophia_revision",
             ]:
                 props.pop(key, None)
             props = self._decode_properties(props)
             edges.append(
                 {
                     "id": record["id"],
+                    **({"withdrawn": True} if record.get("withdrawn") else {}),
                     "source": record["source"],
                     "target": record["target"],
                     "relation": record["relation"],
@@ -930,7 +1009,7 @@ class HCGClient(LogosHCGClient):
         """Count descriptive graph edges for Hermes, excluding structural typing."""
         rows = self._execute_read(
             """
-            MATCH (e:Node {type: 'edge'})
+            MATCH (e:Node&!WithdrawnRelationship {type: 'edge'})
             WHERE e.relation IS NOT NULL AND NOT e.relation IN $reserved
             RETURN e.relation AS relation, count(*) AS edge_count
             """,
@@ -950,7 +1029,7 @@ class HCGClient(LogosHCGClient):
         """
         totals = self._execute_read(
             """
-            MATCH (n:Node)
+            MATCH (n:Node&!WithdrawnRelationship)
             RETURN count(n) AS total,
                    count(CASE WHEN n.relation IS NULL THEN 1 END) AS content,
                    count(CASE WHEN n.relation IS NOT NULL THEN 1 END) AS edges
@@ -971,7 +1050,7 @@ class HCGClient(LogosHCGClient):
         top_predicates = {
             r["rel"]: r["c"]
             for r in self._execute_read(
-                "MATCH (n:Node) WHERE n.relation IS NOT NULL "
+                "MATCH (n:Node&!WithdrawnRelationship) WHERE n.relation IS NOT NULL "
                 "RETURN n.relation AS rel, count(n) AS c ORDER BY c DESC LIMIT 20",
                 {},
             )
@@ -983,9 +1062,9 @@ class HCGClient(LogosHCGClient):
             """
             MATCH (n:Node) WHERE n.relation IS NULL
             WITH n,
-              size([ (n)<-[:FROM]-(:Node {relation:'IS_A'})-[:TO]->(t:Node)
+              size([ (n)<-[:FROM]-(:Node&!WithdrawnRelationship {relation:'IS_A'})-[:TO]->(t:Node)
                      WHERE NOT t.name IN $realms | 1 ]) AS specific,
-              size([ (n)<-[:FROM]-(:Node {relation:'IS_A'})-[:TO]->(t:Node)
+              size([ (n)<-[:FROM]-(:Node&!WithdrawnRelationship {relation:'IS_A'})-[:TO]->(t:Node)
                      WHERE t.name IN $realms | 1 ]) AS realm
             RETURN count(n) AS total,
                    sum(CASE WHEN specific > 0 THEN 1 ELSE 0 END) AS classified,
@@ -1004,17 +1083,40 @@ class HCGClient(LogosHCGClient):
             "top_predicates": top_predicates,
         }
 
+    def get_all_type_definitions(self) -> list[dict[str, Any]]:
+        """Count active memberships even with a pre-withdrawal Foundry client."""
+        rows = self._execute_read(
+            """
+            MATCH (e:Node&!WithdrawnRelationship {relation:'IS_A'})-[:TO]->(t:Node)
+            WHERE t.relation IS NULL
+            RETURN t.name AS name, t.uuid AS uuid, t, count(DISTINCT e) AS member_count
+            ORDER BY name
+            """
+        )
+        return [
+            {
+                "uuid": row["uuid"],
+                "name": row["name"],
+                "properties": {
+                    **self._parse_node_to_dict(row["t"]),
+                    "member_count": row["member_count"],
+                },
+            }
+            for row in rows
+        ]
+
     def get_type_summaries(self, limit: int = 500) -> List[Dict[str, Any]]:
         """The positional type layer: any node something IS_A's, with its member
-        count (incoming IS_A) and parent type."""
+        count and all direct parents. The singular field is valid only for one."""
         records = self._execute_read(
             """
-            MATCH (isa:Node {relation:'IS_A'})-[:TO]->(t:Node)
+            MATCH (isa:Node&!WithdrawnRelationship {relation:'IS_A'})-[:TO]->(t:Node)
             WITH t, count(DISTINCT isa) AS member_count
-            OPTIONAL MATCH (t)<-[:FROM]-(:Node {relation:'IS_A'})-[:TO]->(parent:Node)
-            WITH t, member_count, collect(DISTINCT parent.name) AS parents
+            OPTIONAL MATCH (t)<-[:FROM]-(:Node&!WithdrawnRelationship {relation:'IS_A'})-[:TO]->(parent:Node)
+            WITH DISTINCT t, member_count, parent ORDER BY parent.name, parent.uuid
+            WITH t, member_count, collect(parent.name) AS parents
             RETURN t.uuid AS uuid, t.name AS name, member_count,
-                   head(parents) AS parent
+                   parents, CASE WHEN size(parents) = 1 THEN parents[0] END AS parent
             ORDER BY member_count DESC, name
             LIMIT $limit
             """,
@@ -1026,6 +1128,7 @@ class HCGClient(LogosHCGClient):
                 "name": r["name"],
                 "member_count": r["member_count"],
                 "parent": r["parent"],
+                "parents": r["parents"],
             }
             for r in records
         ]
@@ -1052,7 +1155,7 @@ class HCGClient(LogosHCGClient):
             records = self._execute_read(
                 """
                 UNWIND $roots AS rid
-                MATCH (e:Node)
+                MATCH (e:Node&!WithdrawnRelationship)
                 WHERE e.relation IS NOT NULL AND (e.source = rid OR e.target = rid)
                 RETURN DISTINCT e.uuid AS id, e.source AS source,
                        e.target AS target, e.relation AS relation
@@ -1195,7 +1298,7 @@ class HCGClient(LogosHCGClient):
             List of edge dictionaries with id, source, target, relation, properties
         """
         # Build query with optional filters
-        conditions = ["edge.relation IS NOT NULL"]
+        conditions = ["edge.relation IS NOT NULL", "NOT edge:WithdrawnRelationship"]
         params: Dict[str, Any] = {"limit": limit}
 
         if relation_type:
@@ -1236,6 +1339,7 @@ class HCGClient(LogosHCGClient):
                 "bidirectional",
                 "created_at",
                 "updated_at",
+                "__sophia_revision",
             ]:
                 props.pop(key, None)
             props = self._decode_properties(props)
@@ -1289,7 +1393,7 @@ class HCGClient(LogosHCGClient):
 
         # Fetch edge nodes where both source and target are in the set
         edges_query = """
-        MATCH (edge:Node)
+        MATCH (edge:Node&!WithdrawnRelationship)
         WHERE edge.relation IS NOT NULL
           AND edge.source IN $uuids
           AND edge.target IN $uuids
@@ -1315,6 +1419,7 @@ class HCGClient(LogosHCGClient):
                 "bidirectional",
                 "created_at",
                 "updated_at",
+                "__sophia_revision",
             ]:
                 props.pop(key, None)
             props = self._decode_properties(props)

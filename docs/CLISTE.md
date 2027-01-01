@@ -28,7 +28,9 @@ and a later scan can fill the gap. Existing content vectors are preserved
 when a node acquires members. The seeded structural and reserved nodes
 need no vectors. No migration of old member averages is required.
 
-Type rollup uses explicit relationships by default. Setting
+Type rollup reconciles explicit membership reports by default. A claim
+that a tusk is part of a narwhal leaves the type of each endpoint alone.
+Setting
 `SOPHIA_MAINTENANCE_ROLLUP_SIM_THRESHOLD` to a value from 0 to 1 also
 enables proposals from the names of ungrouped types directly under
 `entity`. Choose a threshold for the configured encoder. A threshold
@@ -46,26 +48,49 @@ Inspect the `deferred` maintenance event and the
 client is ready, the scheduler consumes those jobs before new work of
 the same priority. A handler failure still counts toward its retry limit.
 
-When the maintenance scheduler and Associative Memory (AM) are available,
-Sophia reviews final `IS_A` placements from type emergence, correction and
-rollup after the graph job finishes. It checks the unique parent and
-the actual edge identity. A failed write, a superseded edge or an
-unchanged pass supplies no new evidence. Unknown node meanings are skipped.
+Sophia treats each directed relationship as a claim. For example,
+a sedan can be both a car and a machine. A change to either claim leaves
+the other available. `GET /hcg/types` lists the names in `parents`. The
+legacy `parent` value is present only for a single direct parent and null
+otherwise. A lookup that requires one answer can abstain while both
+memberships remain valid. A node's base `type` stays unchanged.
 
-AM receives the named subject and parent, the prior parent when known
-and the directed relation that triggered a structural correction. The
-existing encoder keeps database keys in provenance. Each change is stored
-once in the continuing journal, outside chat history. The original
-experience stays available. A correction records a change in Sophia's
-classification and supplies no independent observation of the world.
+Relationship discovery handles completed reports after proposal processing.
+Periodic discovery and rollup also revisit outstanding work. Type
+correction can flag a membership for review when structural evidence
+makes it worth reconsidering. The presence of a shared parent is
+insufficient to remove either membership. Refining a provisional
+`root_fallback` can retire that specific link when it has no direct
+support. An explicitly named root survives refinement.
 
-The `sophia.memory.review_changes` span records how many changed occurrences
-AM reviewed and how many have recurring groups in the current history.
-AM derives these groups from the same retained members after restart.
-The review does not initiate a chat reply or another graph edit.
-Graph and memory writes are separate. A failed review is logged and
-does not retry the structural edit. Shutdown drains the scheduler before
-closing memory.
+When AM is available, Sophia uses either endpoint to recall earlier
+occurrences. It checks the direction, original utterance, proposal, graph
+result and resolved endpoints before attaching evidence references. AM
+can return related material freely. These references let a later review
+inspect the evidence without recounting it. See
+[Confidence in the HCG](HCG_CONFIDENCE.md).
+
+An assertion, challenge or withdrawal and its `SophiaRelationshipChange`
+record commit in the same Neo4j transaction. A withdrawal preserves the
+relationship node, its endpoints and attached evidence. The
+`WithdrawnRelationship` label excludes it from current traversal. A
+fresh assertion can restore the original identity. A report that predates
+a withdrawal cannot reverse the withdrawal on replay.
+
+AM receives the named participants and the operation from the committed
+snapshot. Database identities stay in provenance. The change enters the
+continuing journal outside chat history, with a stable event identity for
+retries. A separate delivery pass at startup and every 30 seconds retries
+unacknowledged events for that life, including edits made while AM was
+unavailable. Unknown participant meanings keep their events pending.
+The `sophia.memory.review_changes` span measures review and recurring
+groups. Repeating a review cannot repeat the structural edit or supply
+another observation about the world.
+
+All readers of the same database must understand withdrawn relationships.
+Deploy the updated Foundry HCG readers before enabling these writers on a
+shared graph. An older reader can still traverse a retired edge because
+the connectors are deliberately preserved.
 
 ## Action critic
 

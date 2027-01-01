@@ -69,6 +69,9 @@ def delivery_graph():
         with hcg.driver.session(database="neo4j") as session:
             session.run(
                 "MATCH (p {life_id:$life}) WHERE p:SophiaProposalProcessing OR p:SophiaProposalStep OR p:SophiaMemoryLife "
+                "OR p:SophiaRelationshipReport OR p:SophiaRelationshipChange "
+                "OR p:SophiaAssociationDelivery OR p:SophiaGraphBinding "
+                "OR p:SophiaMemoryChunk OR p:SophiaExperienceJournal "
                 "DETACH DELETE p",
                 life=life,
             ).consume()
@@ -505,7 +508,9 @@ def test_old_extractor_score_cannot_become_evidence_before_repair(delivery_graph
     assert hcg.get_edge(edge)["properties"] == props
 
 
-def test_only_the_existing_unique_membership_can_be_corroborated(delivery_graph):
+def test_ingestion_credits_only_the_exact_existing_membership_before_discovery(
+    delivery_graph,
+):
     hcg, life, conversation, create = delivery_graph
     a, b, other = [create(conversation + name) for name in (" A", " B", " other")]
     membership = hcg.add_edge(a, b, "IS_A", properties={"placed_by": "name_reuse"})
@@ -765,7 +770,15 @@ def test_retry_of_initial_placement_keeps_refined_parent(delivery_graph, monkeyp
             event=event,
         ).consume()
     parent = create(event + " refined parent")
-    placement.reparent(node, parent, hcg=hcg, children_of={}, placed_by="root_fallback")
+    parked = hcg.query_edges_from(node)[0]["target"]
+    placement.reparent(
+        node,
+        parent,
+        hcg=hcg,
+        children_of={},
+        placed_by="parent_resolution",
+        parking_root=parked,
+    )
     before = hcg.query_edges_from(node)
     assert len(before) == 1 and before[0]["target"] == parent
     result = ProposalProcessor(hcg, milvus, processing_store=store).process(
@@ -963,3 +976,297 @@ def test_completed_graph_resumes_unpublished_notification(delivery_graph, monkey
     assert (
         notification["payload"]["affected_node_uuids"] == completed["stored_node_ids"]
     )
+
+
+def test_taught_claim_answers_after_maintenance_and_recall_adds_no_votes(
+    delivery_graph,
+):
+    """Teach through real intake. Replay, AM recall and graph reads spend no new votes."""
+    from datetime import UTC
+    from logos_events.language import user_generation
+    from sophia.cognition.continuing_memory import ContinuingMemory
+    from sophia.cognition.directed_relation_selection import DirectedRelationSelector
+    from sophia.cognition.experience import (
+        ExperienceDecoder,
+        ExperienceEncoder,
+        ExperienceKind,
+    )
+    from sophia.cognition.experience_service import ExperienceCoordinator
+    from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
+    from sophia.cognition.maintenance import RelationshipReview
+    from sophia.hcg_client.relationships import Evidence, Relationship
+    from sophia.hcg_client.report_store import ReportStore
+    from sophia.ingestion.association_delivery import AssociationDelivery
+    from sophia.ingestion.association_store import Neo4jAssociationPlanStore
+    from sophia.ingestion.conversation_delivery import ConversationDeliveryCoordinator
+    from sophia.maintenance.relationship_discovery import RelationshipDiscovery
+
+    h, life, conversation, create = delivery_graph
+    item, car, machine = [create(name) for name in ("Ford sedan", "car", "machine")]
+    milvus = ControlledMilvus()
+    milvus.rows["Entity"].update(
+        {item: [0.0, 0.0], car: [2.0, 2.0], machine: [4.0, 4.0]}
+    )
+    journal = Neo4jExperienceStore(h.driver)
+    memory = ContinuingMemory(journal, life)
+    try:
+        am = ExperienceCoordinator(memory, ExperienceEncoder(), ExperienceDecoder())
+        owned = am.run_owned_transaction
+        processor = ProposalProcessor(
+            h,
+            milvus,
+            processing_store=Neo4jProposalProcessingStore(
+                h.driver, life, owned_transaction=owned
+            ),
+        )
+        intake = ConversationDeliveryCoordinator(
+            am,
+            processor,
+            AssociationDelivery(
+                am,
+                Neo4jGraphBindingRegistry(h, life, owned_transaction=owned),
+                Neo4jAssociationPlanStore(
+                    h.driver, life, h.database, owned_transaction=owned
+                ),
+            ),
+        )
+        selector = DirectedRelationSelector(h.driver, h.database, am, journal)
+        discovery = RelationshipDiscovery(h, life)
+        review = RelationshipReview(h, am)
+        claim = Relationship(item, "IS_A", car)
+        links = h.relationships
+
+        def observe(request, text):
+            now = datetime.now(UTC)
+            event = user_observation_id(conversation, request)
+            observation = intake.process_message(
+                dict(
+                    version=1,
+                    id=event,
+                    event_id=event,
+                    kind="experience",
+                    experience_kind=ExperienceKind.OBSERVATION.value,
+                    conversation_id=conversation,
+                    request_id=request,
+                    source="hermes",
+                    role="user",
+                    occurred_at=now,
+                    created_at=now,
+                    payload={"text": text},
+                )
+            )
+            return observation.receipt, user_generation(conversation, request, now)
+
+        def ask(request):
+            basis, generation = observe(request, "What is the Ford sedan?")
+            return selector.select(
+                anchor_uuid=item,
+                relation="IS_A",
+                direction="outgoing",
+                conversation_id=conversation,
+                request_id=request,
+                user_generation=generation,
+                basis=basis,
+            )
+
+        def teach(request, assertion="affirmed"):
+            sentence = (
+                "The Ford sedan is a car."
+                if assertion == "affirmed"
+                else "The Ford sedan is not a car."
+            )
+            basis, generation = observe(request, sentence)
+            proposal = report_for(conversation, request, assertion)
+            proposal.update(
+                raw_text=sentence,
+                llm_provider="test",
+                model="test",
+                generated_at=basis.occurred_at.isoformat(),
+            )
+            proposal["metadata"]["experience_delivery"].update(
+                occurred_at=basis.occurred_at.isoformat(), generation=generation
+            )
+            for node, name in zip(
+                proposal["proposed_nodes"], ("Ford sedan", "sedan", "car"), strict=True
+            ):
+                node["name"] = name
+            for edge, name in zip(
+                proposal["proposed_edges"], ("sedan", "Ford sedan"), strict=True
+            ):
+                edge.update(source_name=name, relation="IS_A", target_name="car")
+            outcome = intake.process_message({"payload": proposal})
+            assert outcome.graph_result["stored_edge_ids"] == []
+            return proposal
+
+        assert ask("before").act.kind == "abstain"
+        first = teach("report")
+        assert links.read(claim) is None
+        reports = ReportStore(h).pending(life)
+        assert len(reports) == 1 and reports[0].claim == claim
+        assert discovery.run([item]) == 1
+        taught = links.read(claim)
+        assert taught["properties"]["confidence"] == pytest.approx(0.6)
+        assert len(links.pending(life)) == 1
+        assert not links.pending(life + "-other")
+        review.deliver()
+        assert not links.pending(life)
+        assert len(links.history(taught["id"])) == 1
+        assert not links.history(taught["id"])[0].evidence.supporting
+        answer = ask("after")
+        assert answer.act.kind == "inform"
+        assert answer.act.claims[0].object.ref == car
+        assert selector.verify_graph_evidence(answer.evidence[0])
+        for _ in range(3):
+            recalled = review.consult(claim, Evidence("check"))
+            assert recalled.supporting == (first["proposal_id"],)
+            assert not recalled.opposing
+            assert not review.consult(
+                Relationship(car, "IS_A", item), Evidence("reverse")
+            ).supporting
+            assert not review.consult(
+                claim, Evidence("original", first["proposal_id"])
+            ).supporting
+            assert not discovery.run()
+            review.deliver()
+        assert (
+            intake.process_message({"payload": first}).graph_result["stored_edge_ids"]
+            == []
+        )
+        assert links.read(claim) == taught and not discovery.run()
+        assert len(links.history(taught["id"])) == 1
+
+        extra = h.add_edge(item, machine, "IS_A")
+        other = h.get_edge(extra)
+        assert ask("multiple").act.kind == "abstain"
+        teach("denial", "denied")
+        contested = links.read(claim)
+        assert contested["properties"]["confidence"] == pytest.approx(0.5)
+        assert discovery.run() == 1
+        review.deliver()
+        assert not discovery.run()
+        assert h.get_edge(extra) == other
+        assert links.read(claim)["properties"] == contested["properties"]
+        assert [c.operation for c in links.history(taught["id"])] == [
+            "assert",
+            "challenge",
+        ]
+        assert h.get_is_a_edges([item])[item] == {car: taught["id"], machine: extra}
+    finally:
+        memory.close()
+
+
+def test_pending_objection_and_late_proposal_cannot_create_or_revive_a_claim(
+    delivery_graph,
+):
+    from sophia.hcg_client.relationships import Evidence, Relationship
+    from sophia.maintenance.relationship_discovery import RelationshipDiscovery
+
+    h, life, conversation, create = delivery_graph
+    child, parent = create("sedan"), create("automobile")
+    milvus = ControlledMilvus()
+    milvus.rows["Entity"].update({child: [0.0, 0.0], parent: [2.0, 2.0]})
+    processor = ProposalProcessor(
+        h, milvus, processing_store=Neo4jProposalProcessingStore(h.driver, life)
+    )
+    discovery = RelationshipDiscovery(h, life)
+    claim = Relationship(child, "IS_A", parent)
+    links = h.relationships
+
+    def report(request, assertion="affirmed", other=None):
+        p = report_for(conversation, request, assertion)
+        for edge in p["proposed_edges"]:
+            edge["relation"] = "IS_A"
+        if other:
+            edge = p["proposed_edges"][-1]
+            edge["properties"] = {**edge["properties"], "assertion": other}
+        processor.process(p, processing_id=p["proposal_id"])
+        return p["proposal_id"]
+
+    report("ambiguous", other="denied")
+    report("question", "unasserted")
+    report("first", "denied")
+    assert discovery.run() == 0
+    assert links.read(claim) is None
+    source = report("second")
+    assert discovery.run() == 2
+    current = links.read(claim)
+    assert current["properties"]["confidence"] == pytest.approx(0.5)
+    key = current["id"]
+    assert [c.operation for c in links.history(key)] == ["assert", "challenge"]
+    assert links.history(key)[0].evidence.origin == source
+    report("before withdrawal")
+    links.apply(
+        claim,
+        "withdraw",
+        Evidence("correction", "withdrawn"),
+        expected=links.read(claim),
+        life_id=life,
+    )
+    assert not discovery.run()
+    assert links.read(claim)["withdrawn"]
+    assert not h.get_is_a_edges([child])
+    report("denial while withdrawn", "denied")
+    assert not discovery.run()
+    assert links.read(claim)["withdrawn"]
+    report("new source")
+    assert discovery.run() == 2
+    assert links.read(claim)["id"] == key
+    assert not links.read(claim)["withdrawn"]
+    assert not discovery.run()
+    assert [c.operation for c in links.history(key)] == [
+        "assert",
+        "challenge",
+        "withdraw",
+        "assert",
+        "challenge",
+    ]
+
+
+def test_new_report_restores_the_exact_withdrawn_relationship_with_its_own_provenance(
+    delivery_graph,
+):
+    from sophia.hcg_client.relationships import Evidence, Relationship
+    from sophia.maintenance.relationship_discovery import RelationshipDiscovery
+
+    h, life, conversation, create = delivery_graph
+    subject, target = create("pilot"), create("aircraft")
+    milvus = ControlledMilvus()
+    milvus.rows["Entity"].update({subject: [0.0, 0.0], target: [2.0, 2.0]})
+    processor = ProposalProcessor(
+        h, milvus, processing_store=Neo4jProposalProcessingStore(h.driver, life)
+    )
+    discovery = RelationshipDiscovery(h, life)
+    claim = Relationship(subject, "RELATED_TO", target)
+
+    def submit(request, assertion):
+        proposal = report_for(conversation, request, assertion)
+        result = processor.process(proposal, processing_id=proposal["proposal_id"])
+        return result["stored_edge_ids"], proposal["proposal_id"]
+
+    keys, _ = submit("deny", "denied")
+    key, duplicate = keys
+    assert key == duplicate
+    first = h.relationships.read(claim)
+    assert first["properties"]["assertion"] == "denied"
+    assert first["properties"]["confidence"] == pytest.approx(0.4)
+    h.relationships.apply(
+        claim,
+        "withdraw",
+        Evidence("correction", "unsupported"),
+        expected=first,
+        life_id=life,
+    )
+    assert not submit("question", "unasserted")[0]
+    assert discovery.run() == 0
+    assert h.relationships.read(claim)["withdrawn"]
+    writes, origin = submit("observed", "affirmed")
+    assert not writes
+    assert discovery.run() == 1
+    revived = h.relationships.read(claim)
+    assert revived["id"] == key and not revived["withdrawn"]
+    assert revived["properties"]["assertion"] == "affirmed"
+    assert revived["properties"]["experience_event_id"] == origin
+    assert revived["properties"]["confidence"] == pytest.approx(0.5)
+    assert [e.operation for e in h.relationships.history(key)] == ["withdraw", "assert"]
+    assert discovery.run() == 0
+    assert h.relationships.read(claim) == revived

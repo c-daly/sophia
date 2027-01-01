@@ -47,7 +47,7 @@ from logos_test_utils import setup_logging
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
-from sophia.maintenance.changes import Review, after_changes
+from sophia.maintenance.changes import Review, after_changes, recovery
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.job_queue import MaintenanceQueue
 from sophia.maintenance.scheduler import MaintenanceScheduler
@@ -179,9 +179,11 @@ def _build_maintenance_handlers(
     event_bus: EventBus | None,
     hermes_url: str,
     review: "Review | None" = None,
+    redis_client: Any | None = None,
 ) -> dict[str, Callable[..., None]]:
     """Keep dispatch available while proposal intake and maintenance reconnect."""
     from sophia.maintenance.emergence_handler import build_emergence_handler
+    from sophia.maintenance.relationship_discovery import RelationshipDiscovery
     from sophia.maintenance.type_correction_handler import build_type_correction_handler
     from sophia.maintenance.type_rollup_handler import build_type_rollup_handler
 
@@ -207,36 +209,39 @@ def _build_maintenance_handlers(
             run_one(type_uuid)
 
     def handle_type_rollup() -> None:
+        # Reconcile explicit reports (including type-to-type memberships)
+        # even when optional vector proposals are disabled or unavailable.
+        handle_relationship_discovery()
+        if config.rollup_sim_threshold is None:
+            return
         run_rollup = build_type_rollup_handler(
             config=config,
             hcg=hcg,
-            milvus=graph_milvus() if config.rollup_sim_threshold is not None else None,
+            milvus=graph_milvus(),
             event_bus=event_bus,
             hermes_url=hermes_url,
             token=token,
         )
         run_rollup()
 
-    def handle_relationship_discovery(
-        node_uuids: list | None = None, **kwargs: object
-    ) -> None:
-        """Adapter: scheduler params -> RelationshipDiscoverer.find_candidates.
+    life = (
+        review.life_id
+        if review
+        else get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia")
+    )
+    discovery = RelationshipDiscovery(hcg, life or "sophia")
 
-        The underlying ``find_candidates`` requires per-node embedding
-        and type info. Embedding lookup infrastructure (e.g.
-        ``HCGMilvusSync.get_node_embedding``) does not exist yet, so
-        this adapter logs and skips until that API is available.
-        """
-        if not node_uuids:
-            logger.warning("relationship_discovery job missing node_uuids")
-            return
-        # TODO: Implement when HCGMilvusSync exposes a
-        # get_node_embedding(uuid) -> {embedding, node_type} method.
-        logger.info(
-            "relationship_discovery: skipping %d node(s) — "
-            "per-node embedding lookup not yet available",
-            len(node_uuids),
-        )
+    def handle_relationship_discovery(
+        node_uuids: list[str] | None = None, **kwargs: object
+    ) -> None:
+        if discovery.run(node_uuids):
+            from sophia.maintenance.type_snapshot import (
+                publish_type_snapshot,
+                publish_relation_snapshot,
+            )
+
+            publish_type_snapshot(hcg, redis_client)
+            publish_relation_snapshot(hcg, redis_client)
 
     # Structural correction needs only the graph. Register all adapters before
     # subscriptions start so an unavailable vector store can never lose a job
@@ -249,9 +254,12 @@ def _build_maintenance_handlers(
         ),
         "type_rollup": handle_type_rollup,
     }
-    if review is None:
-        return handlers
-    return {name: after_changes(handler, review) for name, handler in handlers.items()}
+    # Keep committed events for the configured life even when AM could not
+    # open at startup. Ordinary graph-only jobs need no ML imports.
+    return {
+        name: after_changes(handler, review, life=life or "sophia")
+        for name, handler in handlers.items()
+    }
 
 
 def _run_full_type_emergence_scan(
@@ -878,6 +886,13 @@ async def _service_lifespan(
         except Exception as e:
             logger.warning(f"Proposal worker unavailable: {e}")
 
+    # Delivery of previously committed changes must survive a missing broker.
+    review = None
+    if experience_service is not None and _hcg_client is not None:
+        from sophia.cognition.maintenance import RelationshipReview
+
+        review = RelationshipReview(_hcg_client, experience_service.coordinator)
+
     # Initialize Maintenance Scheduler
     _maintenance_scheduler = None
     _maintenance_task = None
@@ -897,13 +912,6 @@ async def _service_lifespan(
 
             _handlers = {}
             if _hcg_client is not None:
-                review = None
-                if experience_service is not None:
-                    from sophia.cognition.maintenance import MembershipReview
-
-                    review = MembershipReview(
-                        _hcg_client, experience_service.coordinator
-                    )
                 _handlers = _build_maintenance_handlers(
                     _maintenance_config,
                     _hcg_client,
@@ -911,6 +919,7 @@ async def _service_lifespan(
                     _event_bus,
                     feedback_config.hermes_url,
                     review=review,
+                    redis_client=_maint_redis,
                 )
             else:
                 logger.warning("HCG unavailable. Maintenance jobs have no handlers.")
@@ -937,7 +946,8 @@ async def _service_lifespan(
         else None
     )
     try:
-        yield
+        async with recovery(review):
+            yield
     finally:
         if repair is not None:
             await repair

@@ -97,7 +97,7 @@ def test_emergence_and_rollup_are_stable_after_three_more_passes(
     for i, members in enumerate(groups.values()):
         for name in members:
             key = ids[name] = hcg.add_node(name=name, node_type="entity")
-            hcg.add_edge(key, root, "IS_A")
+            hcg.add_edge(key, root, "IS_A", properties={"placed_by": "root_fallback"})
             rows.append({"uuid": key, "embedding": vector(1 - i, i), "model": MODEL})
     sync.batch_upsert_embeddings("Entity", rows)
     encoded = []
@@ -125,6 +125,18 @@ def test_emergence_and_rollup_are_stable_after_three_more_passes(
     emergence(root)
     # The excluded member remains in the ordinary pool on the next pass.
     assert [m.uuid for m in load_type_members(hcg, sync, root)] == [ids["outlier"]]
+    named = {
+        n["name"]: n["uuid"]
+        for n in hcg.get_all_type_definitions()
+        if n["name"] != "entity"
+    }
+    initial = hcg.get_is_a_edges(list(named.values()), strict=True)
+    for key in named.values():
+        assert set(initial[key]) == {root}
+        assert (
+            hcg.get_edge(initial[key][root])["properties"]["placed_by"]
+            == "parent_resolution"
+        )
     rollup()
     catalog = {n["name"]: n["uuid"] for n in hcg.get_all_type_definitions()}
     wanted = {"animal"} if reuse else set(names)
@@ -135,24 +147,33 @@ def test_emergence_and_rollup_are_stable_after_three_more_passes(
             sync.get_embedding("Entity", catalog[label])["embedding"]
         ) == pytest.approx(names[label])
 
-    expected = {catalog["animal"]: root, ids["outlier"]: root}
+    # Hermes explicitly named "entity" for bird and fish. Their original
+    # memberships remain independently meaningful after adding "animal".
+    expected = {catalog["animal"]: {root}, ids["outlier"]: {root}}
     for label, members in groups.items():
         parent = catalog["animal" if reuse else label]
         if not reuse:
-            expected[parent] = catalog["animal"]
-        expected.update({ids[m]: parent for m in members if m != "outlier"})
-    edges = hcg.get_unique_is_a_edges(list(expected))
-    assert {child: pair[0] for child, pair in edges.items()} == expected
+            expected[parent] = {root, catalog["animal"]}
+        expected.update({ids[m]: {parent} for m in members if m != "outlier"})
+    edges = hcg.get_is_a_edges(list(expected), strict=True)
+    assert {child: set(parents) for child, parents in edges.items()} == expected
+    for key in named.values():
+        assert edges[key][root] == initial[key][root]
+    assert hcg.get_unique_is_a_parents(list(expected)) == {
+        key: next(iter(parents))
+        for key, parents in expected.items()
+        if len(parents) == 1
+    }
     for _ in range(3):
         for key in catalog.values():
             emergence(key)
         rollup()
-        assert hcg.get_unique_is_a_edges(list(expected)) == edges
+        assert hcg.get_is_a_edges(list(expected), strict=True) == edges
         assert Counter(encoded) == Counter(wanted)
         assert len(hcg.get_all_type_definitions()) == len(catalog)
 
 
-def test_explicit_competing_directions_preserve_one_acyclic_link(graph):
+def test_opposing_part_relations_do_not_imply_a_type_hierarchy(graph):
     hcg, sync, root = graph
     a, b, x, y = [
         hcg.add_node(name=name, node_type="entity") for name in ("a", "b", "x", "y")
@@ -163,7 +184,9 @@ def test_explicit_competing_directions_preserve_one_acyclic_link(graph):
     hcg.add_edge(y, x, "HAS_PART")
     _, rollup = handlers(hcg, sync)
     rollup()
-    assert hcg.get_unique_is_a_parents([a, b]) in ({a: b, b: root}, {a: root, b: a})
+    assert hcg.get_unique_is_a_parents([a, b]) == {a: root, b: root}
     assert hcg.get_unique_is_a_parents([x, y]) == {x: a, y: b}
-    (ambiguous,) = hcg.list_all_edges(relation_type="AMBIGUOUS_SUBSUMPTION")
-    assert {ambiguous["source"], ambiguous["target"]} == {a, b}
+    assert hcg.list_all_edges(relation_type="AMBIGUOUS_SUBSUMPTION") == []
+    assert {
+        (e["source"], e["target"]) for e in hcg.list_all_edges(relation_type="HAS_PART")
+    } == {(x, y), (y, x)}

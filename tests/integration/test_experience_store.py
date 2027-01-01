@@ -66,11 +66,11 @@ def test_reliability_report_replays_judgments_across_restart(isolated_life):
         assert report(store, life) == during
 
 
-def test_graph_correction_is_recalled_after_restart(isolated_life):
+def test_graph_challenge_is_recalled_after_restart(isolated_life):
     from sophia.api.app import _build_maintenance_handlers
     from sophia.cognition.experience_content import text_cues
     from sophia.cognition.experience_service import ExperienceCoordinator
-    from sophia.cognition.maintenance import MembershipReview
+    from sophia.cognition.maintenance import RelationshipReview
     from sophia.hcg_client import HCGClient
     from sophia.maintenance.config import MaintenanceConfig
 
@@ -100,12 +100,12 @@ def test_graph_correction_is_recalled_after_restart(isolated_life):
                 lambda: pytest.fail("Milvus"),
                 None,
                 "",
-                review=MembershipReview(hcg, service),
+                review=RelationshipReview(hcg, service),
             )["type_correction"]
             handler()
             handler()
             assert hcg.get_unique_is_a_parents([part, animal]) == {
-                part: root,
+                part: parent,
                 animal: parent,
             }
             assert memory.sequence == 1
@@ -117,9 +117,10 @@ def test_graph_correction_is_recalled_after_restart(isolated_life):
                 memory, ExperienceEncoder(), ExperienceDecoder()
             )
             (result,) = service.recall(text_cues("tusk", 2048))
-            assert result.experience.kind == ExperienceKind.CORRECTION
+            assert result.experience.kind == ExperienceKind.PROCESSING_RESULT
+            assert result.experience.content["operation"] == "challenge"
             assert result.experience.content["trigger"]["object"]["name"] == "narwhal"
-            assert result.experience.content["after"]["node_uuid"] == root
+            assert result.experience.content["object"]["node_uuid"] == parent
             assert not service.recall(text_cues("orchid", 2048))
         finally:
             memory.close()

@@ -15,10 +15,17 @@ from sophia.maintenance.type_rollup_handler import (
 )
 
 
-class FakeHCG:
+from tests.maintenance.relationship_double import (
+    RecordingRelationships,
+    WithRelationships,
+)
+
+
+class FakeHCG(WithRelationships):
     """In-memory type-def graph: nodes + reified IS_A edges, recording writes."""
 
     def __init__(self, type_defs, members=None, is_a=None, other_edges=None):
+        self.relationships = RecordingRelationships(self)
         # type_defs: list of {uuid,name,properties{type,ancestors}}
         self.nodes = {td["uuid"]: td for td in type_defs}
         for m in members or []:  # entity members carry a type_uuid
@@ -80,7 +87,13 @@ class FakeHCG:
         self._eid += 1
         eid = f"edge{self._eid}"
         self.edges.append(
-            {"id": eid, "source": source, "target": target, "relation": relation}
+            {
+                "id": eid,
+                "source": source,
+                "target": target,
+                "relation": relation,
+                "properties": kw.get("properties") or {},
+            }
         )
         self.writes.append(("add_edge", source, target, relation))
         return eid
@@ -278,8 +291,11 @@ def test_seeded_root_flows_through_load_type_layer():
     assert milvus.reads == []
 
 
-def test_tier1_lifts_explicit_subsumption(monkeypatch):
-    """A HAS_PART member edge between two types lifts child under parent as IS_A."""
+@pytest.mark.parametrize(
+    "predicate", ["HAS_PART", "PART_OF", "INCLUDES", "COMPOSED_OF", "ALSO_KNOWN_AS"]
+)
+def test_member_relationships_never_create_type_subsumption(monkeypatch, predicate):
+    """The relationship is scoped to its own endpoints."""
     import sophia.maintenance.type_rollup_handler as tr
 
     # two leaf types, each flat under entity; one entity member each
@@ -301,8 +317,7 @@ def test_tier1_lifts_explicit_subsumption(monkeypatch):
             "relation": "IS_A",
         },
     ]
-    # The domain edge under scrutiny: e1 HAS_PART e2 => insect_part IS_A anatomy.
-    other_edges = [{"id": "r1", "source": "e1", "target": "e2", "relation": "HAS_PART"}]
+    other_edges = [{"id": "r1", "source": "e1", "target": "e2", "relation": predicate}]
     hcg = FakeHCG(tds, members=members, is_a=is_a_edges, other_edges=other_edges)
     milvus = FakeMilvus(
         {"type_anatomy_aa": [1.0, 0.0], "type_insect_part_bb": [0.0, 1.0]}
@@ -311,20 +326,17 @@ def test_tier1_lifts_explicit_subsumption(monkeypatch):
         tr, "find_emergent_hierarchy_threshold", lambda *a, **k: []
     )  # tier 2 off
     _handler(hcg, milvus).run()
-    # insect part (e2's type, the TARGET of HAS_PART) is the child of anatomy (e1's type)
-    assert any(
-        e["source"] == "type_insect_part_bb"
-        and e["target"] == "type_anatomy_aa"
-        and e["relation"] == "IS_A"
-        for e in hcg.edges
-    )
+    assert hcg.edges == [*is_a_edges, *other_edges]
+    assert not hcg.writes
 
 
 def _flat_math(*others):
     # Membership is represented only by edges. No ancestor snapshot is needed.
     hcg = FakeHCG([_td("a", "calculus", []), _td("b", "algebra", []), *others])
     for key in ("a", "b"):
-        hcg.add_edge(key, "type_entity", "IS_A")
+        hcg.add_edge(
+            key, "type_entity", "IS_A", properties={"placed_by": "root_fallback"}
+        )
     hcg.writes.clear()
     return hcg, FakeMilvus({"a": [1.0, 0.0], "b": [0.9, 0.1]})
 
@@ -521,7 +533,9 @@ def test_reused_super_is_reparented_to_intended_parent(monkeypatch):
         return Member(uuid, name, vec, Counter(), "type_definition", None, [], "m")
 
     for key in ("type_trig_aa", "type_calculus_bb", "type_geometry_existing"):
-        hcg.add_edge(key, "type_entity", "IS_A")
+        hcg.add_edge(
+            key, "type_entity", "IS_A", properties={"placed_by": "root_fallback"}
+        )
     trig, calc = _m("type_trig_aa", "trig", [0.4, 0.6]), _m(
         "type_calculus_bb", "calculus", [1.0, 0.0]
     )
@@ -594,12 +608,8 @@ def test_reused_super_is_reparented_to_intended_parent(monkeypatch):
     )
 
 
-def test_reparent_drops_stale_is_a_even_without_edge_id():
-    """A type must never end up with two IS_A parents. When the stale edge was
-    persisted without an id/uuid, _current_is_a returns a parent but no edge
-    handle; delete_edge(None) would silently no-op. _reparent_one must fall
-    back to a (source, target, relation) delete so the old parent is removed
-    before the new IS_A is added (greptile #161)."""
+def test_legacy_edge_with_no_identity_is_never_deleted_by_endpoint():
+    """A separate link can be added without touching legacy attachments."""
     tds = [_td("type_child_aa", "child", ["root", "node", "entity"])]
     # Pre-existing IS_A edge to an OLD parent, persisted WITHOUT an id.
     stale = [
@@ -619,13 +629,8 @@ def test_reparent_drops_stale_is_a_even_without_edge_id():
         for e in hcg.edges
         if e["source"] == "type_child_aa" and e["relation"] == "IS_A"
     ]
-    # Exactly one IS_A parent, and it is the new one (stale edge removed).
-    assert is_a_targets == ["type_newparent_bb"]
-    assert "type_oldparent_xx" not in is_a_targets
-    # The id-less stale edge was removed via the triple-delete fallback.
-    assert ("delete_edges_between", "type_child_aa", "type_oldparent_xx", "IS_A") in (
-        hcg.writes
-    )
+    assert set(is_a_targets) == {"type_newparent_bb", "type_oldparent_xx"}
+    assert not any(w[0].startswith("delete") for w in hcg.writes)
 
 
 def test_resolve_parent_accepts_covering_types_and_rejects_forbidden():
@@ -786,159 +791,15 @@ def test_accreted_content_node_cannot_shadow_protected_root_in_root_uuid_by_name
 
 
 # ---------------------------------------------------------------------------
-# Tests for edge-based _type_uuid_map (#209)
-# ---------------------------------------------------------------------------
+# Regression for stale cached type fields and multiple parents.
 
 
-def test_type_uuid_map_uses_is_a_edge_not_type_uuid_property():
-    """_type_uuid_map must return the IS_A-edge TARGET, not a type_uuid property.
-
-    On a positional/reseeded graph there is no `type_uuid` property; the IS_A
-    edge is the sole membership fact (placement.py L198, #209).
-    """
-    # Two type-defs (so the rollup doesn't short-circuit at len(rows) < 2).
-    tds = [
-        {"uuid": "type_animal", "name": "animal", "properties": {}},
-        {"uuid": "type_plant", "name": "plant", "properties": {}},
-    ]
-    # Two member nodes: explicitly no `type_uuid` property, membership only via
-    # IS_A edge.
-    is_a_edges = [
-        {
-            "id": "e1",
-            "source": "member_dog",
-            "target": "type_animal",
-            "relation": "IS_A",
-        },
-        {
-            "id": "e2",
-            "source": "member_oak",
-            "target": "type_plant",
-            "relation": "IS_A",
-        },
-    ]
-    # Members live in the FakeHCG node map so get_nodes_batch (unused now) would
-    # find them, but we do NOT give them a `type_uuid` property.
-    members = [
-        {"uuid": "member_dog", "name": "dog", "properties": {}},
-        {"uuid": "member_oak", "name": "oak", "properties": {}},
-    ]
-    hcg = FakeHCG(tds, members=members, is_a=is_a_edges)
-    handler = _handler(hcg, FakeMilvus({}))
-    handler._load_type_layer()
-    # _protected_root_uuids must be populated before calling _type_uuid_map.
-    handler._protected_root_uuids = frozenset(
-        handler._root_uuid_by_name.get(n, "")
-        for n in ("root", "node", "entity", "concept", "process", "cognition")
-    )
-
-    result = handler._type_uuid_map(["member_dog", "member_oak"])
-
-    assert (
-        result["member_dog"] == "type_animal"
-    ), "_type_uuid_map should return IS_A edge target, got %r" % result.get(
-        "member_dog"
-    )
-    assert (
-        result["member_oak"] == "type_plant"
-    ), "_type_uuid_map should return IS_A edge target, got %r" % result.get(
-        "member_oak"
-    )
-
-
-def test_type_uuid_map_ignores_type_uuid_property():
-    """Even if a stale `type_uuid` property is present, _type_uuid_map must use
-    the IS_A edge target, not the property value.  The property is a relic of
-    pre-positional graphs; trusting it causes the rollup to no-op on reseeded
-    graphs where edges and properties disagree.
-    """
-    tds = [
-        {"uuid": "type_animal", "name": "animal", "properties": {}},
-        {"uuid": "type_stale", "name": "stale_type", "properties": {}},
-    ]
-    is_a_edges = [
-        # Correct IS_A edge points at type_animal.
-        {
-            "id": "e1",
-            "source": "member_dog",
-            "target": "type_animal",
-            "relation": "IS_A",
-        },
-    ]
-    members = [
-        # Stale property points at type_stale -- should be ignored.
-        {
-            "uuid": "member_dog",
-            "name": "dog",
-            "properties": {"type_uuid": "type_stale"},
-        },
-    ]
-    hcg = FakeHCG(tds, members=members, is_a=is_a_edges)
-    handler = _handler(hcg, FakeMilvus({}))
-    handler._load_type_layer()
-    handler._protected_root_uuids = frozenset(
-        handler._root_uuid_by_name.get(n, "")
-        for n in ("root", "node", "entity", "concept", "process", "cognition")
-    )
-
-    result = handler._type_uuid_map(["member_dog"])
-
-    assert (
-        result["member_dog"] == "type_animal"
-    ), "_type_uuid_map used type_uuid property instead of IS_A edge target"
-
-
-def test_type_uuid_map_returns_empty_for_node_with_no_is_a_edge():
-    """A node with no IS_A edge should not appear in the result dict."""
-    tds = [
-        {"uuid": "type_animal", "name": "animal", "properties": {}},
-        {"uuid": "type_plant", "name": "plant", "properties": {}},
-    ]
-    members = [{"uuid": "member_orphan", "name": "orphan", "properties": {}}]
-    hcg = FakeHCG(tds, members=members, is_a=[])
-    handler = _handler(hcg, FakeMilvus({}))
-    handler._load_type_layer()
-    handler._protected_root_uuids = frozenset()
-
-    result = handler._type_uuid_map(["member_orphan"])
-
-    assert (
-        "member_orphan" not in result
-    ), "Orphan node (no IS_A edge) should not appear in _type_uuid_map result"
-
-
-def test_type_uuid_map_prefers_non_root_target_on_multiple_is_a():
-    """When a node has multiple IS_A edges, the non-protected-root target is
-    preferred so that realm-root membership doesn't mask the node's type identity.
-    """
-    tds = [
-        {"uuid": "type_animal", "name": "animal", "properties": {}},
-        {"uuid": "type_plant", "name": "plant", "properties": {}},
-    ]
-    members = [{"uuid": "member_dog", "name": "dog", "properties": {}}]
-    # Two IS_A edges: one to `entity` (a protected root), one to `type_animal`.
-    is_a_edges = [
-        {
-            "id": "e1",
-            "source": "member_dog",
-            "target": "type_entity",
-            "relation": "IS_A",
-        },
-        {
-            "id": "e2",
-            "source": "member_dog",
-            "target": "type_animal",
-            "relation": "IS_A",
-        },
-    ]
-    hcg = FakeHCG(tds, members=members, is_a=is_a_edges)
-    handler = _handler(hcg, FakeMilvus({}))
-    handler._load_type_layer()
-    # Mark type_entity as a protected root (it was auto-injected by FakeHCG).
-    handler._protected_root_uuids = frozenset({"type_entity"})
-
-    result = handler._type_uuid_map(["member_dog"])
-
-    assert (
-        result["member_dog"] == "type_animal"
-    ), "Should prefer non-root IS_A target over protected realm root"
+def test_rollup_uses_every_membership_and_ignores_stale_type_cache():
+    hcg, milvus = _flat_math(_td("other", "science", []))
+    hcg.nodes["a"]["properties"]["type_uuid"] = "type_entity"
+    hcg.add_edge("a", "other", "IS_A")
+    hcg.writes.clear()
+    _handler(hcg, milvus).run()
+    assert not hcg.writes
+    assert set(hcg.get_is_a_edges(["a"])["a"]) == {"type_entity", "other"}
+    assert "a" not in milvus.reads

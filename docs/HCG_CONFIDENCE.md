@@ -53,10 +53,38 @@ and can leave valid statements containing modifiers, dates or multiple
 clauses unasserted. The original utterance remains available. For a rolling
 upgrade, deploy the reader in Sophia before enabling the new Hermes output.
 
-For `IS_A`, an explicit report may update a unique existing membership with
-exactly the same child and parent. A proposed membership cannot create a
-second parent or move a child. Maintenance owns placement. A different
-parent or a second object of a relation need not contradict the first claim.
+An explicit `IS_A` report addresses one child and one parent. An existing
+membership can receive evidence immediately even when the subject has
+several parents. When no such link exists, Sophia queues the grounded
+report in the same transaction as its ingestion receipt. Maintenance can
+add the missing link once proposal processing completes. A denial alone
+leaves the proposed link absent. When the positive claim becomes available,
+the earlier objection can be applied. A challenge preserves the link.
+Withdrawing it requires a separate, explicit decision.
+
+Only the original occurrence can change a report tally. A deferred new link
+receives that report's vote at the time of the edit. A stored link credited
+during ingestion receives none during review. Repeated delivery, a match in
+associative memory (AM), an inferred structural conflict and a graph
+maintenance record all contribute zero votes. Distinct parents do not
+divide a fixed confidence budget.
+
+### Evidence about actions
+
+Measure the utility of a claim for a decision by what actually happened
+when an action was taken toward its active goal. Track abstentions and
+unknown outcomes separately. For example, a lift can fail because the
+mechanism jammed even when the chosen tool fits. A critic can correctly
+predict that failure. Its positive grade measures the quality of its
+prediction.
+
+To evaluate whether a particular report helped, hold the world and history
+fixed and compare the selected action with and without the report. Check
+the same intervention on an incidental detail. A choice that changes on
+any edit may depend on the familiar situation as a whole. The runtime
+currently has no general way to assign an executed action to each fact it
+depended upon. It does not automatically increase claim confidence after a
+successful action.
 
 ### How much a report counts
 

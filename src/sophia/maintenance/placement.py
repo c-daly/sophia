@@ -1,27 +1,7 @@
-"""Shared placement module -- the single path for every type-layer IS_A write.
+"""Placement adds direct IS_A links. Only an explicit, verified link can retire.
 
-Naming-driven-typing keystone (DESIGN sec 6). Consolidation invariant: *every*
-``IS_A`` write the engine performs goes through this module, so the placement
-mechanics and their guards live in exactly one place. Extracted and decoupled
-from ``type_rollup_handler`` -- the functions here take their collaborators
-(``hcg``, ``uuid_by_name``, ``children_of``) as arguments rather than off
-``self``, so any caller can route through them.
-
-Load-bearing invariants (DESIGN sec 3):
-
-* **Structure is the ONLY representation of membership.** A type of a node is
-  its single upward ``IS_A`` edge; there is no ``ancestors`` property and no
-  ``type_uuid``-as-truth. Nothing here ever writes an ``ancestors`` property and
-  nothing cascades to descendants -- membership and ancestry are *read* by
-  walking the edges (``realm_of`` / ``_walk_to_realm``), never stored. A move
-  re-points one edge; nothing below it changes.
-* **Names resolve only via ``uuid_by_name``.** The seeder now mints real
-  uuid5/uuid4, so the legacy ``type_<name>`` slug is dead. This module never
-  fabricates a slug; an unresolvable name is closed-world ``None``.
-* **Guards deflect-and-record, never force.** A graft that would close an IS_A
-  cycle is recorded as ``AMBIGUOUS_SUBSUMPTION`` competing evidence rather than
-  written; a protected or unresolvable parent coerces fail-closed (``None``) so
-  the caller mints under the realm root.
+The node's base type is independent of its memberships. Ancestry comes from
+all current paths. No placement touches siblings or rewrites descendants.
 """
 
 from __future__ import annotations
@@ -29,13 +9,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sophia.maintenance.changes import record_membership
+from sophia.hcg_client.relationships import Evidence, HierarchyCycle, Relationship
+from sophia.maintenance import changes
+from sophia.maintenance.realms import GRAFTABLE_REALMS as _GRAFTABLE_REALMS
 
 logger = logging.getLogger(__name__)
-
-# The three content realm roots. A content type IS_A chain always walks up to one
-# of these; they are themselves valid graft parents (DESIGN sec 3 / sec 7).
-_GRAFTABLE_REALMS = frozenset({"entity", "concept", "process"})
 
 # Bare names the content engine may never graft under (DESIGN sec 6 guard set,
 # identical to the sec 7 catalog exclusion). ``entity`` / ``concept`` /
@@ -133,79 +111,61 @@ def reparent(
     hcg: Any,
     children_of: dict[str, list[str]],
     placed_by: str,
-    edge_uuid: str | None = None,
-    strict_initial: bool = False,
-    trigger: tuple[str, str, str, str] | None = None,
+    parking_root: str | None = None,
 ) -> str | None:
-    """Re-point the top element single upward IS_A edge: +1 edge, -1 edge.
-
-    The cost is O(1) in the moved top regardless of subtree size -- nothing below
-    changes (membership and ancestry are read by walking, not stored). On a graft
-    that would close a cycle, record it as competing evidence and return rather
-    than force a false IS_A (deflect-and-record, DESIGN sec 6).
-    """
+    """Assert a membership. Only retire the caller's provisional parking edge."""
     if placed_by not in PLACED_BY_REASONS:
         raise ValueError(f"invalid placed_by: {placed_by!r}")
     if child_uuid == new_parent_uuid:
-        if strict_initial:
-            raise ValueError("cannot park a node under itself")
         return None
     if creates_cycle(child_uuid, new_parent_uuid, children_of):
-        if strict_initial:
-            raise ValueError("initial realm placement would create a cycle")
-        # Both directions claimed: the two types are too alike to order. Keep the
-        # signal as AMBIGUOUS_SUBSUMPTION instead of forcing (or dropping) it.
         record_ambiguous(child_uuid, new_parent_uuid, hcg=hcg)
         return None
-    cur_parent, cur_edge = _current_is_a(child_uuid, hcg=hcg, strict=strict_initial)
-    if strict_initial and cur_parent is not None:
-        # A previous attempt or later type refinement already established the
-        # single parent. Reliable ingestion must never move it back to the root.
-        return cur_edge
-    if cur_parent == new_parent_uuid:
-        return None  # already correct -> true no-op
-    if cur_parent is not None:
-        # Drop the stale parent edge by its own id when we have one; fall back to
-        # a (source, target, relation) match otherwise. delete_edge(None) would
-        # silently no-op and leave a 2nd IS_A parent (greptile #161).
-        try:
-            if cur_edge:
-                hcg.delete_edge(cur_edge)
-            else:
-                hcg.delete_edges_between(child_uuid, cur_parent, "IS_A")
-            siblings = children_of.get(cur_parent)
-            if siblings and child_uuid in siblings:
-                siblings.remove(child_uuid)
-        except Exception:
-            # Do NOT add the new edge if the stale one couldn't be removed -- that
-            # would leave the node with two upward IS_A edges, violating the
-            # single-upward-pointer invariant (DESIGN sec 3). Fail safe: keep the
-            # old parent rather than create a fork.
-            logger.exception("placement: delete stale IS_A failed for %s", child_uuid)
-            return None
+
+    claim = Relationship(child_uuid, "IS_A", new_parent_uuid)
     try:
-        added = hcg.add_edge(
-            child_uuid,
-            new_parent_uuid,
-            "IS_A",
+        prior = hcg.relationships.read(claim)
+        if prior and prior.get("withdrawn"):
+            return None
+        parked = parking_edge(hcg, claim, parking_root)
+        evidence = changes.consult(claim, Evidence(placed_by))
+        result = hcg.relationships.apply(
+            claim,
+            "assert",
+            evidence,
             properties={"placed_by": placed_by},
-            **({"edge_uuid": edge_uuid} if edge_uuid is not None else {}),
-        )  # MERGE -> idempotent
-        if strict_initial:
-            parent, persisted = _current_is_a(child_uuid, hcg=hcg, strict=True)
-            if parent != new_parent_uuid or persisted != added:
-                raise RuntimeError("initial realm placement was not persisted")
-        children_of.setdefault(new_parent_uuid, [])
-        if child_uuid not in children_of[new_parent_uuid]:
-            children_of[new_parent_uuid].append(child_uuid)
-        if not strict_initial:
-            record_membership(child_uuid, cur_parent, new_parent_uuid, added, trigger)
-        return added if strict_initial else None
-    except Exception:
-        if strict_initial:
-            raise
-        logger.exception("placement: add IS_A failed for %s", child_uuid)
+            replace=parked,
+            life_id=changes.life_id(),
+        )
+    except HierarchyCycle:
+        record_ambiguous(child_uuid, new_parent_uuid, hcg=hcg)
         return None
+    if result.retired_parent:
+        previous = children_of.get(result.retired_parent, [])
+        if child_uuid in previous:
+            previous.remove(child_uuid)
+    current = children_of.setdefault(new_parent_uuid, [])
+    if child_uuid not in current:
+        current.append(child_uuid)
+    return str(result.edge)
+
+
+def parking_edge(
+    hcg: Any, claim: Relationship, root: str | None
+) -> dict[str, Any] | None:
+    """A directly reported realm membership must survive refinement too."""
+    if not root or root == claim.target:
+        return None
+    parked = hcg.relationships.read(Relationship(claim.source, "IS_A", root))
+    if not parked or parked.get("withdrawn"):
+        return None
+    props = parked.get("properties") or {}
+    if (
+        props.get("placed_by") != "root_fallback"
+        or props.get("confidence_prior") is not None
+    ):
+        return None
+    return dict(parked)
 
 
 def attach(
@@ -218,20 +178,50 @@ def attach(
     edge_uuid: str | None = None,
     strict_initial: bool = False,
 ) -> str | None:
-    """Create the first upward IS_A edge for a loose node -- the degenerate
-    re-parent with no stale edge to remove. General signature (child may be any
-    node): used for entity->type membership (B2) and type->type placement. The
-    IS_A EDGE is the membership/typing fact -- there is no ``type_uuid`` property.
-    """
-    return reparent(
+    """An ingestion retry retains all existing memberships and adds no new root."""
+    if not strict_initial and placed_by != "root_fallback":
+        return reparent(
+            child_uuid,
+            parent_uuid,
+            hcg=hcg,
+            children_of=children_of,
+            placed_by=placed_by,
+        )
+    if child_uuid == parent_uuid or creates_cycle(child_uuid, parent_uuid, children_of):
+        raise ValueError("initial realm placement would create a cycle")
+    if placed_by != "root_fallback":
+        raise ValueError("initial placement requires a realm root")
+    parents = _initial_memberships(hcg, child_uuid)
+    if parents:
+        return parents.get(parent_uuid) or (
+            next(iter(parents.values())) if len(parents) == 1 else None
+        )
+    # New, just-allocated leaf. The caller's proposal transaction also stores
+    # the deterministic edge identity and verifies the write before commit.
+    added = hcg.add_edge(
         child_uuid,
         parent_uuid,
-        hcg=hcg,
-        children_of=children_of,
-        placed_by=placed_by,
+        "IS_A",
         edge_uuid=edge_uuid,
-        strict_initial=strict_initial,
+        properties={"placed_by": placed_by},
     )
+    if strict_initial and (
+        not added or _initial_memberships(hcg, child_uuid).get(parent_uuid) != added
+    ):
+        raise RuntimeError("initial realm placement was not persisted")
+    return str(added)
+
+
+def _initial_memberships(hcg: Any, child: str) -> dict[str, str]:
+    parents = {}
+    for edge in hcg.query_edges_from(child):
+        if edge.get("relation") != "IS_A":
+            continue
+        target, key = edge.get("target"), edge.get("id")
+        if not target or not key or target in parents:
+            raise RuntimeError("incomplete or duplicate upward IS_A edge")
+        parents[target] = key
+    return parents
 
 
 def repark(
@@ -241,9 +231,7 @@ def repark(
     hcg: Any,
     children_of: dict[str, list[str]],
 ) -> None:
-    """Re-point a residual/outlier back to its realm root; it re-enters the pool
-    by location (DESIGN sec 5 / sec 6).
-    """
+    """Restore eligibility for discovery without withdrawing any named parent."""
     reparent(
         child_uuid,
         realm_root_uuid,
@@ -277,27 +265,20 @@ def creates_cycle(
 
 
 def record_ambiguous(a_uuid: str, b_uuid: str, *, hcg: Any) -> None:
-    """Record a would-be-cyclic subsumption as an unresolved relationship.
-
-    A 2-cycle (A IS_A B *and* B IS_A A) means the two types are too similar to
-    order into parent/child -- a misunderstood relationship, not a hierarchy. We
-    persist one bidirectional ``AMBIGUOUS_SUBSUMPTION`` edge (MERGEd on a
-    canonical endpoint order -> idempotent) so the signal survives for later
-    resolution rather than being silently dropped (the seed of the future
-    split-confidence model, DESIGN sec 3).
-    """
+    """Keep a cycle proposal for review without modifying either branch."""
     lo, hi = sorted((a_uuid, b_uuid))
     try:
-        hcg.add_edge(
-            lo,
-            hi,
-            "AMBIGUOUS_SUBSUMPTION",
+        claim = Relationship(lo, "AMBIGUOUS_SUBSUMPTION", hi)
+        hcg.relationships.apply(
+            claim,
+            "assert",
+            changes.consult(claim, Evidence("is_a_cycle")),
+            life_id=changes.life_id(),
             bidirectional=True,
             properties={"reason": "is_a_cycle", "detected_by": "placement"},
         )
         logger.info(
-            "placement: ambiguous subsumption recorded %s <-> %s "
-            "(types too alike to order)",
+            "placement: ambiguous subsumption recorded %s <-> %s",
             lo,
             hi,
         )
@@ -307,64 +288,46 @@ def record_ambiguous(a_uuid: str, b_uuid: str, *, hcg: Any) -> None:
         )
 
 
-def _current_is_a(
-    child_uuid: str, *, hcg: Any, strict: bool = False
-) -> tuple[str | None, str | None]:
-    """Return ``(parent_uuid, edge_id)`` for the single upward IS_A edge of
-    ``child_uuid``, or ``(None, None)``. ``edge_id`` may be ``None`` when the
-    edge was persisted without an id.
-    """
-    try:
-        is_a = [
-            e
-            for e in (hcg.query_edges_from(child_uuid) or [])
-            if e.get("relation") == "IS_A"
-        ]
-        if len(is_a) > 1:
-            # The single-upward-pointer invariant says there is exactly one;
-            # surface a corruption rather than silently picking the first.
-            logger.warning(
-                "placement: node %s has %d upward IS_A edges (expected 1)",
-                child_uuid,
-                len(is_a),
-            )
-            if strict:
-                raise RuntimeError("node has more than one upward IS_A edge")
-        if is_a:
-            e = is_a[0]
-            parent, identity = e.get("target"), (e.get("id") or e.get("uuid"))
-            if strict and (not parent or not identity):
-                raise RuntimeError("incomplete upward IS_A edge")
-            return parent, identity
-    except Exception:
-        if strict:
-            raise
-        logger.exception("placement: query_edges_from failed for %s", child_uuid)
-    return None, None
-
-
 def _walk_to_realm(uuid: str, *, hcg: Any) -> str | None:
-    """Walk IS_A edges upward from ``uuid`` and return the graftable-realm name
-    (entity/concept/process) at the top of the chain, or ``None``.
+    """Return a realm only when every upward branch leads to that realm.
 
-    The node itself counts: a realm root resolves to its own name. Ancestry is
-    *read* here by walking edges -- never by reading a stored ``ancestors``
-    property (which is forbidden, DESIGN sec 3). A visited guard bounds the walk
-    against a corrupt cycle.
+    Track the active path independently of completed nodes so a shared
+    grandparent is visited once and a cyclic or dangling branch fails closed.
     """
-    seen: set[str] = set()
-    cur: str | None = uuid
-    while cur and cur not in seen:
-        seen.add(cur)
-        try:
-            node = hcg.get_node(cur)
-        except Exception:
-            logger.exception("placement: _walk_to_realm get_node failed for %s", cur)
-            return None
-        if not node:
-            return None
-        name = str(node.get("name") or "").strip().lower()
-        if name in _GRAFTABLE_REALMS:
-            return name
-        cur, _edge = _current_is_a(cur, hcg=hcg)
-    return None
+    realms: set[str] = set()
+    complete: set[str] = set()
+    path: set[str] = set()
+    stack = [(uuid, False)]
+    try:
+        while stack:
+            key, leaving = stack.pop()
+            if leaving:
+                path.remove(key)
+                complete.add(key)
+                continue
+            if key in complete:
+                continue
+            if not key or key in path:
+                return None
+            node = hcg.get_node(key)
+            if not node:
+                return None
+            name = str(node.get("name") or "").strip().lower()
+            if name in _GRAFTABLE_REALMS:
+                realms.add(name)
+                complete.add(key)
+                continue
+            parents = [
+                edge.get("target")
+                for edge in hcg.query_edges_from(key)
+                if edge.get("relation") == "IS_A"
+            ]
+            if not parents or not all(parents):
+                return None
+            path.add(key)
+            stack.append((key, True))
+            stack.extend((parent, False) for parent in parents)
+    except Exception:
+        logger.exception("placement: failed to resolve realm")
+        return None
+    return next(iter(realms)) if len(realms) == 1 else None

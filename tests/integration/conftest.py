@@ -73,7 +73,7 @@ def isolated_life():
                     "MATCH (n {life_id:$life_id}) WHERE any(label IN labels(n) WHERE "
                     "label IN ['SophiaMemoryLife','SophiaExperienceJournal',"
                     "'SophiaMemoryCheckpoint','SophiaMemoryChunk','SophiaProposalProcessing',"
-                    "'SophiaProposalStep']) DETACH DELETE n",
+                    "'SophiaProposalStep','SophiaRelationshipChange','SophiaRelationshipReport']) DETACH DELETE n",
                     life_id=life_id,
                 ).consume()
 

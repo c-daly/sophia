@@ -1,22 +1,8 @@
-"""Type-level rollup: build hierarchy over the flat shelf of emergent types (#160).
+"""Group eligible flat types using the optional name proposal stage.
 
-A slow-cadence maintenance pass. Emergence mints a wide flat layer of leaf
-type-definitions under `entity` and never revisits it, so the ontology stays
-flat. This pass groups those *types* into super-types. It RE-PARENTS existing
-type-definitions (re-points the single `type->parent IS_A` edge via
-`placement.reparent`, the only membership-write path); it never retypes instance
-members.
-
-Two tiers, run in order:
-  1. **Explicit subsumption lift** -- member relations already cross type
-     boundaries with meaningful labels (`HAS_PART`/`INCLUDES`/`COMPOSED_OF` =>
-     parent->child, `PART_OF` => child->parent, `ALSO_KNOWN_AS` => synonym).
-     Aggregate them into a type-type graph and lift the directed ones into
-     type-level IS_A; alias synonyms under a canonical.
-  2. **Optional proposals** -- a configured similarity threshold enables
-     grouping flat types by their ordinary name embeddings. A proposal needs
-     a valid name before placement. Only a catalog name can select an existing
-     super-type. The graph supplies all membership and ancestry information.
+An observed relation holds between its own endpoints. Even if both participants
+have known types, a part, alias or product does not establish subsumption
+between those types. Direct reports are resolved by relationship discovery.
 """
 
 from __future__ import annotations
@@ -49,11 +35,6 @@ _PROTECTED_ROOT_NAMES = GRAFTABLE_REALMS | STRUCTURAL_ROOTS | {"cognition"}
 # type layer), never assumed to be a `type_<name>` slug -- the seeder mints roots
 # with uuid5 ids and emergence mints opaque uuid4s, so a `type_` prefix is gone.
 
-# Member-relation labels that imply a type-level relationship.
-_PARENT_REL = {"HAS_PART", "INCLUDES", "COMPOSED_OF"}  # source-type is the PARENT
-_CHILD_REL = {"PART_OF"}  # source-type is the CHILD (invert)
-_SYNONYM_REL = {"ALSO_KNOWN_AS"}  # undirected synonymy -> alias
-_ALL_RELS = _PARENT_REL | _CHILD_REL | _SYNONYM_REL
 _BIG = 100_000
 
 
@@ -100,6 +81,8 @@ class TypeRollupHandler:
 
     # ------------------------------------------------------------------ pass
     def run(self) -> None:
+        if self._config.rollup_sim_threshold is None:
+            return
         rows = self._load_type_layer()
         if len(rows) < 2:
             logger.info(
@@ -130,23 +113,17 @@ class TypeRollupHandler:
             return
         entity_root_uuid = self._entity_root_uuid
 
-        explicit_children = self._tier1_explicit(rows)
-        if self._config.rollup_sim_threshold is None:
-            return
-
-        # Only flat type leaves directly under entity can form a new group.
-        # A minted node has no ancestors property. Re-read actual memberships
-        # after the explicit pass, excluding missing and ambiguous parents.
-        parents = self._hcg.get_unique_is_a_parents(list(self._name_of))
+        # Only flat type leaves need proposals. Preserve every independently
+        # established branch, including when the realm is also a direct parent.
+        parents = self._hcg.get_is_a_edges(list(self._name_of))
         residual = [
             r
             for r in rows
-            if r["uuid"] not in explicit_children
-            and parents.get(r["uuid"]) == entity_root_uuid
+            if set(parents.get(r["uuid"], {})) == {entity_root_uuid}
             and not self._children_of.get(r["uuid"])
         ]
         candidates = sorted({r["name"] for r in rows} | set(_REALM_ROOTS))
-        self._tier2_residual(residual, candidates, entity_root_uuid)
+        self._propose_groups(residual, candidates, entity_root_uuid)
 
     # ------------------------------------------------------------------ load
     def _load_type_layer(self) -> list[dict]:
@@ -193,112 +170,7 @@ class TypeRollupHandler:
         self._type_uuids = {td["uuid"] for td in (type_defs or []) if td.get("uuid")}
         return [td for td in type_defs or [] if _is_rollup_candidate(td)]
 
-    # ------------------------------------------------------------ tier 1
-    def _tier1_explicit(self, rows: list[dict]) -> set[str]:
-        """Lift explicit member subsumption into type-level IS_A. Returns the set
-        of child type uuids that received an explicit parent (excluded from tier 2)."""
-        type_uuids = {r["uuid"] for r in rows}
-        # weight[(src_type, rel, tgt_type)] = count of member edges
-        weights: Counter[tuple[str, str, str]] = Counter()
-        for rel in _ALL_RELS:
-            try:
-                edges = self._hcg.list_all_edges(relation_type=rel, limit=_BIG)
-            except Exception:
-                logger.exception("type_rollup: list_all_edges(%s) failed", rel)
-                continue
-            endpoints = {e["source"] for e in edges or []} | {
-                e["target"] for e in edges or []
-            }
-            type_of = self._type_uuid_map(list(endpoints))
-            for e in edges or []:
-                st, tt = type_of.get(e["source"]), type_of.get(e["target"])
-                if not st or not tt or st == tt:
-                    continue
-                if st not in type_uuids or tt not in type_uuids:
-                    continue
-                weights[(st, rel, tt)] += 1
-
-        # Resolve a single best parent per child type.
-        # parent candidates: (child, parent, weight)
-        votes: dict[str, Counter[str]] = defaultdict(Counter)
-        for (st, rel, tt), w in weights.items():
-            if rel in _PARENT_REL:
-                votes[tt][st] += w  # tt (child) <- st (parent)
-            elif rel in _CHILD_REL:
-                votes[st][tt] += w  # st (child) <- tt (parent)
-            elif rel in _SYNONYM_REL:
-                # Alias the lexicographically-later uuid under the earlier (stable canonical).
-                child, parent = (st, tt) if st > tt else (tt, st)
-                votes[child][parent] += w
-
-        explicit_children: set[str] = set()
-        for child, parent_counter in votes.items():
-            parent, _ = parent_counter.most_common(1)[0]
-            if parent == child:
-                continue
-            p_row = next((r for r in rows if r["uuid"] == parent), None)
-            if p_row is None:
-                continue
-            # Guard against a 2-cycle (A parent-of B and B parent-of A): keep the
-            # heavier direction. On an exact tie the strict `>` deliberately lets
-            # both through -- the second reparent then hits the structural cycle
-            # guard in _reparent_one and is recorded as AMBIGUOUS_SUBSUMPTION
-            # rather than silently dropped. Do NOT change to `>=`, which would lose
-            # that ambiguity signal (gemini #161).
-            if votes.get(parent, Counter()).get(child, 0) > parent_counter.get(
-                parent, 0
-            ):
-                continue
-            self._reparent_one(child, parent)
-            explicit_children.add(child)
-        if explicit_children:
-            logger.info(
-                "type_rollup: tier-1 lifted %d explicit subsumptions",
-                len(explicit_children),
-            )
-        return explicit_children
-
-    def _type_uuid_map(self, node_uuids: list[str]) -> dict[str, str]:
-        # Derive each node's type-uuid from the TARGET of its outgoing IS_A edge
-        # (#209). On a positional/reseeded graph there is no `type_uuid` property;
-        # the IS_A edge is the sole membership fact (placement.py L198). This aligns
-        # the rollup READ path with the placement WRITE path.
-        #
-        # Chunk the loop to stay within query-size/timeout limits on a large graph
-        # (same 500-chunk guard retained from the old get_nodes_batch path, gemini
-        # #161). Each uuid gets at most one IS_A edge under the single-upward-pointer
-        # invariant; if multiple edges exist we prefer a non-protected-root target
-        # (avoiding realm roots as the type identity of members), then take the first
-        # deterministically.
-        out: dict[str, str] = {}
-        chunk = 500
-        for i in range(0, len(node_uuids), chunk):
-            for uuid in node_uuids[i : i + chunk]:
-                try:
-                    edges = self._hcg.query_edges_from(uuid) or []
-                except Exception:
-                    logger.exception(
-                        "type_rollup: query_edges_from failed for %s", uuid
-                    )
-                    continue
-                is_a_targets = [
-                    e["target"]
-                    for e in edges
-                    if e.get("relation") == "IS_A" and e.get("target")
-                ]
-                if not is_a_targets:
-                    continue
-                # Prefer a non-realm-root target so realm-root membership doesn't
-                # mask the type identity of a leaf instance; fall back to first.
-                chosen = next(
-                    (t for t in is_a_targets if t not in self._protected_root_uuids),
-                    is_a_targets[0],
-                )
-                out[uuid] = chosen
-        return out
-
-    # ------------------------------------------------------------ tier 2
-    def _tier2_residual(
+    def _propose_groups(
         self, residual: list[dict], candidates: list[str], entity_root_uuid: str
     ) -> None:
         threshold = self._config.rollup_sim_threshold
@@ -345,11 +217,11 @@ class TypeRollupHandler:
         parent_type_uuid: str,
         candidates: list[str],
     ) -> None:
-        """Internal nodes => mint/reuse a super-type; leaves => re-parent the
+        """Mint or reuse a super-type and add memberships to the
         existing type-defs (a leaf Member's uuid IS a type_uuid)."""
         try:
             if not node.children:
-                # Leaf: each member is an existing type-def; re-parent it directly.
+                # Each member already exists. Add the proposed direct membership.
                 for m in node.members:
                     self._reparent_one(m.uuid, parent_type_uuid)
                 return
@@ -458,16 +330,14 @@ class TypeRollupHandler:
 
     # --------------------------------------------------------------- reparent
     def _reparent_one(self, child_uuid: str, new_parent_uuid: str) -> None:
-        """Re-point one type-def's single upward IS_A edge onto a new parent via
-        the shared placement module (cycle-safe, idempotent). Membership/ancestry
-        is the edge, walked on demand -- nothing below the moved node changes and
-        no `ancestors` property is written (DESIGN sec 3)."""
+        """Add the proposed parent without changing another branch."""
         placement.reparent(
             child_uuid,
             new_parent_uuid,
             hcg=self._hcg,
             children_of=self._children_of,
             placed_by="parent_resolution",
+            parking_root=self._entity_root_uuid,
         )
 
     # ----------------------------------------------------------- helpers

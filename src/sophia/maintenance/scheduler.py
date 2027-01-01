@@ -326,9 +326,12 @@ class MaintenanceScheduler:
                     except Exception:
                         logger.exception("Failed to repair missing HCG confidence")
                 initial_scan = False
-                # Periodic scans only trigger type_emergence. Relationship discovery
-                # requires per-node embeddings and is too expensive for full-graph
-                # sweeps; it runs only via post-ingestion triggers on affected nodes.
+                # Scan only outstanding grounded reports. An event can be lost
+                # between graph commit and broker delivery, including at restart.
+                if "relationship_discovery" in self._handlers:
+                    self._queue.enqueue(
+                        job_type="relationship_discovery", priority="normal", params={}
+                    )
                 if "type_emergence" in self._handlers and self._hcg is not None:
                     try:
                         all_types = await asyncio.to_thread(

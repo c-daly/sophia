@@ -56,17 +56,8 @@ class MaintenanceConfig(BaseSettings):
         description="Discard Hermes cluster names below this confidence.",
     )
     rollup_enabled: bool = Field(
-        # The rollup is now fully edge-based (#209):
-        #   (a) realm roots are resolved by uuid positionally via _root_uuid_by_name
-        #       (landed in commit 5e8825b; no `type_<name>` slugs remain), and
-        #   (b) membership is derived from the IS_A edge target in _type_uuid_map,
-        #       not from the `type_uuid` / `type` property (which doesn't exist on
-        #       a reseeded graph).
-        # Both blockers are gone; the rollup can run on positional/reseeded graphs.
         default=True,
-        description="Run the periodic type-level rollup that groups the flat "
-        "layer of emergent types into super-types (#160). Enabled after "
-        "edge-based realm-root resolution and IS_A-edge read-path (#209).",
+        description="Reconcile explicit reports and optionally group flat types.",
     )
     rollup_interval_seconds: int = Field(
         default=600,
@@ -83,5 +74,5 @@ class MaintenanceConfig(BaseSettings):
         ge=0,
         le=1.0,
         description="Optional cosine threshold for proposing groups of flat types "
-        "from name embeddings. By default only explicit relations drive rollup.",
+        "from name embeddings. Explicit reports use relationship discovery.",
     )

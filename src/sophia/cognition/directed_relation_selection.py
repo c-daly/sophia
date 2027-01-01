@@ -171,9 +171,17 @@ class DirectedRelationSelector:
         )
         query = f"""
         MATCH (anchor:Node {{uuid: $anchor}})
-        OPTIONAL MATCH (edge:Node {{relation: $relation}})
+        OPTIONAL MATCH (edge:Node&!WithdrawnRelationship {{relation: $relation}})
         WHERE edge.{side} = $anchor OR EXISTS {{ MATCH (edge)-[:{linkage}]->(anchor) }}
         RETURN anchor.uuid AS anchor, properties(edge) AS properties,
+               EXISTS {{
+                   MATCH (r:SophiaRelationshipReport {{
+                       life_id:edge.proposal_processing_life_id, processing_id:edge.proposal_processing_id,
+                       step:edge.proposal_processing_step, edge:edge.uuid, source:edge.source,
+                       relation:edge.relation, target:edge.target,
+                       supports:true, pending:false, disposition:'asserted'
+                   }})
+               }} AS confirmed_report,
                [(edge)-[:FROM]->(s) | {{uuid: s.uuid, name: s.name, labels: labels(s)}}] AS sources,
                [(edge)-[:TO]->(t) | {{uuid: t.uuid, name: t.name, labels: labels(t)}}] AS targets
         ORDER BY edge.uuid LIMIT $limit
@@ -206,6 +214,8 @@ class DirectedRelationSelector:
         request_id: str,
         basis: AdmissionReceipt,
         now: datetime,
+        *,
+        confirmed_report: bool = False,
     ) -> tuple[
         Disposition,
         tuple[str, ...],
@@ -326,7 +336,9 @@ class DirectedRelationSelector:
                 or index >= len(proposed_edges)
                 or not isinstance(mentions, list)
                 or not isinstance(stored_edges, list)
-                or record.record_id not in stored_edges
+                # A deferred teaching is confirmed by the completed maintenance
+                # receipt. The original proposal result stays immutable.
+                or (record.record_id not in stored_edges and not confirmed_report)
             ):
                 raise _InvalidGraph("graph result does not confirm this record")
             edge = proposed_edges[index]
@@ -399,6 +411,7 @@ class DirectedRelationSelector:
                     raw, strict=True
                 )
                 properties.pop(REPORTS, None)
+                properties.pop("__sophia_revision", None)
                 properties.pop("confidence_source_for", None)
                 sources, targets = row["sources"], row["targets"]
                 if len(sources) != 1 or len(targets) != 1:
@@ -438,7 +451,13 @@ class DirectedRelationSelector:
                 ):
                     raise _InvalidGraph("duplicate or invalid reified edge identity")
                 disposition, origins = self._provenance(
-                    properties, record, conversation_id, request_id, basis, now
+                    properties,
+                    record,
+                    conversation_id,
+                    request_id,
+                    basis,
+                    now,
+                    confirmed_report=row.get("confirmed_report") is True,
                 )
                 records.append(
                     record.model_copy(

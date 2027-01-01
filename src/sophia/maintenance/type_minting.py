@@ -1,22 +1,4 @@
-"""Mint a graph node for a named cluster and index the name as ordinary content.
-
-`mint_type` creates one NEW type-definition from a cluster:
-- create a `:Node` type-definition under its parent with name_history lineage,
-- index its name under its own UUID,
-- wire its own single upward IS_A edge to the parent type-definition.
-
-Membership is the instance->type IS_A edge now, NOT a `type_uuid` property
-(B2/B3, DESIGN §3): minting does NOT touch the members. The draining caller
-(`EmergenceHandler._place_cluster`) owns member placement -- it re-points each
-fitting member's single upward IS_A edge onto this type through
-`placement.reparent`.
-
-HCGClient encodes nested properties (name_history) transparently. No `ancestors`
-property is stored: structure (the IS_A edges) is the membership/typing fact,
-walked on demand (DESIGN §3). Deciding whether to mint here vs. reuse an
-existing same-name type is the caller's job -- see
-`EmergenceHandler._place_cluster` (the flat parent-driven cascade).
-"""
+"""Mint a named cluster and its first parent atomically, then index the name."""
 
 from __future__ import annotations
 
@@ -27,7 +9,8 @@ from typing import Any
 from uuid import uuid4
 
 from sophia.hcg_client.embeddings import CONTENT_COLLECTION, missing_content_space
-from sophia.maintenance.changes import record_membership
+from sophia.hcg_client.relationships import Evidence, Relationship
+from sophia.maintenance import changes
 from sophia.maintenance.emergence_types import EmergentCluster, NameResult
 from sophia.maintenance.realms import is_domain_name
 
@@ -106,38 +89,28 @@ def mint_type(
             "hermes_confidence": name.confidence,
         }
     ]
-    hcg.add_node(
-        name=name.label,
-        node_type=realm,
-        uuid=type_uuid,
-        properties={
-            # No `is_type_definition` flag and no `type_`-encoded uuid: the type
-            # layer is detected POSITIONALLY (a node is a type iff it has an
-            # incoming IS_A edge), not from the uuid or a stored flag. No
-            # `ancestors` snapshot either: the IS_A edge below IS the
-            # membership/typing structure, walked on demand (DESIGN §3).
-            "name_history": name_history,
-        },
-        source="emergence",
-    )
-    # Wire the minted type into the IS_A hierarchy under its parent. This edge
-    # IS the membership/typing structure (walked on demand), so there is no
-    # redundant `ancestors` property to keep in sync (new_type IS_A parent).
-    edge = hcg.add_edge(
-        type_uuid,
-        parent_type_uuid,
-        "IS_A",
-        properties={"placed_by": placed_by} if placed_by else None,
-    )
-    record_membership(type_uuid, None, parent_type_uuid, edge)
 
+    def create() -> None:
+        hcg.add_node(
+            name=name.label,
+            node_type=realm,
+            uuid=type_uuid,
+            properties={"name_history": name_history},
+            source="emergence",
+        )
+        # The subject is new. No previous occurrence can be grounded to its
+        # identity. Keep the naming decision in provenance for later review.
+        hcg.relationships.apply(
+            Relationship(type_uuid, "IS_A", parent_type_uuid),
+            "assert",
+            Evidence(placed_by or "type_minting", origin=source_cluster_id),
+            properties={"placed_by": placed_by} if placed_by else None,
+            life_id=changes.life_id(),
+        )
+
+    hcg.write_transaction(create)
     ensure_type_embedding(type_uuid, name.label, milvus=milvus, embed=embed)
 
-    # Members are NOT retyped here. Membership is the instance->type IS_A edge
-    # (B2/B3, DESIGN §3): the draining caller re-points each fitting member's
-    # single upward IS_A edge onto this type via placement.reparent. mint_type
-    # only owns the type-definition node, its name embedding, and its IS_A edge to
-    # the parent (created above). No `type_uuid`/`type` property is stamped.
     logger.info(
         "Minted type %s (%s) from %d members", name.label, type_uuid, cluster.size
     )

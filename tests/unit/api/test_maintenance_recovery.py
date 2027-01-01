@@ -14,19 +14,18 @@ from sophia.maintenance.scheduler import MaintenanceScheduler
 
 def test_default_rollup_runs_without_vector_store_or_hermes():
     graph = Mock()
-    graph.get_all_type_definitions.return_value = [
-        {"uuid": "r", "name": "entity"},
-        {"uuid": "t1", "name": "tool"},
-        {"uuid": "t2", "name": "handle"},
-    ]
-    graph.list_all_edges.return_value = []
+    graph._execute_read.return_value = []
     connect = Mock(side_effect=AssertionError("vector store unavailable"))
     handlers = _build_maintenance_handlers(
         MaintenanceConfig(), graph, connect, None, "http://hermes"
     )
     handlers["type_rollup"]()
     connect.assert_not_called()
-    graph.list_all_edges.assert_any_call(relation_type="PART_OF", limit=100_000)
+    graph._execute_read.assert_called_once()
+    assert "SophiaRelationshipReport" in graph._execute_read.call_args.args[0]
+    graph.get_all_type_definitions.assert_not_called()
+    graph.list_all_edges.assert_not_called()
+    graph.add_edge.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -51,6 +50,7 @@ async def test_maintenance_recovers_after_vector_startup_failure(monkeypatch):
     )
 
     graph = Mock()
+    graph._execute_read.return_value = []
     config = MaintenanceConfig(enabled=False, rollup_sim_threshold=0.7)
     queue = Mock(spec=MaintenanceQueue)
     handlers = _build_maintenance_handlers(
@@ -109,12 +109,14 @@ async def test_only_vector_work_waits_for_the_shared_graph(monkeypatch):
     )
     config = MaintenanceConfig(enabled=False, rollup_sim_threshold=0.7)
     queue = Mock(spec=MaintenanceQueue)
+    graph = Mock()
+    graph._execute_read.return_value = []
     inspection = Mock()
     scheduler = MaintenanceScheduler(
         queue,
         Mock(),
         config,
-        _build_maintenance_handlers(config, Mock(), resolve, None, "http://hermes"),
+        _build_maintenance_handlers(config, graph, resolve, None, "http://hermes"),
         inspection=inspection,
     )
     waiting = [

@@ -119,6 +119,16 @@ class Neo4jProposalProcessingStore:
             return
         with self._driver.session(database=self._database) as session:
             for statement in (
+                "CREATE INDEX sophia_pending_relationships IF NOT EXISTS "
+                "FOR (c:SophiaRelationshipChange) ON (c.life_id, c.pending, c.occurred_at)",
+                "CREATE INDEX sophia_relationship_origin IF NOT EXISTS "
+                "FOR (c:SophiaRelationshipChange) ON (c.edge, c.origin)",
+                "CREATE INDEX sophia_report_identity IF NOT EXISTS "
+                "FOR (r:SophiaRelationshipReport) ON (r.life_id, r.processing_id)",
+                "CREATE INDEX sophia_report_queue IF NOT EXISTS "
+                "FOR (r:SophiaRelationshipReport) ON (r.life_id, r.pending)",
+                "CREATE INDEX sophia_relationship_key IF NOT EXISTS "
+                "FOR (e:Node) ON (e.source, e.relation, e.target)",
                 "CREATE INDEX sophia_confidence_source IF NOT EXISTS "
                 "FOR (n:Node) ON (n.confidence_source_for)",
                 "CREATE CONSTRAINT sophia_proposal_identity IF NOT EXISTS "
