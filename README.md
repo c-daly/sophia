@@ -82,6 +82,15 @@ Keep Redis and the original life together across restarts. Graph completion
 reuses the original processing ID and publishes context under its original
 conversation and generation.
 
+Sophia [checks proposed identities](docs/CLISTE.md#recognition-before-graph-writes)
+before attaching edges. Nearby embeddings supply candidates. Sophia asks
+memory for help only when an earlier encounter with another identified
+item could distinguish same-name candidates. A name mismatch keeps the
+mentions separate. An edge stays unresolved if a proposed endpoint name
+refers to several identities. The graph worker saves its decision
+under the `recognition` step so that a retry cannot learn from its own writes.
+This affects new decisions only. Existing edges and type placements are unchanged.
+
 Before rolling back to a version that only reads the intake lists, pause
 producers and let the current owner drain both pairs. Verify all four lengths
 are zero. Older workers cannot discover the separate graph lists.

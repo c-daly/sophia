@@ -50,6 +50,7 @@ from sophia.ingestion.delivery_errors import ConflictingDelivery, InvalidDeliver
 from sophia.ingestion.graph_startup import GraphNotReady
 from sophia.ingestion.proposal_processing_store import ProposalProcessingConflict
 from sophia.ingestion.proposal_processor import ProposalProcessor
+from sophia.ingestion.proposal_recognition import ProposalRecognition
 
 if TYPE_CHECKING:
     from sophia.cognition.followup_communication import (
@@ -589,7 +590,14 @@ class ConversationDeliveryCoordinator:
                 # A retained claim can retry once background setup publishes the processor.
                 self._processor = self._processor_factory()
             result = self._processor.process(
-                delivery.payload, processing_id=delivery.event_id
+                delivery.payload,
+                processing_id=delivery.event_id,
+                recognition=ProposalRecognition(
+                    self._experiences,
+                    receipt,
+                    delivery.conversation_id,
+                    delivery.request_id,
+                ),
             )
         except ProposalProcessingConflict as error:
             raise ConflictingDelivery("conflicting logical graph proposal") from error

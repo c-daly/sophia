@@ -795,6 +795,24 @@ class CognitiveInspector:
                 relation="graph_annotation",
             )
         ]
+        memory = step.get("memory", {}) if position.step == "recognition" else {}
+        for relation, event_ids in (
+            ("recalled_observation", memory.get("observations", ())),
+            (
+                "recalled_encounter",
+                [e["event_id"] for e in memory.get("encounters", ())],
+            ),
+            ("recognition_support", inspection.get("supporting_event_ids", ())),
+        ):
+            references.extend(
+                EvidenceReference(
+                    kind="experience",
+                    id=event_id,
+                    life_id=life_id,
+                    relation=relation,
+                )
+                for event_id in event_ids
+            )
         if nearest and nearest != selected:
             references.append(
                 EvidenceReference(
@@ -819,7 +837,7 @@ class CognitiveInspector:
             record_id=record_id,
             producer="sophia",
             correlation=original.correlation,
-            outcome=step.get("action", "recorded"),
+            outcome=step.get("action", memory.get("status", "recorded")),
             references=tuple(references),
             detail=GraphDetail(
                 operation=position.step,

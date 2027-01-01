@@ -72,6 +72,11 @@ def association_query_event_id(proposal_id: str) -> str:
     return _event_id("association-query", proposal_id)
 
 
+def graph_bound_annotation_event_id(proposal_id: str) -> str:
+    """Identity of the grounded annotation used in later recall."""
+    return _event_id("graph-bound-annotation", proposal_id)
+
+
 def graph_annotation_event_id(proposal_id: str) -> str:
     """Identify the retained graph result for the exact proposal occurrence."""
     return _event_id("graph-result", proposal_id)
@@ -225,7 +230,7 @@ class AssociationDelivery:
         plan: StoredAssociationPlan, graph_annotation: Experience
     ) -> tuple[Experience, Experience]:
         proposal_id = plan.annotation.proposal_event_id
-        bound_id = _event_id("graph-bound-annotation", proposal_id)
+        bound_id = graph_bound_annotation_event_id(proposal_id)
         bound = Experience(
             life_id=graph_annotation.life_id,
             event_id=bound_id,

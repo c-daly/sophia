@@ -4,8 +4,8 @@ Sophia receives structured proposals from Hermes (entities, embeddings,
 text metadata) and decides what to ingest into the graph. She also searches
 for relevant existing context to return.
 
-Sophia operates on embeddings, not text. Text properties exist on nodes
-for Hermes's benefit when context is returned.
+Embeddings retrieve candidates. Sophia checks their correspondence and
+prior encounters before attaching any proposed edges.
 """
 
 import logging
@@ -66,6 +66,36 @@ except ImportError:
     tracer: Any = _NoopTracer()  # type: ignore[no-redef]
 
 ENTITY_MATCH_THRESHOLD = 0.5
+ENTITY_CANDIDATES = 5
+RecognitionReader = Callable[[list[str], list[list[dict]]], dict]
+
+
+def _choose(
+    name: str, candidates: list[dict], anchors: set[str], memory: dict[str, Any]
+) -> tuple[dict | None, str, list[str]]:
+    """Apply the same exact correspondence required by graph binding.
+
+    A name alone never retrieves an entity. A close embedding cannot turn a
+    different mention into a binding for a node with another name.
+    """
+    compatible = {n["uuid"]: n for n in candidates if n["name"].strip() == name}
+    if not compatible:
+        return None, "possible_alias" if candidates else "new", []
+    if len(compatible) == 1:
+        return next(iter(compatible.values())), "compatible", []
+    # A second unambiguous item in this proposal has to occur alongside
+    # exactly one alternative. Never choose by index order or break a tie.
+    supported: dict[str, list[str]] = {}
+    for encounter in memory.get("encounters", ()):
+        nodes = set(encounter["nodes"])
+        if nodes.intersection(anchors - compatible.keys()):
+            for uid in nodes.intersection(compatible):
+                supported.setdefault(uid, []).append(encounter["event_id"])
+    if len(supported) == 1 and not memory.get("truncated"):
+        uid, evidence = next(iter(supported.items()))
+        return compatible[uid], "remembered_together", evidence
+    return None, "ambiguous", []
+
 
 # Node/collection type literal shared with logos_hcg.
 NodeType = Literal["Entity", "Concept", "State", "Process", "Edge"]
@@ -356,10 +386,16 @@ class ProposalProcessor:
         """
         publish_type_snapshot(self._hcg, self._redis)
 
-    def process(self, proposal: dict, *, processing_id: str | None = None) -> dict:
+    def process(
+        self,
+        proposal: dict,
+        *,
+        processing_id: str | None = None,
+        recognition: RecognitionReader | None = None,
+    ) -> dict:
         """Resolve and apply a proposal, replaying durable results for reliable deliveries."""
         if processing_id is None:
-            return self._process(proposal, None)
+            return self._process(proposal, None, recognition)
         if self._processing_store is None:
             raise ProposalProcessingError(
                 "reliable proposal processing requires a durable store"
@@ -378,7 +414,7 @@ class ProposalProcessor:
             attempt = _ProcessingAttempt(
                 self._processing_store, processing_id, state, self._ownership_check
             )
-            return self._process(proposal, attempt)
+            return self._process(proposal, attempt, recognition)
 
     def _graph_step(
         self,
@@ -554,11 +590,100 @@ class ProposalProcessor:
             )
             return {}
 
+    def _recognize(
+        self, proposal: dict, recognition: RecognitionReader | None, *, strict: bool
+    ) -> dict:
+        nodes = proposal.get("proposed_nodes") or []
+        names = [
+            n["name"].strip() if isinstance(n.get("name"), str) else "" for n in nodes
+        ]
+        distances: list[dict[str, float]] = []
+        for name, proposed in zip(names, nodes, strict=True):
+            scores: dict[str, float] = {}
+            if name and proposed.get("embedding"):
+                try:
+                    matches = self._milvus.search_similar(
+                        node_type=_CONTENT_COLLECTION,
+                        query_embedding=proposed["embedding"],
+                        top_k=ENTITY_CANDIDATES,
+                    )
+                    for match in matches:
+                        score, uid = match["score"], match["uuid"]
+                        if 0 <= score < ENTITY_MATCH_THRESHOLD:
+                            scores[uid] = min(score, scores.get(uid, score))
+                except Exception:
+                    if strict:
+                        raise
+                    logger.warning("Entity candidate search failed", exc_info=True)
+                    scores.clear()
+            distances.append(scores)
+
+        ids = sorted({uid for scores in distances for uid in scores})
+        try:
+            live = {
+                node["uuid"]: node
+                for node in (self._hcg.get_nodes_batch(ids) if ids else [])
+                if isinstance(node.get("name"), str)
+            }
+        except Exception:
+            if strict:
+                raise
+            logger.warning("Entity candidate read failed", exc_info=True)
+            live = {}
+
+        candidates: list[list[dict]] = []
+        anchors: set[str] = set()
+        competing: list[set[str]] = []
+        for name, scores in zip(names, distances, strict=True):
+            group = [
+                {**live[uid], "score": scores[uid]}
+                for uid in sorted(scores, key=lambda key: (scores[key], key))
+                if uid in live
+            ]
+            candidates.append(group)
+            compatible = {n["uuid"] for n in group if n["name"].strip() == name}
+            if len(compatible) == 1:
+                anchors.update(compatible)
+            elif len(compatible) > 1:
+                competing.append(compatible)
+
+        # Only a distinct, unambiguous companion can break a tie in _choose.
+        if all(anchors.issubset(group) for group in competing):
+            memory = {"status": "not_needed"}
+        elif recognition is None:
+            memory = {"status": "unavailable"}
+        else:
+            memory = recognition(names, candidates)
+        mentions = []
+        for name, group in zip(names, candidates, strict=True):
+            selected, reason, support = _choose(name, group, anchors, memory)
+            inspection: dict[str, Any] = {
+                "recognition": reason,
+                "memory_status": memory["status"],
+                "supporting_event_ids": support,
+                "stored_count": len(group),
+                "candidate_uuids": [n["uuid"] for n in group],
+            }
+            if group:
+                nearest = min(group, key=lambda n: n["score"])
+                inspection.update(
+                    nearest_uuid=nearest["uuid"], distance=nearest["score"]
+                )
+            context = None
+            if selected is not None:
+                inspection.update(
+                    selected_uuid=selected["uuid"], distance=selected["score"]
+                )
+                context = self._context_entry(selected, selected)
+            mentions.append({"inspection": inspection, "context": context})
+        return {"memory": memory, "mentions": mentions}
+
     def _resolve_node(
         self,
         proposed: dict,
         pending: dict[str, list[dict]],
         roots: dict,
+        plan: dict,
         *,
         strict: bool,
     ) -> dict:
@@ -569,69 +694,56 @@ class ProposalProcessor:
         node_type = _realm_for(proposed.get("type"))
         collection = _collection_for(node_type)
         embedding = proposed.get("embedding")
-        inspection: dict[str, Any] = {
+        inspection = {
+            **plan["inspection"],
             "collection": collection,
             "embedding_present": bool(embedding),
         }
-
-        # Before Milvus flush, semantic siblings can only be found in this
-        # proposal's pending embeddings. Embedding-less names remain distinct.
         if embedding:
-            best_uuid = None
-            best_dist = ENTITY_MATCH_THRESHOLD
             siblings = pending.get(collection, [])
             inspection.update(
                 pending_count=len(siblings),
                 cutoff=ENTITY_MATCH_THRESHOLD,
                 distance_measure="squared_l2",
+                candidate_count=len(siblings) + inspection["stored_count"],
             )
-            for sibling in siblings:
-                distance = _squared_l2_distance(embedding, sibling["embedding"])
-                if distance < best_dist:
-                    best_dist = distance
-                    best_uuid = sibling["uuid"]
-            if best_uuid is not None:
+            selected = inspection.get("selected_uuid")
+            context = plan["context"]
+            if selected is None:
+                # Same-proposal repeats are not visible in Milvus yet.
+                compatible: dict[str, float] = {}
+                for sibling in siblings:
+                    distance = _squared_l2_distance(embedding, sibling["embedding"])
+                    if not 0 <= distance < ENTITY_MATCH_THRESHOLD:
+                        continue
+                    if name == sibling["name"]:
+                        compatible[sibling["uuid"]] = distance
+                    if distance < inspection.get("distance", ENTITY_MATCH_THRESHOLD):
+                        inspection.update(
+                            nearest_uuid=sibling["uuid"], distance=distance
+                        )
+                        if inspection["recognition"] == "new":
+                            inspection["recognition"] = "possible_alias"
+                if len(compatible) == 1:
+                    selected, distance = next(iter(compatible.items()))
+                    inspection.update(
+                        selected_uuid=selected,
+                        distance=distance,
+                        recognition="repeated",
+                    )
+                elif compatible:
+                    inspection.update(
+                        recognition="ambiguous",
+                        pending_candidate_uuids=sorted(compatible),
+                    )
+            if selected:
                 return {
                     "action": "reuse",
-                    "uuid": best_uuid,
+                    "uuid": selected,
                     "name": name,
-                    "context": None,
-                    "inspection": {
-                        **inspection,
-                        "selected_uuid": best_uuid,
-                        "distance": best_dist,
-                        "candidate_count": len(siblings),
-                    },
+                    "context": context,
+                    "inspection": inspection,
                 }
-            try:
-                existing = self._milvus.search_similar(
-                    node_type=collection, query_embedding=embedding, top_k=1
-                )
-                inspection.update(
-                    stored_count=len(existing),
-                    candidate_count=len(siblings) + len(existing),
-                )
-                if existing:
-                    inspection.update(
-                        nearest_uuid=existing[0]["uuid"], distance=existing[0]["score"]
-                    )
-                if existing and existing[0]["score"] < ENTITY_MATCH_THRESHOLD:
-                    node = self._hcg.get_node(existing[0]["uuid"])
-                    if node:
-                        return {
-                            "action": "reuse",
-                            "uuid": existing[0]["uuid"],
-                            "name": name,
-                            "context": self._context_entry(node, existing[0]),
-                            "inspection": {
-                                **inspection,
-                                "selected_uuid": existing[0]["uuid"],
-                            },
-                        }
-            except Exception:
-                if strict:
-                    raise
-                logger.debug("Entity match search failed", exc_info=True)
         return {
             "action": "create",
             "name": name,
@@ -869,10 +981,20 @@ class ProposalProcessor:
         )
 
     def _flush_embeddings(self, collection: str, batch: list[dict]) -> dict:
-        self._milvus.batch_upsert_embeddings(node_type=collection, embeddings=batch)
+        self._milvus.batch_upsert_embeddings(
+            node_type=collection,
+            embeddings=[
+                {k: v for k, v in record.items() if k != "name"} for record in batch
+            ],
+        )
         return {"persisted": True}
 
-    def _process(self, proposal: dict, attempt: _ProcessingAttempt | None) -> dict:
+    def _process(
+        self,
+        proposal: dict,
+        attempt: _ProcessingAttempt | None,
+        recognition: RecognitionReader | None = None,
+    ) -> dict:
         stored_ids: list[str] = []
         stored_edge_ids: list[str] = []
         resolved_mentions: list[dict[str, Any]] = []
@@ -883,13 +1005,19 @@ class ProposalProcessor:
             "proposal_processor.process",
             attributes={"proposal.id": proposal.get("proposal_id", "")},
         ):
+            # Freeze the entire candidate set and AM decision before the first
+            # graph mutation. A retry cannot use its own partial writes as evidence.
+            plans = _step(
+                attempt,
+                "recognition",
+                lambda: self._recognize(proposal, recognition, strict=strict),
+            )
             context = _step(
                 attempt,
                 "context",
                 lambda: self._initial_context(proposal, strict=strict),
             )
             relevant_context = list(context["relevant_context"])
-            names = dict(context["names"])
             roots = _step(
                 attempt, "realm_roots", lambda: self._realm_roots(strict=strict)
             )
@@ -901,14 +1029,17 @@ class ProposalProcessor:
                         attempt,
                         key,
                         lambda: self._resolve_node(
-                            proposed, pending, roots, strict=strict
+                            proposed,
+                            pending,
+                            roots,
+                            plans["mentions"][index],
+                            strict=strict,
                         ),
                     )
                     if decision["action"] == "skip":
                         continue
                     name = decision["name"]
                     if decision["action"] == "reuse":
-                        names[name] = decision["uuid"]
                         resolved_mentions.append(
                             {
                                 "index": index,
@@ -934,7 +1065,6 @@ class ProposalProcessor:
                     if node_uuid is None:
                         continue
                     stored_ids.append(node_uuid)
-                    names[name] = node_uuid
                     resolved_mentions.append(
                         {"index": index, "name": name, "node_uuid": node_uuid}
                     )
@@ -948,6 +1078,7 @@ class ProposalProcessor:
                         pending.setdefault(decision["collection"], []).append(
                             {
                                 "uuid": node_uuid,
+                                "name": name,
                                 "embedding": embedding,
                                 "model": proposed.get("model", "unknown"),
                             }
@@ -955,6 +1086,18 @@ class ProposalProcessor:
 
             with tracer.start_as_current_span("proposal_processor.ingest_edges"):
                 proposed_edges = proposal.get("proposed_edges") or []
+                # An edge supplies only names. Keep ambiguous names present
+                # but unresolved so neither context nor fallback can pick one.
+                names = dict(context["names"])
+                mentioned: dict[str, set[str]] = {}
+                for mention in resolved_mentions:
+                    mentioned.setdefault(mention["name"], set()).add(
+                        mention["node_uuid"]
+                    )
+                for name, identities in mentioned.items():
+                    names[name] = (
+                        next(iter(identities)) if len(identities) == 1 else None
+                    )
                 names.update(
                     _step(
                         attempt,

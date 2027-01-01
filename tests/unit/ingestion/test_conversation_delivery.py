@@ -388,7 +388,8 @@ def test_stalled_graph_preserves_admission_order_and_claim_identity(intake):
     entered = Event()
     release = Event()
 
-    def blocked(payload, *, processing_id):
+    def blocked(payload, *, processing_id, recognition):
+        assert recognition.receipt == admitted.receipt
         entered.set()
         assert release.wait(8)
         return processor.process.return_value
@@ -414,8 +415,11 @@ def test_stalled_graph_preserves_admission_order_and_claim_identity(intake):
     assert complete.receipt == admitted.receipt
     assert complete.context == processor.process.return_value["relevant_context"]
     assert len(retained) == 3
-    processor.process.assert_called_once_with(
-        proposal["payload"], processing_id=admitted.delivery.event_id
+    processor.process.assert_called_once()
+    assert processor.process.call_args.args == (proposal["payload"],)
+    assert (
+        processor.process.call_args.kwargs["processing_id"]
+        == admitted.delivery.event_id
     )
 
 

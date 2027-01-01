@@ -41,6 +41,109 @@ class MemoryJournal:
             self.notified = True
 
 
+def test_close_alias_and_ambiguous_names_without_memory_stay_separate():
+    hcg, milvus = MagicMock(), MagicMock()
+    hcg.get_nodes_batch.return_value = [
+        {"uuid": "place", "name": "New York City"},
+        {"uuid": "first", "name": "Taylor"},
+        {"uuid": "second", "name": "Taylor"},
+    ]
+    milvus.search_similar.side_effect = [
+        [{"uuid": "place", "score": 0.0}],
+        [{"uuid": "first", "score": 0.0}, {"uuid": "second", "score": 0.1}],
+        [{"uuid": "place", "score": 0.5}],
+    ]
+    proposal = {
+        "proposed_nodes": [
+            {"name": "NYC", "embedding": [0.0]},
+            {"name": "Taylor", "embedding": [2.0]},
+            {"name": "New York City", "embedding": [4.0]},
+        ]
+    }
+    hcg.find_nodes_by_names.return_value = {}
+    hcg.add_node.side_effect = ["alias", "third", "outside"]
+    result = ProposalProcessor(hcg, milvus).process(proposal)
+    hcg.get_nodes_batch.assert_called_once_with(["first", "place", "second"])
+    assert result["stored_node_ids"] == ["alias", "third", "outside"]
+    assert result["relevant_context"] == []
+
+
+@pytest.mark.parametrize(
+    "mentions, matches",
+    [
+        ([{"name": "Taylor"}], []),
+        ([{"name": "Taylor", "embedding": [0.0]}], [["a"]]),
+        ([{"name": "Taylor", "embedding": [0.0]}], [["a", "b"]]),
+        (
+            [
+                {"name": "Taylor", "embedding": [0.0]},
+                {"name": "Taylor", "embedding": [1.0]},
+            ],
+            [["a", "b"], ["a"]],
+        ),
+    ],
+    ids=["no-vector", "single", "no-anchor", "anchor-is-a-candidate"],
+)
+def test_skips_memory_when_no_choice_can_use_an_encounter(mentions, matches):
+    hcg, milvus = MagicMock(), MagicMock()
+    hcg.find_nodes_by_names.return_value = {}
+    hcg.get_nodes_batch.side_effect = lambda ids: [
+        {"uuid": uid, "name": "Taylor"} for uid in ids
+    ]
+    milvus.search_similar.side_effect = [
+        [{"uuid": uid, "score": 0.1} for uid in group] for group in matches
+    ]
+    reader = MagicMock(return_value={"status": "miss"})
+    ProposalProcessor(hcg, milvus).process(
+        {"proposed_nodes": mentions}, recognition=reader
+    )
+    reader.assert_not_called()
+
+
+def test_incomplete_recall_cannot_break_a_tie_and_reader_failure_precedes_writes():
+    hcg, milvus = MagicMock(), MagicMock()
+    hcg.get_nodes_batch.return_value = [
+        {"uuid": "first", "name": "Taylor"},
+        {"uuid": "second", "name": "Taylor"},
+        {"uuid": "anchor", "name": "cove"},
+    ]
+
+    def search(**query):
+        ids = ["second", "first"] if query["query_embedding"] == [0.0] else ["anchor"]
+        return [{"uuid": uid, "score": 0.0} for uid in ids]
+
+    milvus.search_similar.side_effect = search
+    proposal = {
+        "proposal_id": "p",
+        "proposed_nodes": [
+            {"name": "Taylor", "embedding": [0.0]},
+            {"name": "cove", "embedding": [2.0]},
+        ],
+    }
+    journal = MemoryJournal()
+    processor = ProposalProcessor(hcg, milvus, processing_store=journal)
+    reader = MagicMock(side_effect=RuntimeError("lost owner"))
+    with pytest.raises(RuntimeError, match="lost owner"):
+        processor.process(proposal, processing_id="p", recognition=reader)
+    assert journal.steps == {}
+    hcg.add_node.assert_not_called()
+    milvus.batch_upsert_embeddings.assert_not_called()
+    hcg.find_nodes_by_names.return_value = {}
+    hcg.add_node.return_value = "new"
+    incomplete = {
+        "status": "matched",
+        "truncated": True,
+        "encounters": [
+            {"nodes": ["second", "anchor"], "event_id": "prior"},
+        ],
+    }
+    result = ProposalProcessor(hcg, milvus).process(
+        proposal, recognition=lambda *_: incomplete
+    )
+    assert result["stored_node_ids"] == ["new"]
+    assert [item["node_uuid"] for item in result["relevant_context"]] == ["anchor"]
+
+
 def test_lost_ownership_after_committed_graph_effect_preserves_receipt():
     hcg, milvus = MagicMock(), MagicMock()
     hcg.find_nodes_by_names.return_value = {}

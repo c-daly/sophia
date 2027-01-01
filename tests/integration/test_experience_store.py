@@ -582,7 +582,17 @@ def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated
     try:
         graph_store.begin("graph-proposal", {"proposal_id": "graph-proposal"})
         graph_store.remember(
+            "graph-proposal",
+            "recognition",
+            {"memory": {"status": "matched", "observations": ["legacy"]}},
+        )
+        graph_store.remember(
             "graph-proposal", "node:0:park", {"edge_uuid": "recorded-placement-edge"}
+        )
+        graph_store.remember(
+            "graph-proposal",
+            "node:0",
+            {"inspection": {"supporting_event_ids": ["legacy"]}},
         )
         graph = event(
             "graph",
@@ -620,8 +630,24 @@ def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated
         detail = inspector.event(life, "graph")
         assert detail is not None and detail.detail.kind == "graph"
         assert detail.detail.node_ids == ("actual-node",)
-        (placement,) = [ref for ref in detail.references if ref.kind == "graph_step"]
-        placement_detail = inspector.event(life, placement.id)
+        steps = {
+            step.detail.operation: step
+            for ref in detail.references
+            if ref.kind == "graph_step"
+            if (step := inspector.event(life, ref.id)) is not None
+        }
+        assert steps["recognition"].outcome == "matched"
+        assert [(ref.relation, ref.id) for ref in steps["recognition"].references] == [
+            ("graph_annotation", "graph"),
+            ("recalled_observation", "legacy"),
+        ]
+        (support,) = [
+            ref
+            for ref in steps["node:0"].references
+            if ref.relation == "recognition_support"
+        ]
+        assert support.kind == "experience" and support.id == "legacy"
+        placement_detail = steps["node:0:park"]
         assert placement_detail is not None and placement_detail.detail.kind == "graph"
         assert placement_detail.detail.edge_ids == ("recorded-placement-edge",)
         readback = inspector.readback(life, "graph")
