@@ -109,7 +109,10 @@ class ControlledMilvus:
             raise RuntimeError("lost acknowledgement after keyed upsert")
 
 
-def proposal_for(event):
+def proposal_for(event, *, names=None):
+    # Delivery IDs change on every turn. Repeating a claim requires repeating
+    # its mentions, even when each turn supplies identical vectors.
+    subject, target = names or (event + " A", event + " B")
     return {
         "proposal_id": event,
         "source_service": "hermes",
@@ -128,20 +131,20 @@ def proposal_for(event):
         "document_embedding": {"embedding": [0.9, 0.9]},
         "proposed_nodes": [
             {
-                "name": event + " A",
+                "name": subject,
                 "type": "entity",
                 "embedding": [0.0, 0.0],
                 "model": "test",
                 "properties": {"uuid": "untrusted-override"},
             },
             {
-                "name": event + " A",
+                "name": subject,
                 "type": "entity",
                 "embedding": [0.01, 0.01],
                 "model": "test",
             },
             {
-                "name": event + " B",
+                "name": target,
                 "type": "entity",
                 "embedding": [2.0, 2.0],
                 "model": "test",
@@ -149,15 +152,15 @@ def proposal_for(event):
         ],
         "proposed_edges": [
             {
-                "source_name": event + " A",
-                "target_name": event + " B",
+                "source_name": subject,
+                "target_name": target,
                 "relation": "RELATED_TO",
                 "confidence": 0.35,
                 "embedding": [0.2, 0.3],
                 "model": "test",
             },
             {
-                "source_name": event + " A",
+                "source_name": subject,
                 "target_name": event + " unresolved",
                 "relation": "RELATED_TO",
             },
@@ -259,9 +262,11 @@ def test_nearby_nights_keep_their_own_edge_targets(delivery_graph, stored):
     assert steps["edge:4"]["action"] == "unresolved"
 
 
-def report_for(conversation, request, assertion="affirmed"):
+def report_for(conversation, request, assertion="affirmed", *, names=None):
     event = user_proposal_id(conversation, request)
-    proposal = proposal_for(event)
+    proposal = proposal_for(
+        event, names=names or (conversation + " A", conversation + " B")
+    )
     proposal["correlation_id"] = request
     proposal["metadata"]["experience_delivery"].update(
         conversation_id=conversation,
@@ -277,8 +282,8 @@ def report_for(conversation, request, assertion="affirmed"):
         "confidence_source_for": conversation,
         "experience_role": "assistant",
     }
-    # Different surface mentions can resolve to a single claim.
-    proposal["proposed_edges"] = [edge, {**edge, "source_name": event + " A"}]
+    # Two mentions of the same claim in one delivery give only one vote.
+    proposal["proposed_edges"] = [edge, dict(edge)]
     return proposal
 
 
@@ -309,7 +314,9 @@ def test_reports_follow_resolved_claims_and_keep_the_original_evidence(delivery_
             ]
             assert parent["properties"]["confidence"] == 0.5
         assert submit(report) == first
-        echo = proposal_for(str(uuid4()))
+        echo = proposal_for(
+            str(uuid4()), names=(conversation + " A", conversation + " B")
+        )
         assert submit(echo)["stored_edge_ids"] == [edge]
         submit(report_for(conversation, "question", "unasserted"))
         assert hcg.get_edge(edge)["properties"] == original
@@ -330,6 +337,29 @@ def test_reports_follow_resolved_claims_and_keep_the_original_evidence(delivery_
     finally:
         hcg.delete_node(a)
         hcg.delete_node(b)
+
+
+def test_same_vectors_with_different_names_cannot_confirm_a_claim(delivery_graph):
+    hcg, life, conversation, create = delivery_graph
+    a, b = create("Ford sedan"), create("car")
+    edge = hcg.add_edge(a, b, "RELATED_TO")
+    original = hcg.get_edge(edge)["properties"]
+    milvus = ControlledMilvus()
+    milvus.rows["Entity"].update({a: [0.0, 0.0], b: [2.0, 2.0]})
+    processor = ProposalProcessor(
+        hcg, milvus, processing_store=Neo4jProposalProcessingStore(hcg.driver, life)
+    )
+    proposal = report_for(conversation, "different", names=("sedan", "car"))
+    result = processor.process(proposal, processing_id=proposal["proposal_id"])
+    try:
+        [separate] = result["stored_node_ids"]
+        assert separate != a
+        assert len(result["stored_edge_ids"]) == 2
+        assert edge not in result["stored_edge_ids"]
+        assert hcg.get_edge(edge)["properties"] == original
+    finally:
+        for node in result["stored_node_ids"]:
+            hcg.delete_node(node)
 
 
 def test_locally_tagged_source_weighs_reports_and_retains_tags(delivery_graph):
@@ -361,7 +391,12 @@ def test_locally_tagged_source_weighs_reports_and_retains_tags(delivery_graph):
         assert hcg.get_edge(edge)["properties"]["confidence"] == pytest.approx(
             1.9 / 2.9
         )
-        other = report_for(str(uuid4()), "unattributed", "denied")
+        other = report_for(
+            str(uuid4()),
+            "unattributed",
+            "denied",
+            names=(conversation + " A", conversation + " B"),
+        )
         processor.process(other, processing_id=other["proposal_id"])
         assert hcg.get_edge(edge)["properties"]["confidence"] == pytest.approx(
             1.9 / 3.4
@@ -504,7 +539,8 @@ def test_old_extractor_score_cannot_become_evidence_before_repair(delivery_graph
     assert props["confidence"] == pytest.approx(0.6)
     assert props["extraction_confidence"] == 0.35
     # Even a legacy proposal without a reliable delivery must preserve the claim.
-    processor.process(proposal_for("legacy"))
+    legacy = proposal_for("legacy", names=(conversation + " A", conversation + " B"))
+    assert processor.process(legacy)["stored_edge_ids"] == [edge]
     assert hcg.get_edge(edge)["properties"] == props
 
 
@@ -521,7 +557,15 @@ def test_ingestion_credits_only_the_exact_existing_membership_before_discovery(
     )
 
     def submit(request, assertion, target=2.0):
-        proposal = report_for(conversation, request, assertion)
+        proposal = report_for(
+            conversation,
+            request,
+            assertion,
+            names=(
+                conversation + " A",
+                conversation + (" other" if target == 4.0 else " B"),
+            ),
+        )
         proposal["proposed_nodes"][-1]["embedding"] = [target, target]
         for edge in proposal["proposed_edges"]:
             edge["relation"] = "IS_A"
@@ -1076,7 +1120,9 @@ def test_taught_claim_answers_after_maintenance_and_recall_adds_no_votes(
                 else "The Ford sedan is not a car."
             )
             basis, generation = observe(request, sentence)
-            proposal = report_for(conversation, request, assertion)
+            proposal = report_for(
+                conversation, request, assertion, names=("Ford sedan", "car")
+            )
             proposal.update(
                 raw_text=sentence,
                 llm_provider="test",
@@ -1086,14 +1132,8 @@ def test_taught_claim_answers_after_maintenance_and_recall_adds_no_votes(
             proposal["metadata"]["experience_delivery"].update(
                 occurred_at=basis.occurred_at.isoformat(), generation=generation
             )
-            for node, name in zip(
-                proposal["proposed_nodes"], ("Ford sedan", "sedan", "car"), strict=True
-            ):
-                node["name"] = name
-            for edge, name in zip(
-                proposal["proposed_edges"], ("sedan", "Ford sedan"), strict=True
-            ):
-                edge.update(source_name=name, relation="IS_A", target_name="car")
+            for edge in proposal["proposed_edges"]:
+                edge["relation"] = "IS_A"
             outcome = intake.process_message({"payload": proposal})
             assert outcome.graph_result["stored_edge_ids"] == []
             return proposal
@@ -1173,7 +1213,7 @@ def test_pending_objection_and_late_proposal_cannot_create_or_revive_a_claim(
     links = h.relationships
 
     def report(request, assertion="affirmed", other=None):
-        p = report_for(conversation, request, assertion)
+        p = report_for(conversation, request, assertion, names=("sedan", "automobile"))
         for edge in p["proposed_edges"]:
             edge["relation"] = "IS_A"
         if other:
@@ -1239,7 +1279,9 @@ def test_new_report_restores_the_exact_withdrawn_relationship_with_its_own_prove
     claim = Relationship(subject, "RELATED_TO", target)
 
     def submit(request, assertion):
-        proposal = report_for(conversation, request, assertion)
+        proposal = report_for(
+            conversation, request, assertion, names=("pilot", "aircraft")
+        )
         result = processor.process(proposal, processing_id=proposal["proposal_id"])
         return result["stored_edge_ids"], proposal["proposal_id"]
 
