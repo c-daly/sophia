@@ -94,24 +94,22 @@ class TestProposalProcessor:
         from sophia.ingestion.proposal_processor import ProposalProcessor
 
         mock_hcg = MagicMock()
-        mock_hcg.get_node.return_value = {
+        paris = {
             "uuid": "existing-paris",
             "name": "Paris",
             "type": "location",
             "properties": {},
         }
-        mock_hcg.get_nodes_batch.return_value = []
+        mock_hcg.get_nodes_batch.side_effect = lambda ids: (
+            [paris] if "existing-paris" in ids else []
+        )
         mock_milvus = MagicMock()
-        # Document-level search returns nothing, but entity-level returns a match
-        mock_milvus.search_similar.side_effect = [
-            [],  # Entity doc search
-            [],  # Concept doc search
-            [],  # State doc search
-            [],  # Process doc search
-            [
-                {"uuid": "existing-paris", "score": 0.2}
-            ],  # entity match (below threshold)
-        ]
+        # Respond to the entity query independently of document search order.
+        mock_milvus.search_similar.side_effect = lambda **query: (
+            [{"uuid": "existing-paris", "score": 0.2}]
+            if query["query_embedding"] == [0.1] * 384
+            else []
+        )
         mock_milvus.find_nearest_types.return_value = [
             {"uuid": "type_location", "score": 0.1},
         ]
@@ -162,8 +160,8 @@ class TestProposalProcessor:
         completes, so ``search_similar`` returns no match for the second mention
         (modeled here as []). Dedup must instead compare the second mention's
         embedding against the in-process embeddings of nodes already created in
-        this same ingest (L2 distance below ENTITY_MATCH_THRESHOLD => reuse).
-        Identity is embedding-based, never name-based: Sophia is non-linguistic.
+        this same ingest. Reuse requires a matching mention as well as a
+        distance below ENTITY_MATCH_THRESHOLD.
         """
         from sophia.ingestion.proposal_processor import ProposalProcessor
 

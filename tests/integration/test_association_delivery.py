@@ -3,9 +3,14 @@
 import os
 from datetime import datetime, timezone
 from functools import partial
+from unittest.mock import MagicMock
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from logos_events.language import assistant_output_id, user_observation_id
+from logos_events.language import (
+    assistant_output_id,
+    user_generation,
+    user_observation_id,
+)
 from neo4j import GraphDatabase
 import pytest
 import torch
@@ -35,7 +40,12 @@ from sophia.cognition.experience_store import (
 from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
 from sophia.cognition.inspection import CognitiveInspector
 from sophia.hcg_client import HCGClient
-from sophia.ingestion.association_delivery import AssociationDelivery
+from sophia.ingestion.association_delivery import (
+    AssociationDelivery,
+    graph_bound_annotation_event_id,
+)
+from sophia.ingestion.proposal_processing_store import Neo4jProposalProcessingStore
+from sophia.ingestion.proposal_processor import ProposalProcessor
 from sophia.ingestion.association_store import (
     AssociationDeliveryPlan,
     LegacyAssociationDeliveryPlan,
@@ -86,6 +96,8 @@ def graph_life():
                     "SophiaMemoryChunk",
                     "SophiaGraphBinding",
                     "SophiaAssociationDelivery",
+                    "SophiaProposalProcessing",
+                    "SophiaProposalStep",
                 ],
             ).consume()
         for node_uuid in nodes.values():
@@ -99,7 +111,8 @@ class GraphResults:
     def __init__(self, nodes):
         self.nodes = nodes
 
-    def process(self, proposal, *, processing_id):
+    def process(self, proposal, *, processing_id, recognition):
+        assert recognition.receipt.event_id == processing_id
         assert processing_id == proposal["proposal_id"]
         return {
             "stored_node_ids": [],
@@ -161,6 +174,114 @@ def services(hcg, life, nodes):
         store,
         ConversationDeliveryCoordinator(experiences, processor, association),
     )
+
+
+def grounded_proposal(key, place, role="user"):
+    request = proposal(key, ["maria", place])
+    request.metadata["experience_delivery"] = {
+        "kind": "proposal",
+        "role": role,
+        "event_id": key,
+        "conversation_id": "chat",
+        "request_id": request.correlation_id,
+        "occurred_at": request.generated_at,
+        "generation": user_generation(
+            "chat", request.correlation_id, datetime.fromisoformat(request.generated_at)
+        ),
+    }
+    return request
+
+
+@pytest.mark.parametrize(
+    "remembered,reverse",
+    [
+        ("first", False),
+        ("second", False),
+        ("first", True),
+        ("second", True),
+        ("conflict", False),
+        ("assistant", False),
+        ("same-request", False),
+        ("stale", False),
+        ("other-chat", False),
+    ],
+)
+def test_prewrite_recognition_follows_experience_instead_of_nearest_name(
+    graph_life, remembered, reverse
+):
+    hcg, life, nodes = graph_life
+    nodes["other"] = hcg.add_node(name="maria", node_type="entity", source="test")
+    first, second = nodes["maria"], nodes["other"]
+    expected = first if remembered == "first" else second
+    history = dict(nodes)
+    memory, experiences, plans, intake = services(hcg, life, history)
+    try:
+        # Both names have live bindings, so binding presence alone cannot decide.
+        encounters = [
+            (
+                second if expected == first else first,
+                "other",
+                "madrid" if remembered == "conflict" else "oslo",
+                "user",
+            ),
+            (
+                expected,
+                "earlier",
+                "madrid",
+                "assistant" if remembered == "assistant" else "user",
+            ),
+        ]
+        if reverse:
+            encounters.reverse()
+        for identity, key, place, role in encounters:
+            history["maria"] = identity
+            intake.process_proposal(grounded_proposal(key, place, role))
+        assert plans.load("earlier").annotation.bindings_complete
+        if remembered == "stale":
+            hcg.update_node(expected, {"cliste_bindings": {}})
+        milvus = MagicMock()
+        milvus.search_similar.side_effect = [
+            [{"uuid": first, "score": 0.01}, {"uuid": second, "score": 0.15}],
+            [{"uuid": nodes["madrid"], "score": 0.02}],
+        ]
+        store = Neo4jProposalProcessingStore(hcg.driver, life)
+        current = ConversationDeliveryCoordinator(
+            experiences, ProposalProcessor(hcg, milvus, processing_store=store)
+        )
+        question = proposal(
+            "question",
+            ["maria", "madrid"],
+            conversation="elsewhere" if remembered == "other-chat" else "chat",
+        )
+        if remembered == "same-request":
+            question.correlation_id = "request-earlier"
+        for index, item in enumerate(question.proposed_nodes):
+            item["embedding"] = [float(index), 0.0]
+        result = current.process_proposal(question)
+        for uid in result.graph_result["stored_node_ids"]:
+            nodes[uid] = uid
+        decision = store.inspect_step(
+            hcg.driver, hcg.database, life, "question", "node:0"
+        )["inspection"]
+        if remembered not in ("first", "second"):
+            assert decision["recognition"] == "ambiguous"
+            assert not decision["supporting_event_ids"]
+            (created,) = result.graph_result["stored_node_ids"]
+            assert created not in (first, second)
+            return
+        assert not result.graph_result["stored_node_ids"]
+        assert result.graph_result["resolved_mentions"][0]["node_uuid"] == expected
+        assert decision["recognition"] == "remembered_together"
+        assert decision["supporting_event_ids"] == [
+            graph_bound_annotation_event_id("earlier")
+        ]
+        assert decision["nearest_uuid"] == first
+        assert decision["distance"] == (0.01 if expected == first else 0.15)
+        assert len(experiences.readback(result.receipt).cues) == 0
+        assert current.process_proposal(question).graph_result == result.graph_result
+        assert milvus.search_similar.call_count == 2
+    finally:
+        memory.close()
 
 
 @pytest.mark.parametrize("names", [[], ["maria"]], ids=["no-graph-cue", "graph-cue"])

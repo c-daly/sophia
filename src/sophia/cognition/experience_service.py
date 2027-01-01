@@ -98,7 +98,11 @@ class ExperienceCoordinator:
             return count
 
     def associate(
-        self, receipt: AdmissionReceipt, *, conversation_id: str | None = None
+        self,
+        receipt: AdmissionReceipt,
+        *,
+        conversation_id: str | None = None,
+        cues: torch.Tensor | None = None,
     ) -> tuple[AdmissionReceipt, ...]:
         """Keep spontaneous associations available separately from grounded evidence."""
         with tracer.start_as_current_span(
@@ -107,7 +111,11 @@ class ExperienceCoordinator:
             set_status_on_exception=False,
         ) as span:
             try:
-                related = self._memory.associate(receipt)
+                related = (
+                    self._memory.associate(receipt)
+                    if cues is None
+                    else self._memory.associate(receipt, cues=cues)
+                )
             except Exception as error:
                 span.set_status(StatusCode.ERROR, type(error).__name__)
                 raise

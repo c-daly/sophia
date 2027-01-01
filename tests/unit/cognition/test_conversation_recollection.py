@@ -12,6 +12,7 @@ import pytest
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.experience import Experience, canonical_json
 from sophia.ingestion.conversation_delivery import ConversationDeliveryCoordinator
+from sophia.ingestion.proposal_recognition import ProposalRecognition
 from test_continuing_memory import JournalDouble, coordinator
 
 pytestmark = pytest.mark.unit
@@ -39,6 +40,49 @@ def speech(turn, text, *, chat="chat", role="user"):
             "request": {"messages": [{"content": "Hidden history"}]},
         },
     }
+
+
+def test_proposal_question_uses_only_earlier_speech_and_preserves_admission():
+    memory = ContinuingMemory(JournalDouble(), "test-life")
+    service = coordinator(memory)
+    intake = ConversationDeliveryCoordinator(service, None)
+    try:
+        prior = intake.process_message(speech(1, "Bronze ledger"))
+        intake.process_message(speech(2, "Bronze ledger", chat="elsewhere"))
+        intake.process_message(speech(3, "Bronze ledger", role="assistant"))
+        intake.process_message(speech(4, "Bronze ledger"))
+        intake.process_message(speech(9, "Bronze ledger"))
+        receipt = service.admit(
+            Experience(
+                life_id="test-life",
+                event_id="claim",
+                kind="proposal",
+                source="hermes",
+                role="user",
+                request_id="request-4",
+                conversation_id="chat",
+                occurred_at=START + timedelta(seconds=4),
+                content_json=canonical_json(
+                    {"payload": {"proposed_nodes": [{"name": "Bronze ledger"}]}}
+                ),
+            )
+        )
+        ask = ProposalRecognition(service, receipt, "chat", "request-4")
+        answer = ask(["Bronze ledger"], [[]])
+        assert answer["observations"] == [prior.receipt.event_id]
+        assert answer["encounters"] == []
+        assert answer["before_sequence"] == receipt.sequence
+        assert memory.sequence == receipt.sequence
+        assert len(service.readback(receipt).cues) == 0
+        intake.process_message(speech(0, "Bronze ledger"))
+        assert ask(["Bronze ledger"], [[]]) == answer
+        assert ask([], []) == {"status": "no_cue"}
+        with pytest.raises(ValueError, match="cutoff"):
+            ProposalRecognition(
+                service, receipt.model_copy(update={"sequence": 1}), "chat", "request-4"
+            )(["Bronze"], [[]])
+    finally:
+        memory.close()
 
 
 def test_direct_recall_and_correction_without_graph_survive_restart_and_retry():

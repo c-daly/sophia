@@ -177,6 +177,53 @@ utterances remain in the journal. The provider record links the cue and
 quoted experiences for inspection. A later recollection cannot explain a
 reply that was already sent.
 
+### Recognition before graph writes
+
+The graph worker has a proposal receipt before it starts resolving mentions.
+Sophia coordinates two independent reads. For each named mention with an
+embedding she requests up to five content candidates from Milvus and keeps
+those with squared L2 distance below 0.5. One HCG read supplies the current
+names, types and binding references for those candidates.
+
+Sophia then asks AM a transient question built from the candidates' encoded
+names and types and literal regions of the proposed names. The question
+uses at most 32 distinct cue rows. Graph identifiers stay in Sophia. Cliste
+does not query the graph and the graph client does not call Cliste. The
+question leaves the original proposal, its cues and the journal sequence
+unchanged. Recall stops at the proposal's admission, even when later turns
+arrive while the graph worker is catching up.
+
+Sophia checks up to eight earlier results from the same conversation.
+It excludes the current request and occurrences dated after the proposal.
+An earlier utterance can explain what was said. Only a complete grounded
+annotation from a Hermes proposal with a user origin can establish which
+nodes occurred together. The recorded references and encoded meanings of
+those nodes must still match the live candidates.
+
+| Evidence | Decision |
+| --- | --- |
+| One candidate matches the trimmed name exactly | Reuse that node. |
+| Multiple candidates match and exactly one occurred with another unambiguous item in this proposal | Reuse the supported node if the readback was complete. |
+| Competing or missing support for same-name candidates | Allocate a separate node and record the ambiguity. |
+| Only differently named neighbors, even at zero distance | Keep the mention separate and record a possible alias. |
+| A nearby repeat of the same name within this proposal | Reuse the pending node before its vector is indexed. |
+
+For example, a close match between `night two` and `night three` cannot
+redirect a ringing event to the night recorded as silent. The same rule
+can also split genuine aliases. Recognition does not consolidate them,
+repair old edges or decide type membership.
+
+The durable `recognition` step retains the evidence and proposed decisions
+before graph mutation. Its inspection links identify recalled observations
+and encounters. Inspect `node:<index>` for the selected and nearest
+identities. Follow `recognition_support` to see which earlier encounters
+actually informed the selection.
+Retries reuse the saved plan. A standalone processor without a memory reader
+can still resolve a single compatible candidate. The ordinary delivery worker
+keeps its writer ownership and retry checks if memory or graph access fails.
+The grounded recall below runs after graph processing and serves a separate
+purpose of supplying conversation context.
+
 ### Recall from graph annotations
 
 Sophia consults Associative Memory (AM) for earlier occurrences sharing

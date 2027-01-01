@@ -580,15 +580,21 @@ class ContinuingMemory:
                 count += 1
         return count
 
-    def associate(self, receipt: AdmissionReceipt) -> tuple[AdmissionReceipt, ...]:
+    def associate(
+        self, receipt: AdmissionReceipt, *, cues: torch.Tensor | None = None
+    ) -> tuple[AdmissionReceipt, ...]:
         """Recall earlier wholes sharing a cue, ordered by Cliste's joint evidence.
 
         Preserve weak links and ties as candidates. Limit the history to the
         original prefix even if a delivery is retried after other admissions.
+        A supplied question is transient. It never changes the admitted rows.
         """
         with self._lock:
             self._ensure_ready()
-            cues = self.readback(receipt).cues
+            if cues is None:
+                cues = self.readback(receipt).cues
+            elif self._receipts.get(receipt.whole_digest) != receipt:
+                raise ValueError("association cutoff is absent from the active life")
             if not len(cues):
                 return ()
             view = self._memory.read_view()

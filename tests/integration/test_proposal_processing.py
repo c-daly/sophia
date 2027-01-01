@@ -130,7 +130,7 @@ def proposal_for(event):
                 "properties": {"uuid": "untrusted-override"},
             },
             {
-                "name": event + " A repeat",
+                "name": event + " A",
                 "type": "entity",
                 "embedding": [0.01, 0.01],
                 "model": "test",
@@ -144,7 +144,7 @@ def proposal_for(event):
         ],
         "proposed_edges": [
             {
-                "source_name": event + " A repeat",
+                "source_name": event + " A",
                 "target_name": event + " B",
                 "relation": "RELATED_TO",
                 "confidence": 0.35,
@@ -158,6 +158,66 @@ def proposal_for(event):
             },
         ],
     }
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["existing", "same-proposal"])
+def test_nearby_nights_keep_their_own_edge_targets(delivery_graph, stored):
+    hcg, life, event, create = delivery_graph
+    mill = ControlledMilvus()
+    if stored:
+        previous = create("night two")
+        mill.rows["Entity"][previous] = [0.0]
+    proposal = proposal_for(event)
+    proposal["document_embedding"] = None
+    nights = {
+        "night one": -3.0,
+        "night two": 0.0,
+        "night three": 0.3814**0.5,
+        "night four": 3.0,
+    }
+    proposal["proposed_nodes"] = [
+        {"name": name, "embedding": [value]}
+        for name, value in {"bell": 7.0, **nights}.items()
+    ]
+    proposal["proposed_edges"] = [
+        {
+            "source_name": "bell",
+            "target_name": name,
+            "relation": "SILENT_AT" if index % 2 else "RINGS_AT",
+        }
+        for index, name in enumerate(nights)
+    ]
+    proposal["proposed_edges"].append(
+        {"source_name": "bell", "target_name": "night thirty", "relation": "RINGS_AT"}
+    )
+    store = Neo4jProposalProcessingStore(hcg.driver, life)
+    processor = ProposalProcessor(hcg, mill, processing_store=store)
+
+    def recognize(names, candidates):
+        assert names == ["bell", *nights]
+        assert not mill.writes
+        assert not hcg.find_nodes_by_names(["bell", "night three"])
+        if stored:
+            assert candidates[3][0]["uuid"] == previous
+        return {"status": "miss"}
+
+    result = processor.process(proposal, processing_id=event, recognition=recognize)
+    mentions = {m["name"]: m["node_uuid"] for m in result["resolved_mentions"]}
+    assert len(set(mentions.values())) == 5
+    assert len(result["stored_edge_ids"]) == 4
+    if stored:
+        assert mentions["night two"] == previous
+    for edge_id, expected in zip(
+        result["stored_edge_ids"], proposal["proposed_edges"][:4], strict=True
+    ):
+        edge = hcg.get_edge(edge_id)
+        assert edge["source"] == mentions["bell"]
+        assert edge["target"] == mentions[expected["target_name"]]
+        assert edge["relation"] == expected["relation"]
+    steps = store.begin(event, proposal).steps
+    assert steps["node:3"]["inspection"]["recognition"] == "possible_alias"
+    assert steps["node:3"]["inspection"]["distance"] == pytest.approx(0.3814)
+    assert steps["edge:4"]["action"] == "unresolved"
 
 
 def test_resume_partial_graph_and_vector_effects_without_reresolving(delivery_graph):
@@ -204,12 +264,16 @@ def test_resume_partial_graph_and_vector_effects_without_reresolving(delivery_gr
     successor = ProposalProcessor(
         hcg, milvus, processing_store=Neo4jProposalProcessingStore(hcg.driver, life)
     )
-    completed = successor.process(proposal, processing_id=event)
+    completed = successor.process(
+        proposal,
+        processing_id=event,
+        recognition=lambda *_: pytest.fail("read memory again after partial writes"),
+    )
     assert completed["stored_node_ids"] == [first, second]
     assert completed["stored_edge_ids"] == [edge]
     assert completed["resolved_mentions"] == [
         {"index": 0, "name": event + " A", "node_uuid": first},
-        {"index": 1, "name": event + " A repeat", "node_uuid": first},
+        {"index": 1, "name": event + " A", "node_uuid": first},
         {"index": 2, "name": event + " B", "node_uuid": second},
     ]
     assert (

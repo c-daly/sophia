@@ -139,10 +139,8 @@ class TestEmbeddingPersistenceE2E:
         """
         before = _count_rows(milvus_sync, "Entity")
 
-        # Two DISTINCT entities. Identity is embedding-based (#148), so two nodes
-        # sharing one vector now correctly dedup to a single node. Give each a
-        # distinct vector that still classifies as Entity (only the entity centroid
-        # is seeded) but sits well beyond ENTITY_MATCH_THRESHOLD, so both persist.
+        # Keep the two mentions outside the candidate distance so this test
+        # measures persistence independently of identity resolution.
         run = uuid_lib.uuid4().hex[:8]
         node_names = [f"PersistNodeA_{run}", f"PersistNodeB_{run}"]
         node_embeddings = [
