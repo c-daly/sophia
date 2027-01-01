@@ -25,7 +25,7 @@ from sophia.cognition.experience import (
 )
 from sophia.cognition.experience_content import content_cue, separate
 from sophia.cognition.experience_service import ExperienceCoordinator
-from sophia.cognition.reliability import Forecast, forecast
+from sophia.cognition.reliability import Forecast
 
 Facts = dict[str, Any]
 
@@ -46,8 +46,16 @@ def matches(observed: Facts, wanted: Facts) -> bool:
     )
 
 
+class FeedbackRef(BaseModel):
+    """Last matching receipt and count at judgment, detached from encoded facts."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    sequence: int = Field(ge=0)
+    count: int = Field(ge=0)
+
+
 class Shadow(BaseModel):
-    """Pre-dispatch diagnostics. Actor credit is ordinal, not a probability."""
+    """Version 1 diagnostic, still readable on historical decisions."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     version: Literal[1] = 1
@@ -63,6 +71,9 @@ class Appraisal(BaseModel):
     wanted: dict[str, JsonValue]
     choice: dict[str, JsonValue]
     reply: Reply
+    feedback_ref: FeedbackRef | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     shadow: Shadow | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="before")
@@ -126,7 +137,7 @@ class JudgmentHistory:
         self._oracle = oracle
         self._frozen = frozen
 
-    def _history(self, evidence: Facts) -> Iterable[Feedback]:
+    def _history(self, evidence: Facts) -> Iterable[tuple[int, Feedback]]:
         cue = content_cue({"assessment": evidence}, WIDTH)[None]
         for answer in sorted(self.memory.recall(cue), key=lambda a: a.receipt.sequence):
             event = answer.experience
@@ -142,7 +153,7 @@ class JudgmentHistory:
                 continue
             if canonical_json(prior.decision.evidence()) != canonical_json(evidence):
                 continue
-            yield prior
+            yield answer.receipt.sequence, prior
 
     @staticmethod
     def _evidence(present: Facts, wanted: Facts, choice: Facts) -> Facts:
@@ -155,7 +166,7 @@ class JudgmentHistory:
     def action_value(self, present: Facts, wanted: Facts, choice: Facts) -> int:
         """Rank from followed actions without asking for a new judgment."""
         value = 0
-        for prior in self._history(self._evidence(present, wanted, choice)):
+        for _, prior in self._history(self._evidence(present, wanted, choice)):
             value = practice(value, prior.decision.reply)
         return value
 
@@ -163,17 +174,18 @@ class JudgmentHistory:
         evidence = self._evidence(present, wanted, choice)
         states = [content_cue({role: state}, WIDTH) for role, state in evidence.items()]
         history = list(self._history(evidence))
-        advice = appraise(states, (p.credit() for p in history), seed=self._critic_seed)
-        # Reuse the same ordered recall after the choice and reply are fixed.
-        # Only the three fields in evidence() participate in future queries.
-        shadow = Shadow(
-            actor_positive=advice.value > 0 if advice.value else None,
-            forecast=forecast(
-                advice.reply,
-                ((p.decision.reply, p.observed_outcome()) for p in history),
+        advice = appraise(
+            states, (p.credit() for _, p in history), seed=self._critic_seed
+        )
+        # Other decisions may be reviewed before this one. Keep the boundary
+        # of the recall actually used, without a second query or a forecast.
+        return Appraisal(
+            **evidence,
+            reply=advice.reply,
+            feedback_ref=FeedbackRef(
+                sequence=history[-1][0] if history else 0, count=len(history)
             ),
         )
-        return Appraisal(**evidence, reply=advice.reply, shadow=shadow)
 
     def review(
         self, decision: Appraisal, observed: Facts, *, execution_id: str

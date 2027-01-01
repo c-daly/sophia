@@ -38,6 +38,7 @@ from sophia.cognition.associative_enrichment import AssociationResult
 from sophia.cognition.continuing_memory import journal_metadata
 from sophia.cognition.experience import AdmissionReceipt, Experience
 from sophia.cognition.experience_service import ExperienceCoordinator
+from sophia.forecast_models import ForecastReport, ForecastReview
 from sophia.cognition.tensors import content_digest
 from sophia.cognition.experience_store import (
     CorruptExperienceStore,
@@ -406,6 +407,28 @@ class CognitiveInspector:
         self._graph_steps = graph_steps
         self._graph_step = graph_step
         self._operations = operations
+
+    def forecasts(
+        self, life_id: str, start_sequence: int, end_sequence: int | None
+    ) -> ForecastReport:
+        from sophia.cognition.reliability_report import report
+
+        reviews: list[ForecastReview] = []
+        result = report(
+            self._store,
+            life_id,
+            start_sequence=start_sequence,
+            end_sequence=end_sequence,
+            reviews=reviews,
+        )
+        return ForecastReport.model_validate(
+            {
+                "life_id": life_id,
+                "high_watermark": result["high_watermark"],
+                "pending_rows": result["pending_rows"],
+                "reviews": reviews,
+            }
+        )
 
     def timeline(
         self,

@@ -19,6 +19,7 @@ from logos_observability.cognition import (
 from neo4j.exceptions import DriverError, Neo4jError
 
 from sophia.api.auth import verify_token
+from sophia.forecast_models import ForecastReport
 
 if TYPE_CHECKING:
     from sophia.cognition.inspection import CognitiveInspector
@@ -47,6 +48,35 @@ def _life(life_id: str | None) -> str:
 def _storage_error(error: Exception) -> HTTPException:
     logger.warning("Cognitive inspection read failed (%s)", type(error).__name__)
     return HTTPException(503, "Cognitive evidence unavailable or failed validation")
+
+
+@router.get(
+    "/forecasts",
+    response_model=ForecastReport,
+    response_model_exclude_none=True,
+    operation_id="getCognitiveForecasts",
+)
+def forecasts(
+    request: Request,
+    life_id: str | None = Query(None, min_length=1),
+    start_sequence: int = Query(1, ge=1),
+    end_sequence: int | None = Query(None, ge=1),
+) -> ForecastReport:
+    """Run a report on demand. Retain earlier context for the selected interval."""
+    from sophia.cognition.experience_store import ExperienceStoreError
+    from sophia.cognition.reliability_report import ReportRangeError, UnknownLife
+
+    inspector = _inspector(request)
+    try:
+        return inspector.forecasts(_life(life_id), start_sequence, end_sequence)
+    except UnknownLife as error:
+        raise HTTPException(404, "Unknown memory life") from error
+    except ReportRangeError as error:
+        raise HTTPException(
+            422, "Choose an ordered range with at most 5000 reviews"
+        ) from error
+    except (ValueError, DriverError, Neo4jError, ExperienceStoreError) as error:
+        raise _storage_error(error) from error
 
 
 @router.get(

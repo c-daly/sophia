@@ -1,4 +1,4 @@
-"""The offline report must use the original forecast and verified feedback."""
+"""Use only feedback available at judgment, including across journal pages."""
 
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -13,9 +13,9 @@ from sophia.cognition.experience_store import (
     JournalReadRecord,
     Neo4jExperienceStore,
 )
-from sophia.cognition.goal_evaluation import Appraisal, Feedback, Shadow
+from sophia.cognition.goal_evaluation import Appraisal, Feedback, FeedbackRef, Shadow
 from sophia.cognition.reliability import forecast
-from sophia.cognition.reliability_report import Scores, report
+from sophia.cognition.reliability_report import Replay, Scores, _review, report
 from tests.unit.cognition.test_goal_recall import life  # noqa: F401
 
 pytestmark = pytest.mark.unit
@@ -29,16 +29,30 @@ def test_scoring_uses_paired_denominators_and_counts_missing_outcomes():
         reply=1,
     )
     scores = Scores()
-    scores.add(Feedback(decision=decision, observed={"ok": True}))
-    scores.add(Feedback(decision=decision, observed={"ok": True}, teacher="oracle"))
+    replay = Replay()
+
+    def record(review):
+        sequence = scores.reviewed + 1
+        scores.add(
+            _review(
+                sequence,
+                datetime.now(timezone.utc),
+                review,
+                replay.add(sequence, review),
+            )
+        )
+
+    record(Feedback(decision=decision, observed={"ok": True}))
+    record(Feedback(decision=decision, observed={"ok": True}, teacher="oracle"))
     decision.shadow = Shadow(actor_positive=None, forecast=forecast(1, []))
-    scores.add(Feedback(decision=decision, observed={"ok": True}))
+    record(Feedback(decision=decision, observed={"ok": True}))
     decision.shadow = Shadow(
         actor_positive=False, forecast=forecast(1, [(1, True)] * 4 + [(1, False)] * 2)
     )
-    scores.add(Feedback(decision=decision, observed={"unknown": False}))
-    scores.add(Feedback(decision=decision, observed={"ok": False}))
-    scores.add(Feedback(decision=decision, observed={"ok": True}))
+    record(Feedback(decision=decision, observed={"unknown": False}))
+    record(Feedback(decision=decision, observed={"ok": False}))
+    record(Feedback(decision=decision, observed={"ok": True}))
+    assert scores.recorded == 4 and scores.replayed == 0
     assert scores.reviewed == 6
     assert (
         scores.oracle
@@ -52,6 +66,47 @@ def test_scoring_uses_paired_denominators_and_counts_missing_outcomes():
         assert other.paired == 2
         assert other.shadow_only_correct == other.other_only_correct == 1
     assert scores.actor_sign.both_correct == scores.actor_sign.both_wrong == 1
+
+
+def test_delayed_review_uses_only_the_prefix_available_to_the_actor():
+    replay = Replay()
+    context = dict(present={"a": 0}, wanted={"ok": True}, choice={"do": "x"})
+
+    def review(reply, outcome, sequence, count):
+        decision = Appraisal(
+            **context,
+            reply=reply,
+            feedback_ref=FeedbackRef(sequence=sequence, count=count),
+        )
+        return Feedback(decision=decision, observed={"ok": outcome})
+
+    replay.add(3, review(1, True, 0, 0))
+    delayed = review(1, False, 3, 1)
+    replay.add(5, review(1, False, 3, 1))
+    replay.add(8, review(-10, False, 5, 2))
+    estimate = replay.add(9, delayed)
+    assert estimate.actor_positive is True
+    assert estimate.forecast == forecast(1, [(1, True)])
+    latest = replay.add(12, review(1, True, 9, 4))
+    assert latest.actor_positive is False
+    assert latest.forecast == forecast(
+        1, [(1, True), (1, False), (-10, False), (1, False)]
+    )
+
+
+@pytest.mark.parametrize("sequence,count", [(0, 1), (1, 0), (2, 1), (3, 2), (6, 1)])
+def test_missing_or_inconsistent_history_is_counted_without_guessing(sequence, count):
+    replay, scores = Replay(), Scores()
+    decision = Appraisal(
+        present={"a": 0}, wanted={"ok": True}, choice={"do": "x"}, reply=1
+    )
+    replay.add(1, Feedback(decision=decision, observed={"ok": True}))
+    decision.feedback_ref = FeedbackRef(sequence=sequence, count=count)
+    row = Feedback(decision=decision, observed={"ok": True})
+    scores.add(_review(6, datetime.now(timezone.utc), row, replay.add(6, row)))
+    assert scores.history_mismatch == 1
+    assert scores.without_shadow == scores.replayed == scores.recorded == 0
+    assert scores.abstained == scores.correct == scores.wrong == 0
 
 
 def test_report_reads_completed_pages_without_pursuing_a_new_goal(life):  # noqa: F811
@@ -77,6 +132,7 @@ def test_report_reads_completed_pages_without_pursuing_a_new_goal(life):  # noqa
     assert "private" not in str(summary)
     assert summary["pending_rows"] == 1
     assert summary["actions"]["reviewed"] == 2
+    assert summary["actions"]["replayed"] == 2
     assert summary["actions"]["correct"] == 1
     assert summary["actions"]["abstained"] == 1
     assert summary["actions"]["critic"]["both_correct"] == 1
