@@ -481,8 +481,12 @@ class Neo4jExperienceStore:
 
     @staticmethod
     def _lock_life(
-        tx: ManagedTransaction, life_id: str, *, create: bool = False
-    ) -> dict[str, Any] | None:
+        tx: ManagedTransaction,
+        life_id: str,
+        *,
+        create: bool = False,
+        renew_ms: int | None = None,
+    ) -> tuple[dict[str, Any] | None, int]:
         match = (
             "MERGE (l:SophiaMemoryLife {life_id:$life_id}) "
             "ON CREATE SET l.admitted_sequence=0, l.completed_sequence=0, l.fence=0, l.lock=0 "
@@ -491,18 +495,21 @@ class Neo4jExperienceStore:
         )
         # The dependent property update acquires a Neo4j node write lock before
         # reading ownership. It remains held until this managed transaction ends.
-        record = tx.run(
-            match + "SET l.lock=coalesce(l.lock,0)+1 RETURN properties(l) AS state",
-            life_id=life_id,
-        ).single()
-        return cast(dict[str, Any], record["state"]) if record is not None else None
-
-    @staticmethod
-    def _now(tx: ManagedTransaction) -> int:
-        record = tx.run("RETURN datetime.realtime().epochMillis AS now").single(
-            strict=True
+        # Sample the database clock after the lock, including any wait for it.
+        # For a standalone renewal, keep the PREVIOUS lease in the snapshot.
+        # A failed ownership or watermark check rolls back both updates.
+        statement = (
+            match + "SET l.lock=coalesce(l.lock,0)+1 "
+            "WITH l, properties(l) AS state, datetime.realtime().epochMillis AS now "
         )
-        return cast(int, record["now"])
+        if renew_ms is not None:
+            statement += "SET l.lease_until=now+$renew_ms "
+        record = tx.run(
+            statement + "RETURN state, now", life_id=life_id, renew_ms=renew_ms
+        ).single()
+        if record is None:
+            return None, 0
+        return record["state"], record["now"]
 
     @staticmethod
     def _watermarks(state: Mapping[str, Any]) -> tuple[int, int]:
@@ -518,9 +525,10 @@ class Neo4jExperienceStore:
 
     def _renew_locked(self, tx: ManagedTransaction, life_id: str) -> None:
         tx.run(
-            "MATCH (l:SophiaMemoryLife {life_id:$life_id}) SET l.lease_until=$until",
+            "MATCH (l:SophiaMemoryLife {life_id:$life_id}) "
+            "SET l.lease_until=datetime.realtime().epochMillis+$duration",
             life_id=life_id,
-            until=self._now(tx) + self.lease_seconds * 1000,
+            duration=self.lease_seconds * 1000,
         ).consume()
 
     def claim(self, life_id: str, writer_id: str) -> None:
@@ -529,11 +537,10 @@ class Neo4jExperienceStore:
         self._schema()
 
         def run(tx: ManagedTransaction) -> int:
-            state = self._lock_life(tx, life_id, create=True)
+            state, now = self._lock_life(tx, life_id, create=True)
             if state is None:
                 raise CorruptExperienceStore("life creation failed")
             self._watermarks(state)
-            now = self._now(tx)
             owner = state.get("writer_id")
             expires = state.get("lease_until", 0)
             if (
@@ -568,30 +575,48 @@ class Neo4jExperienceStore:
         with self._driver.session(database=self._database) as session:
             self._claims[(life_id, writer_id)] = session.execute_write(run)
 
+    def _claimed_fence(self, life_id: str, writer_id: str) -> int:
+        # Pin the generation across all retries of a managed transaction.
+        _validate_id(life_id, "life ID")
+        _validate_id(writer_id, "writer ID")
+        fence = self._claims.get((life_id, writer_id))
+        if fence is None:
+            raise OwnershipError(f"writer has no claim on life {life_id!r}")
+        return fence
+
+    def _checked_owner(
+        self,
+        tx: ManagedTransaction,
+        life_id: str,
+        writer_id: str,
+        fence: int,
+        *,
+        renew: bool = False,
+    ) -> dict[str, Any]:
+        state, now = self._lock_life(
+            tx, life_id, renew_ms=self.lease_seconds * 1000 if renew else None
+        )
+        if (
+            state is None
+            or state.get("writer_id") != writer_id
+            or state.get("fence") != fence
+            or type(state.get("lease_until")) is not int
+            or state["lease_until"] <= now
+        ):
+            raise OwnershipError(f"writer no longer owns life {life_id!r}")
+        self._watermarks(state)
+        return state
+
     def _owned(
         self,
         life_id: str,
         writer_id: str,
         operation: Callable[[ManagedTransaction, dict[str, Any]], _T],
     ) -> _T:
-        _validate_id(life_id, "life ID")
-        _validate_id(writer_id, "writer ID")
-        fence = self._claims.get((life_id, writer_id))
-        if fence is None:
-            raise OwnershipError(f"writer has no claim on life {life_id!r}")
+        fence = self._claimed_fence(life_id, writer_id)
 
         def run(tx: ManagedTransaction) -> _T:
-            state = self._lock_life(tx, life_id)
-            now = self._now(tx)
-            if (
-                state is None
-                or state.get("writer_id") != writer_id
-                or state.get("fence") != fence
-                or type(state.get("lease_until")) is not int
-                or state["lease_until"] <= now
-            ):
-                raise OwnershipError(f"writer no longer owns life {life_id!r}")
-            self._watermarks(state)
+            state = self._checked_owner(tx, life_id, writer_id, fence)
             result = operation(tx, state)
             self._renew_locked(tx, life_id)
             return result
@@ -603,7 +628,11 @@ class Neo4jExperienceStore:
             return session.execute_write(run)
 
     def renew(self, life_id: str, writer_id: str) -> None:
-        self._owned(life_id, writer_id, lambda _tx, _state: None)
+        fence = self._claimed_fence(life_id, writer_id)
+        with self._driver.session(database=self._database) as session:
+            session.execute_write(
+                self._checked_owner, life_id, writer_id, fence, renew=True
+            )
 
     def run_owned(
         self,
@@ -623,7 +652,7 @@ class Neo4jExperienceStore:
             return
 
         def run(tx: ManagedTransaction) -> None:
-            state = self._lock_life(tx, life_id)
+            state, _ = self._lock_life(tx, life_id)
             if (
                 state is None
                 or state.get("writer_id") != writer_id

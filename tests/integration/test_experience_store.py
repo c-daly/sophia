@@ -697,6 +697,35 @@ def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated
         memory.close()
 
 
+@pytest.mark.parametrize(
+    ("damage", "failure"),
+    [
+        ({"lease_until": 1}, OwnershipError),
+        ({"lease_until": "invalid"}, OwnershipError),
+        ({"completed_sequence": 1}, CorruptExperienceStore),
+    ],
+)
+def test_failed_renewal_preserves_previous_lease_and_lock(
+    isolated_life, damage, failure
+):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "writer")
+    with driver.session(database="neo4j") as session:
+        query = "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+        before = session.run(
+            query + "SET l += $damage RETURN properties(l) AS state",
+            life=life,
+            damage=damage,
+        ).single(strict=True)["state"]
+        with pytest.raises(failure):
+            store.renew(life, "writer")
+        after = session.run(query + "RETURN properties(l) AS state", life=life).single(
+            strict=True
+        )["state"]
+        assert after == before
+
+
 def test_one_writer_and_database_clock_fencing(isolated_life):
     driver, life = isolated_life
     store = Neo4jExperienceStore(driver, lease_seconds=10)
@@ -772,6 +801,8 @@ def test_expired_generation_cannot_write_after_same_writer_token_reclaimed(
         sleep(0.1)
     successor = Neo4jExperienceStore(driver)
     successor.claim(life, "same-token")
+    with pytest.raises(OwnershipError):
+        old.renew(life, "same-token")
     with pytest.raises(OwnershipError):
         old.append(life, "same-token", "stale-event", b"data")
     old.release(life, "same-token")
