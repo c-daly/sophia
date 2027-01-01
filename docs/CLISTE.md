@@ -56,6 +56,59 @@ exactly that core version. Check both packages from the locked installation.
 poetry run python -c 'from importlib.metadata import version; from cliste.core.credit import Critic; assert version("cliste-core") == version("cliste-codecs") == "0.3.1"'
 ```
 
+## Contextual reliability in shadow mode
+
+Once the actor has ranked a choice and the critic has replied,
+[JudgmentHistory](../src/sophia/cognition/goal_evaluation.py) estimates
+whether the desired state will follow. It uses the same recalled feedback
+as the critic, in receipt order, for the exact starting facts, goal and
+choice. The operation adds no recall, separate journal write, conversation
+work or device request. The plan and its eventual feedback carry an
+optional `decision.shadow` snapshot. The planner continues to rank from
+ordinary actor credit. The snapshot is excluded from the assessment cue.
+
+The [estimator](../src/sophia/cognition/reliability.py) learns from the
+observed outcomes following a signal. Even repeated negative advice can
+predict success. It accepts an ordered history for one source and context.
+The first application uses the critic's reply as the signal and observed
+goal attainment as the binary outcome. Oracle feedback, missing desired
+facts and explicitly unresolved trials contribute no evidence. Complete
+historical observations can contribute even if they predate the snapshot.
+
+Version 1 weights the latest resolved matching signal by 1, the preceding
+match by 1/2, then 1/3 and so on. It adds one positive and one negative
+example for smoothing. No support or a tie means abstention. This is an
+initial estimate, with calibration still to be measured. The recorded counts
+allow comparison with simple frequencies in the whole context and among
+matching signals. Only the sign of actor credit is kept as a diagnostic.
+Zero is uncommitted. That sign cannot reconstruct the actor's ranking.
+
+### Read the results
+
+With the same Neo4j configuration as Sophia, run the following from this
+repository. Supply the relevant memory life and database if they differ
+from these defaults.
+
+```bash
+poetry run python -m sophia.cognition.reliability_report --life-id sophia --database neo4j
+```
+
+The report uses bounded, read-only journal pages through a fixed upper
+sequence. It prints aggregates for actions and pursued prerequisites
+separately. Reviews split into oracle, missing snapshot, unresolved,
+abstained, correct and wrong, in that order. Pending rows have no completed
+receipt and are counted separately. Each comparison includes only joint
+predictions. Compare `shadow_only_correct` with `other_only_correct`
+alongside `paired` and the two agreement counts. No forecast is reconstructed
+from later outcomes.
+
+Only followed choices can produce these observations. Rejected options
+have no measured outcome. Use a separate test life for simulated traffic.
+The initial integration covers goal recall and its execution feedback.
+Other sources still need a definition of the signal, context and later
+evidence resolving each prediction. [Sophia #282](https://github.com/c-daly/sophia/issues/282)
+tracks the evidence review before any decision policy changes.
+
 ## Container installation
 
 The GPU-capable ML deployment has its own dependency lock in `deployment/ml`.

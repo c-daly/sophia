@@ -268,6 +268,8 @@ def test_previous_scores_are_ignored_on_read_and_omitted_on_write(life):
     teach(life, "off", "press", "lit")
     first = ask(life).steps[0]
     legacy = first.model_dump(mode="json")
+    # Historical plans predate the independent shadow forecast.
+    legacy["action"].pop("shadow")
     legacy["action"].update(value=4836, balance=22)
     life.observe(first.effect, decision=legacy, source="sensor", execution_id="run")
     assert ask(life).utility == first.action.reply
@@ -277,7 +279,7 @@ def test_previous_scores_are_ignored_on_read_and_omitted_on_write(life):
         if (event := EncodedExperience.from_bytes(entry.payload).experience).role
         == "action_feedback"
     ]
-    assert feedback == [first.action.model_dump(mode="json")]
+    assert feedback == [first.action.model_dump(mode="json", exclude={"shadow"})]
     assert set(feedback[0]) == {"present", "wanted", "choice", "reply"}
 
 

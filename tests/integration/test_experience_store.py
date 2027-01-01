@@ -36,6 +36,34 @@ from sophia.cognition.experience_store import (
 pytestmark = pytest.mark.integration
 
 
+def test_reliability_report_reads_frozen_forecasts_across_restart(isolated_life):
+    from sophia.cognition.experience_service import ExperienceCoordinator
+    from sophia.cognition.goal_evaluation import JudgmentHistory
+    from sophia.cognition.reliability_report import report
+
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    context = ({"before": True}, {"on": True}, {"action": "switch"})
+    for index in range(2):
+        owner = ContinuingMemory(store, life)
+        try:
+            observer = JudgmentHistory(
+                ExperienceCoordinator(owner, ExperienceEncoder(), ExperienceDecoder())
+            )
+            decision = observer.judge(*context)
+            assert decision.shadow.forecast.support == index
+            # Hold the first reply stable, then test the forecast on a reversal.
+            result = decision.reply == 1 if index == 0 else decision.reply != 1
+            observer.review(decision, {"on": result}, execution_id=str(index))
+            during = report(store, life)
+            assert during["high_watermark"] == index + 1
+            assert during["actions"]["abstained"] == 1
+            assert during["actions"]["wrong"] == index
+        finally:
+            owner.close()
+        assert report(store, life) == during
+
+
 def test_graph_correction_is_recalled_after_restart(isolated_life):
     from sophia.api.app import _build_maintenance_handlers
     from sophia.cognition.experience_content import text_cues

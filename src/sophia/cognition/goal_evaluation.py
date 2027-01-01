@@ -8,7 +8,14 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from cliste.core.credit import Grade, Reply, appraise, grade, practice
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    ValidationError,
+    model_validator,
+)
 
 from sophia.cognition.experience import (
     WIDTH,
@@ -18,6 +25,7 @@ from sophia.cognition.experience import (
 )
 from sophia.cognition.experience_content import content_cue, separate
 from sophia.cognition.experience_service import ExperienceCoordinator
+from sophia.cognition.reliability import Forecast, forecast
 
 Facts = dict[str, Any]
 
@@ -38,6 +46,15 @@ def matches(observed: Facts, wanted: Facts) -> bool:
     )
 
 
+class Shadow(BaseModel):
+    """Pre-dispatch diagnostics. Actor credit is ordinal, not a probability."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    version: Literal[1] = 1
+    actor_positive: bool | None
+    forecast: Forecast
+
+
 class Appraisal(BaseModel):
     """The judgment is committed before dispatch, without access to the outcome."""
 
@@ -46,6 +63,7 @@ class Appraisal(BaseModel):
     wanted: dict[str, JsonValue]
     choice: dict[str, JsonValue]
     reply: Reply
+    shadow: Shadow | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="before")
     @classmethod
@@ -65,6 +83,24 @@ class Feedback(BaseModel):
     observed: dict[str, JsonValue]
     teacher: Literal["observation", "oracle"] = "observation"
     reward: Grade | None = None
+
+    def observed_outcome(self) -> bool | None:
+        """Only a complete observation can resolve the shadow's proposition."""
+        if self.teacher != "observation" or (
+            self.reward is None and "reward" in self.model_fields_set
+        ):
+            return None
+        wanted = self.decision.wanted
+        if not wanted or not self.observed.keys() >= wanted.keys():
+            return None
+        return matches(self.observed, wanted)
+
+    def credit(self) -> tuple[Reply, Grade | None]:
+        """Keep the existing critic's interpretation of historical receipts."""
+        reply = self.decision.reply
+        if "reward" not in self.model_fields_set:
+            return reply, grade(reply, matches(self.observed, self.decision.wanted))
+        return reply, self.reward
 
 
 # An independent teacher can inspect the completed trial. No future result or
@@ -90,7 +126,7 @@ class JudgmentHistory:
         self._oracle = oracle
         self._frozen = frozen
 
-    def _history(self, evidence: Facts) -> Iterable[tuple[Reply, Grade | None]]:
+    def _history(self, evidence: Facts) -> Iterable[Feedback]:
         cue = content_cue({"assessment": evidence}, WIDTH)[None]
         for answer in sorted(self.memory.recall(cue), key=lambda a: a.receipt.sequence):
             event = answer.experience
@@ -106,13 +142,7 @@ class JudgmentHistory:
                 continue
             if canonical_json(prior.decision.evidence()) != canonical_json(evidence):
                 continue
-            reward = prior.reward
-            if "reward" not in prior.model_fields_set:
-                # Earlier receipts retained only the committed reply and outcome.
-                reward = grade(
-                    prior.decision.reply, matches(prior.observed, prior.decision.wanted)
-                )
-            yield prior.decision.reply, reward
+            yield prior
 
     @staticmethod
     def _evidence(present: Facts, wanted: Facts, choice: Facts) -> Facts:
@@ -125,15 +155,25 @@ class JudgmentHistory:
     def action_value(self, present: Facts, wanted: Facts, choice: Facts) -> int:
         """Rank from followed actions without asking for a new judgment."""
         value = 0
-        for reply, _ in self._history(self._evidence(present, wanted, choice)):
-            value = practice(value, reply)
+        for prior in self._history(self._evidence(present, wanted, choice)):
+            value = practice(value, prior.decision.reply)
         return value
 
     def judge(self, present: Facts, wanted: Facts, choice: Facts) -> Appraisal:
         evidence = self._evidence(present, wanted, choice)
         states = [content_cue({role: state}, WIDTH) for role, state in evidence.items()]
-        advice = appraise(states, self._history(evidence), seed=self._critic_seed)
-        return Appraisal(**evidence, reply=advice.reply)
+        history = list(self._history(evidence))
+        advice = appraise(states, (p.credit() for p in history), seed=self._critic_seed)
+        # Reuse the same ordered recall after the choice and reply are fixed.
+        # Only the three fields in evidence() participate in future queries.
+        shadow = Shadow(
+            actor_positive=advice.value > 0 if advice.value else None,
+            forecast=forecast(
+                advice.reply,
+                ((p.decision.reply, p.observed_outcome()) for p in history),
+            ),
+        )
+        return Appraisal(**evidence, reply=advice.reply, shadow=shadow)
 
     def review(
         self, decision: Appraisal, observed: Facts, *, execution_id: str

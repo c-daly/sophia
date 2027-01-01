@@ -167,6 +167,20 @@ def _receipt(life_id: str, entry: JournalReadRecord) -> AdmissionReceipt | None:
     return receipt
 
 
+def committed_experience(life_id: str, entry: JournalReadRecord) -> Experience:
+    """Read a completed journal payload without opening the live memory owner."""
+    event = _experience(life_id, entry)
+    receipt = _receipt(life_id, entry)
+    if event is None or receipt is None:
+        raise CorruptExperienceStore("expected a completed experience and receipt")
+    if (
+        receipt.source_digest is not None
+        and receipt.source_digest != event.source_digest()
+    ):
+        raise CorruptExperienceStore("journal content disagrees with receipt")
+    return event
+
+
 def _receipt_detail(
     receipt: AdmissionReceipt | None, metadata: dict[str, object]
 ) -> ReceiptDetail:
