@@ -250,6 +250,35 @@ def test_a_stale_vector_does_not_hide_a_live_type_with_the_same_embedding():
     hcg.add_node.assert_not_called()
 
 
+def test_claim_requires_two_explicit_and_unambiguous_mentions():
+    hcg = MagicMock()
+    processor = ProposalProcessor(hcg, MagicMock())
+    reports = [({"source_name": "A", "target_name": "B"}, "edge", True)]
+    one = {"name": "A", "node_uuid": "a"}
+    two = {"name": "B", "node_uuid": "b"}
+    for mentions in ([one], [one, two, {"name": "B", "node_uuid": "other"}]):
+        assert processor._apply_reports("conversation", mentions, [], reports) == {}
+    hcg.apply_reports.assert_not_called()
+
+
+def test_reply_context_carries_the_estimate_without_bookkeeping():
+    context = ProposalProcessor._context_entry(
+        {
+            "properties": {
+                "tags": ["custom"],
+                "confidence": 0.4,
+                "extraction_confidence": 0.95,
+                "confidence_alpha": 1.0,
+                "confidence_beta": 1.5,
+                "confidence_source_for": "private",
+                "__sophia_confidence_reports": "{}",
+            }
+        },
+        {"uuid": "a", "score": 0.9},
+    )
+    assert context["properties"] == {"tags": ["custom"], "confidence": 0.4}
+
+
 def test_reliable_identity_requires_durable_store():
     with pytest.raises(ProposalProcessingError, match="durable store"):
         ProposalProcessor(MagicMock(), MagicMock()).process({}, processing_id="p")

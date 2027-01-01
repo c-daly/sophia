@@ -29,6 +29,35 @@ def _make_job(job_type: str = "consolidation", **kwargs) -> MaintenanceJob:
     return MaintenanceJob(**defaults)
 
 
+@pytest.mark.asyncio
+async def test_confidence_repair_runs_on_next_period_and_cannot_block_other_jobs():
+    client = MagicMock()
+    client.get_all_type_definitions.return_value = []
+    client.repair_confidence.side_effect = RuntimeError("repair unavailable")
+    scheduler = MaintenanceScheduler(
+        queue=MagicMock(spec=MaintenanceQueue),
+        event_bus=MagicMock(),
+        config=MaintenanceConfig(periodic_interval_seconds=37),
+        handlers={"type_emergence": MagicMock()},
+        hcg_client=client,
+    )
+    scheduler._running = True
+
+    async def advance(seconds):
+        assert seconds == 37
+        # The API already requested a startup pass. The first scheduler scan
+        # should therefore do only its other work.
+        if client.get_all_type_definitions.call_count == 1:
+            client.repair_confidence.assert_not_called()
+        else:
+            scheduler._running = False
+
+    with patch("sophia.maintenance.scheduler.asyncio.sleep", advance):
+        await scheduler._periodic_loop()
+    client.repair_confidence.assert_called_once_with()
+    assert client.get_all_type_definitions.call_count == 2
+
+
 class TestMaintenanceSchedulerInit:
     """Tests for scheduler initialization and subscription setup."""
 

@@ -507,13 +507,13 @@ def test_add_node_with_provenance(
 
     assert props["source"] == "planner"
     assert props["derivation"] == "imagined"
-    assert props["confidence"] == 0.85
+    assert params["defaults"]["confidence"] == 0.85
     # Lists with primitive items stay as lists; dicts get JSON-serialized
     assert props["tags"] == ["simulation", "test"]
     # Dicts are serialized as JSON strings with __LOGOS_JSON__ prefix
     assert "__LOGOS_JSON__:" in props["links"]
     assert "plan_123" in props["links"]
-    assert "created" in props
+    assert "created" in params["defaults"]
     assert "updated" in props
 
 
@@ -536,12 +536,13 @@ def test_add_node_default_provenance(
 
     assert props["source"] == "unknown"
     assert props["derivation"] == "observed"
-    # confidence is not included when None (not present in properties)
+    assert params["defaults"]["confidence"] == 0.5
     assert "confidence" not in props
+    assert "tags" not in props
     # Empty lists stay as lists; empty dicts get JSON-serialized
-    assert props["tags"] == []
-    assert props["links"] == "__LOGOS_JSON__:{}"
-    assert "created" in props
+    assert params["defaults"]["tags"] == []
+    assert params["defaults"]["links"] == "__LOGOS_JSON__:{}"
+    assert "created" in params["defaults"]
     assert "updated" in props
 
 
@@ -562,8 +563,9 @@ def test_update_node_updates_timestamp(
 
     # Verify the updated timestamp is in the properties being set
     assert "updated" in params["properties"]
-    # Verify confidence is in properties
-    assert params["properties"]["confidence"] == 0.95
+    # Never overwrite an accumulated posterior by merging arbitrary properties.
+    assert "confidence" not in params["properties"]
+    assert params["estimate"] == 0.95
 
 
 def test_update_node_raises_on_missing_node(

@@ -17,7 +17,10 @@ from threading import RLock
 from typing import Any, Literal, Tuple, cast
 from uuid import uuid4
 
+from logos_events.language import user_observation_id, user_proposal_id
 from neo4j import ManagedTransaction
+
+from sophia.hcg_client.confidence import FIELDS, QUALIFIERS, probability
 
 from sophia.hcg_client.embeddings import CONTENT_COLLECTION
 from sophia.ingestion.proposal_processing_store import (
@@ -152,9 +155,16 @@ _RESERVED_EDGE_KEYS = (
             "bidirectional",
             "created_at",
             "updated_at",
+            "confidence_source_for",
+            "extraction_confidence",
+            "placed_by",
+            "derivation",
+            "source_service",
+            "raw_text",
         }
     )
     | _BINDING_PROPERTIES
+    | FIELDS
 )
 
 # #217: specific typing (instance -> type IS_A) is NOT created at ingest. The
@@ -163,6 +173,11 @@ _RESERVED_EDGE_KEYS = (
 # would mint a positional type at ingest (bypassing emergence) and leave the node
 # with two upward IS_A edges. Such edges are dropped; non-IS_A relations are kept.
 _DEFERRED_TYPING_RELATION = "IS_A"
+_PRIVATE_CONTEXT_FIELDS = (FIELDS - {"confidence"}) | {
+    "reply_state",
+    "confidence_source_for",
+    "extraction_confidence",
+}
 
 
 def _realm_for(ontology_type: object) -> str:
@@ -253,8 +268,9 @@ def _step(
 
 
 def _claim_provenance(proposal: dict) -> tuple[str, dict]:
-    delivery = (proposal.get("metadata") or {}).get("experience_delivery") or {}
-    role = delivery.get("role")
+    metadata = proposal.get("metadata") or {}
+    delivery = metadata.get("experience_delivery") or {}
+    role = delivery.get("role", metadata.get("extraction_source", metadata.get("role")))
     generated = isinstance(role, str) and role.lower() in {
         "assistant",
         "reply",
@@ -277,6 +293,55 @@ def _claim_provenance(proposal: dict) -> tuple[str, dict]:
         if delivery.get(key) is not None
     }
     return ("imagined" if generated else "observed"), provenance
+
+
+def _claim_properties(record: dict) -> dict:
+    """Keep arbitrary material separate from Sophia's identity and evidence."""
+    return {
+        k: v
+        for k, v in (record.get("properties") or {}).items()
+        if k not in _RESERVED_EDGE_KEYS
+        and k != "name"
+        and not k.startswith(("proposal_processing_", "experience_", "__sophia_"))
+    }
+
+
+def _report_origin(proposal: dict, attempt: _ProcessingAttempt | None) -> str | None:
+    """Only a canonical user proposal can spend its observation's single vote."""
+    if attempt is None or proposal.get("source_service") != "hermes":
+        return None
+    metadata = proposal.get("metadata") or {}
+    delivery = metadata.get("experience_delivery") or {}
+    conversation, request = delivery.get("conversation_id"), delivery.get("request_id")
+    if (
+        "language_intent" in metadata
+        or delivery.get("role") != "user"
+        or delivery.get("kind") != "proposal"
+        or not isinstance(conversation, str)
+        or not conversation
+        or not isinstance(request, str)
+        or not request
+        or proposal.get("correlation_id") != request
+        or delivery.get("event_id") != attempt.processing_id
+        or proposal.get("proposal_id") != attempt.processing_id
+        or attempt.processing_id != user_proposal_id(conversation, request)
+        or delivery.get("related_event_ids")
+        != [user_observation_id(conversation, request)]
+    ):
+        return None
+    return conversation
+
+
+def _reported_claim(edge: dict) -> bool | None:
+    """A denial concerns the same directed claim. Qualifiers need more context."""
+    props = edge.get("properties") or {}
+    if QUALIFIERS.intersection(props):
+        return None
+    if props.get("assertion") == "affirmed":
+        return True
+    if props.get("assertion") == "denied":
+        return False
+    return None
 
 
 class ProposalProcessor:
@@ -559,7 +624,7 @@ class ProposalProcessor:
             "properties": {
                 key: value
                 for key, value in (node.get("properties") or {}).items()
-                if key != "reply_state"
+                if key not in _PRIVATE_CONTEXT_FIELDS
             },
             "score": match["score"],
         }
@@ -766,22 +831,15 @@ class ProposalProcessor:
     ) -> dict:
         node_props = {
             "raw_text": proposal.get("raw_text", ""),
-            **(proposed.get("properties") or {}),
+            **_claim_properties(proposed),
             "hermes_type_hint": proposed.get("type"),
+            "extraction_confidence": probability(proposal.get("confidence")),
         }
-        for property_name in _BINDING_PROPERTIES:
-            node_props.pop(property_name, None)
-        derivation = "observed"
+        derivation, provenance = _claim_provenance(proposal)
+        node_props.update(provenance)
         allocated = decision["uuid"]
         extra: dict[str, Any] = {}
         if attempt is not None:
-            # HCG stores custom properties alongside structural node fields.
-            # Keep an untrusted claim from replacing the allocated identity or
-            # turning an intended content node into a reified edge.
-            for property_name in _RESERVED_EDGE_KEYS | {"name"}:
-                node_props.pop(property_name, None)
-            derivation, provenance = _claim_provenance(proposal)
-            node_props.update(provenance)
             node_props.update(attempt.marker(step))
             extra["uuid"] = allocated
             # If the graph commit landed but the receipt did not, leave its
@@ -799,7 +857,7 @@ class ProposalProcessor:
                 node_type=decision["type"],
                 source=proposal.get("source_service", "hermes"),
                 derivation=derivation,
-                confidence=proposal.get("confidence", 0.7),
+                confidence=0.5,
                 properties=node_props,
                 **extra,
             )
@@ -913,6 +971,47 @@ class ProposalProcessor:
             "uuid": edge_uuid,
         }
 
+    def _apply_reports(
+        self,
+        origin: str,
+        mentions: list[dict[str, Any]],
+        created: list[str],
+        reports: list[tuple[dict, str | None, bool]],
+    ) -> dict:
+        """Credit only unambiguous, resolved mentions in the original report."""
+        by_name: dict[str, set[str]] = {}
+        for item in mentions:
+            by_name.setdefault(item["name"], set()).add(item["node_uuid"])
+        resolved = {
+            name: next(iter(ids)) for name, ids in by_name.items() if len(ids) == 1
+        }
+        # A proposed type can corroborate a unique pre-existing membership.
+        # Placement retains exclusive ownership of the actual hierarchy.
+        children = {
+            resolved[edge["source_name"]]
+            for edge, uuid, _ in reports
+            if uuid is None and edge.get("source_name") in resolved
+        }.difference(created)
+        parents = self._hcg.get_unique_is_a_edges(sorted(children)) if children else {}
+        votes: dict[str, set[bool]] = {}
+        for edge, uuid, supports in reports:
+            source = resolved.get(edge.get("source_name", ""))
+            target = resolved.get(edge.get("target_name", ""))
+            if not source or not target:
+                continue
+            if uuid is None:
+                membership = parents.get(source)
+                if not membership or target != membership[0] or not membership[1]:
+                    continue
+                uuid = membership[1]
+            votes.setdefault(uuid, set()).add(supports)
+            # A denial contests the predicate. It can still identify both
+            # participants. Count aliases and repeated mentions only once.
+            for endpoint in (source, target):
+                votes.setdefault(endpoint, set()).add(True)
+        claims = {key: next(iter(v)) for key, v in votes.items() if len(v) == 1}
+        return self._hcg.apply_reports(claims, conversation_id=origin) if claims else {}
+
     def _write_edge(
         self,
         proposal: dict,
@@ -921,22 +1020,16 @@ class ProposalProcessor:
         attempt: _ProcessingAttempt | None,
         step: str,
     ) -> dict:
-        properties = dict(edge.get("properties") or {})
-        properties["confidence"] = edge.get("confidence", 0.5)
-        for key in _RESERVED_EDGE_KEYS:
-            properties.pop(key, None)
+        properties = _claim_properties(edge)
+        properties["extraction_confidence"] = probability(edge.get("confidence"))
+        derivation, provenance = _claim_provenance(proposal)
+        properties.update(provenance)
+        properties["derivation"] = derivation
+        properties["source_service"] = proposal.get("source_service", "hermes")
         allocated = decision["uuid"]
         extra: dict[str, Any] = {}
         if attempt is not None:
-            derivation, provenance = _claim_provenance(proposal)
-            properties.update(provenance)
-            properties.update(
-                {
-                    **attempt.marker(step),
-                    "source_service": proposal.get("source_service", "hermes"),
-                    "derivation": derivation,
-                }
-            )
+            properties.update(attempt.marker(step))
             extra["edge_uuid"] = allocated
             existing = self._hcg.get_edge(allocated)
             if existing is not None:
@@ -946,6 +1039,22 @@ class ProposalProcessor:
                     )
                 if attempt.verifies(existing, step):
                     return {"uuid": allocated}
+                # The journal records this occurrence. An echo or a query
+                # cannot replace an earlier report's provenance on the claim.
+                if (
+                    derivation == "imagined"
+                    or properties.get("assertion") == "unasserted"
+                    or (
+                        (existing.get("properties") or {}).get("assertion")
+                        in ("affirmed", "denied")
+                        and _reported_claim(edge) is None
+                    )
+                ):
+                    return {"uuid": allocated}
+        else:
+            # Without an occurrence receipt, a replay or generated reply must
+            # never replace provenance on a previously established claim.
+            extra["preserve_existing"] = True
         try:
             edge_uuid = self._hcg.add_edge(
                 source_uuid=decision["source"],
@@ -1002,6 +1111,8 @@ class ProposalProcessor:
         unresolved_names: set[str] = set()
         pending: dict[str, list[dict]] = {}
         strict = attempt is not None
+        origin = _report_origin(proposal, attempt)
+        reports: list[tuple[dict, str | None, bool]] = []
 
         with tracer.start_as_current_span(
             "proposal_processor.process",
@@ -1121,8 +1232,11 @@ class ProposalProcessor:
                         key,
                         lambda: self._resolve_edge(edge, names, strict=strict),
                     )
+                    position = _reported_claim(edge) if origin else None
                     if decision["action"] == "deferred_typing":
                         dropped_typing += 1
+                        if position is not None:
+                            reports.append((edge, None, position))
                         continue
                     if decision["action"] == "unresolved":
                         dropped_unresolved += 1
@@ -1138,6 +1252,8 @@ class ProposalProcessor:
                     if edge_uuid is None:
                         continue
                     stored_edge_ids.append(edge_uuid)
+                    if position is not None:
+                        reports.append((edge, edge_uuid, position))
                     embedding = edge.get("embedding")
                     if embedding:
                         pending.setdefault("Edge", []).append(
@@ -1189,6 +1305,15 @@ class ProposalProcessor:
                     failures=failures,
                 )
 
+            if origin and reports:
+                # The receipt and all posterior changes share one transaction.
+                self._graph_step(
+                    attempt,
+                    "confidence",
+                    lambda: self._apply_reports(
+                        origin, resolved_mentions, stored_ids, reports
+                    ),
+                )
             result = {
                 "stored_node_ids": stored_ids,
                 "stored_edge_ids": stored_edge_ids,

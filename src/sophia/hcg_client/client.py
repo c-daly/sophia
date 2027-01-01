@@ -25,6 +25,8 @@ from logos_config import get_env_value
 from logos_hcg.client import HCGClient as LogosHCGClient
 from neo4j import ManagedTransaction
 
+from sophia.hcg_client import claim_evidence
+from sophia.hcg_client.confidence import FIELDS, REPORTS, prior, probability
 from sophia.hcg_client.shacl_validator import SHACLValidator
 
 logger = logging.getLogger(__name__)
@@ -103,6 +105,19 @@ class HCGClient(LogosHCGClient):
             return list(bound[1].run(query, parameters or {}))
         return super()._execute_query(query, parameters, retry_count)
 
+    def repair_confidence(self) -> int:
+        """Reconcile old and explicitly attributed claims off the request path."""
+        return claim_evidence.reconcile(self.driver, self.database)
+
+    def apply_reports(
+        self, claims: Mapping[str, bool], *, conversation_id: str
+    ) -> dict[str, float]:
+        """Apply reports atomically with their original delivery receipt."""
+        bound = _BOUND_TRANSACTION.get()
+        if bound is None or bound[0] is not self:
+            raise RuntimeError("Confidence evidence requires a bound transaction")
+        return claim_evidence.apply_reports(bound[1], claims, conversation_id)
+
     def add_node(
         self,
         name: str,
@@ -128,7 +143,7 @@ class HCGClient(LogosHCGClient):
             properties: Additional custom properties
             source: Module/job that created this node (e.g., "planner", "jepa_runner")
             derivation: How the node was derived: "observed", "imagined", "reflected"
-            confidence: Optional certainty score 0.0-1.0
+            confidence: Finite initial estimate, preserved on subsequent merges
             tags: Free-form labels for classification
             links: Related entity IDs (e.g., {"process_ids": [...], "plan_id": "..."})
 
@@ -165,14 +180,19 @@ class HCGClient(LogosHCGClient):
             "derivation": derivation,
             "created": now,
             "updated": now,
-            "tags": tags or [],
-            "links": links or {},
+            "tags": tags if tags is not None else (properties or {}).get("tags", []),
+            "links": (
+                links if links is not None else (properties or {}).get("links", {})
+            ),
         }
-        if confidence is not None:
-            provenance["confidence"] = confidence
-
-        # Merge provenance with custom properties (provenance takes precedence)
-        merged_properties = {**(properties or {}), **provenance}
+        supplied = (
+            (properties or {}).get("confidence") if confidence is None else confidence
+        )
+        provenance["confidence"] = prior(
+            source=source, derivation=derivation, estimate=supplied
+        )
+        custom = {k: v for k, v in (properties or {}).items() if k not in FIELDS}
+        merged_properties = {**custom, **provenance}
 
         node_data = {
             "uuid": uuid,
@@ -187,14 +207,23 @@ class HCGClient(LogosHCGClient):
 
         query = """
         MERGE (n:Node {uuid: $uuid})
-        SET n.name = $name,
+        ON CREATE SET n += $defaults
+        SET n += $properties,
+            n.confidence = coalesce(n.confidence, $defaults.confidence),
+            n.name = $name,
             n.type = $type
-        SET n += $properties
         RETURN n.uuid as uuid
         """
         encoded_properties = self._encode_properties(
             cast(Mapping[str, Any], node_data["properties"])
         )
+        # Send large custom properties only once. Absent optional metadata
+        # supplies a default on creation and leaves existing information intact.
+        defaults = {k: encoded_properties.pop(k) for k in ("confidence", "created")}
+        if tags is None and "tags" not in (properties or {}):
+            defaults["tags"] = encoded_properties.pop("tags")
+        if links is None and "links" not in (properties or {}):
+            defaults["links"] = encoded_properties.pop("links")
         records = self._execute_query(
             query,
             {
@@ -202,6 +231,7 @@ class HCGClient(LogosHCGClient):
                 "name": name,
                 "type": node_type,
                 "properties": encoded_properties,
+                "defaults": defaults,
             },
         )
         return str(records[0]["uuid"]) if records else uuid
@@ -230,11 +260,20 @@ class HCGClient(LogosHCGClient):
         now = datetime.now(timezone.utc).isoformat()
 
         # Build properties to update
-        update_props = {**(properties or {}), "updated": now}
-
+        update_props = {k: v for k, v in (properties or {}).items() if k not in FIELDS}
+        update_props["updated"] = now
+        estimate = probability((properties or {}).get("confidence"))
         query = """
         MATCH (n:Node {uuid: $uuid})
         SET n += $properties
+        SET n.confidence = CASE WHEN n.confidence_alpha IS NULL
+            THEN coalesce($estimate, n.confidence, 0.5)
+            ELSE n.confidence END
+        // A legacy record repaired without an extractor estimate has a prior
+        // marker even before its first report. Keep it in sync with edits.
+        SET n.confidence_prior = CASE
+            WHEN n.confidence_prior IS NOT NULL AND n.confidence_alpha IS NULL
+            THEN n.confidence ELSE n.confidence_prior END
         RETURN n.uuid as uuid
         """
         encoded_properties = self._encode_properties(
@@ -245,6 +284,7 @@ class HCGClient(LogosHCGClient):
             {
                 "uuid": uuid,
                 "properties": encoded_properties,
+                "estimate": estimate,
             },
         )
         if not records:
@@ -299,7 +339,9 @@ class HCGClient(LogosHCGClient):
                 previous = self.get_node(state_id)
                 if previous is None:
                     raise ValueError("Current state identity is not a content node")
-                before = previous["properties"]
+                before = {
+                    k: v for k, v in previous["properties"].items() if k not in FIELDS
+                }
                 state = transform(deepcopy(before))
                 if state is None:
                     if created:
@@ -415,6 +457,8 @@ class HCGClient(LogosHCGClient):
         edge_uuid: Optional[str] = None,
         bidirectional: bool = False,
         properties: Optional[Dict[str, Any]] = None,
+        *,
+        preserve_existing: bool = False,
     ) -> str:
         """Create or update a reified edge node after SHACL validation.
 
@@ -429,6 +473,7 @@ class HCGClient(LogosHCGClient):
             edge_uuid: Unique identifier for the edge node (auto-generated if None)
             bidirectional: Whether the relationship is bidirectional
             properties: Additional properties on the edge node
+            preserve_existing: Keep the existing claim and its provenance on reuse
 
         Returns:
             The UUID of the created/updated edge node
@@ -452,33 +497,45 @@ class HCGClient(LogosHCGClient):
         now = datetime.now(timezone.utc).isoformat()
 
         props: Dict[str, Any] = {
-            "uuid": edge_id,
             "type": "edge",
             "relation": relation,
             "source": source_uuid,
             "target": target_uuid,
             "bidirectional": bidirectional,
-            "created_at": now,
             "updated_at": now,
         }
         if properties:
             encoded = self._encode_properties(cast(Mapping[str, Any], properties))
-            props.update(encoded)
+            props.update(
+                {
+                    k: v
+                    for k, v in encoded.items()
+                    if k not in FIELDS
+                    and k not in props
+                    and k not in ("uuid", "created_at")
+                }
+            )
+        estimate = prior(
+            placed_by=props.get("placed_by"),
+            estimate=(properties or {}).get("confidence"),
+        )
 
-        # Build update-only props that preserve uuid and created_at on match.
-        update_props = {
-            k: v for k, v in props.items() if k not in ("uuid", "created_at")
-        }
-        update_props["updated_at"] = now
-
-        # MERGE on composite key (source + target + relation) for idempotency.
+        # A new proposal may reach an old edge before the background scan.
+        # Separate the old extraction estimate before replacing provenance.
         query = """
         MATCH (src:Node {uuid: $source_uuid})
         MATCH (tgt:Node {uuid: $target_uuid})
         MERGE (edge:Node {source: $source_uuid, target: $target_uuid, relation: $relation})
-        ON CREATE SET edge += $props,
+        ON CREATE SET edge += $props, edge.uuid = $uuid, edge.created_at = $now,
+                      edge.confidence = $estimate,
                       edge.name = src.name + '_' + $relation + '_' + tgt.name
-        ON MATCH SET edge += $update_props
+        ON MATCH SET edge.confidence = CASE
+            WHEN NOT $preserve AND edge.source_service = 'hermes'
+                 AND edge.proposal_processing_id IS NOT NULL
+                 AND edge.extraction_confidence IS NULL AND edge.confidence_prior IS NULL
+                 AND $props.extraction_confidence IS NOT NULL THEN 0.5
+            ELSE coalesce(edge.confidence, $estimate) END,
+            edge += CASE WHEN $preserve THEN {} ELSE $props END
         MERGE (edge)-[:FROM]->(src)
         MERGE (edge)-[:TO]->(tgt)
         RETURN edge.uuid AS uuid
@@ -490,7 +547,9 @@ class HCGClient(LogosHCGClient):
                 "target_uuid": target_uuid,
                 "relation": relation,
                 "props": props,
-                "update_props": update_props,
+                "uuid": edge_id,
+                "estimate": estimate,
+                "preserve": preserve_existing,
                 "now": now,
             },
         )
@@ -1377,6 +1436,8 @@ class HCGClient(LogosHCGClient):
     def _decode_properties(self, properties: Mapping[str, Any]) -> Dict[str, Any]:
         decoded: Dict[str, Any] = {}
         for key, value in properties.items():
+            if key in (REPORTS, "confidence_source_for"):
+                continue
             decoded[key] = self._decode_value(value)
         return decoded
 

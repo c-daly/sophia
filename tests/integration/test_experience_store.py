@@ -1398,14 +1398,22 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
     order = []
     active = None
 
-    class BorrowedHCG:
+    class BorrowedHCG(api.HCGClient):
         database = "neo4j"
 
         def __init__(self, **kwargs):
             self.driver = driver
+            with driver.session(database=self.database) as session:
+                session.run("CREATE (:Node {uuid:$id})", id=life).consume()
 
         def close(self):
             with driver.session(database=self.database) as session:
+                repaired = session.run(
+                    "MATCH (n:Node {uuid:$id}) WITH n, n.confidence AS score "
+                    "DELETE n RETURN score",
+                    id=life,
+                ).single(strict=True)
+                assert repaired["score"] == 0.5
                 state = session.run(
                     "MATCH (l:SophiaMemoryLife {life_id:$life}) "
                     "MATCH (c:SophiaMemoryCheckpoint {life_id:$life,generation:l.checkpoint_generation}) "

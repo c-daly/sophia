@@ -311,16 +311,21 @@ class MaintenanceScheduler:
     async def _periodic_loop(self) -> None:
         """Periodically enqueue full scan jobs."""
         interval = self._config.periodic_interval_seconds
-        first_run = True
+        initial_scan = True
         while self._running:
-            if first_run:
-                first_run = False
-            else:
+            if not initial_scan:
                 await asyncio.sleep(interval)
                 if not self._running:
                     break
             try:
                 logger.info("Periodic maintenance scan triggered")
+                # The application already starts a pass independently of Redis.
+                if self._hcg is not None and not initial_scan:
+                    try:
+                        await asyncio.to_thread(self._hcg.repair_confidence)
+                    except Exception:
+                        logger.exception("Failed to repair missing HCG confidence")
+                initial_scan = False
                 # Periodic scans only trigger type_emergence. Relationship discovery
                 # requires per-node embeddings and is too expensive for full-graph
                 # sweeps; it runs only via post-ingestion triggers on affected nodes.

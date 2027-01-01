@@ -43,6 +43,7 @@ from sophia.cognition.experience_store import (
     JournalConflictError,
 )
 from sophia.cognition.language_decisions import DecisionJournalReader
+from sophia.hcg_client.confidence import QUALIFIERS, REPORTS
 
 Direction = Literal["outgoing", "incoming"]
 _MAX_RECORDS = 16
@@ -59,21 +60,9 @@ _PROVENANCE_FIELDS = (
     "experience_occurred_at",
     "experience_related_event_ids",
 )
-_QUALIFIER_FIELDS = frozenset(
-    {
-        "polarity",
-        "negation",
-        "negated",
-        "negative",
-        "certainty",
-        "valid_from",
-        "valid_until",
-        "valid_to",
-        "qualifiers",
-        "modality",
-        "temporal_scope",
-    }
-)
+Disposition = Literal[
+    "eligible", "current_request", "imagined", "unasserted", "unverified"
+]
 
 
 class _InvalidGraph(ValueError):
@@ -88,7 +77,7 @@ class _SnapshotRecord(BaseModel):
     object: EntityTerm
     relation: str
     properties: dict[str, JsonValue]
-    disposition: Literal["eligible", "current_request", "imagined", "unverified"]
+    disposition: Disposition
     origins: tuple[str, ...] = ()
 
 
@@ -218,7 +207,7 @@ class DirectedRelationSelector:
         basis: AdmissionReceipt,
         now: datetime,
     ) -> tuple[
-        Literal["eligible", "current_request", "imagined", "unverified"],
+        Disposition,
         tuple[str, ...],
     ]:
         if (
@@ -230,7 +219,14 @@ class DirectedRelationSelector:
             "experience_role"
         ) in ("assistant", "reply", "assistant_reply", "output"):
             return "imagined", ()
-        if _QUALIFIER_FIELDS.intersection(properties):
+        if properties.get("assertion") in ("unasserted", "denied"):
+            # A question or denial supplies no positive answer. Other
+            # independently supported records can still answer the query.
+            return "unasserted", ()
+        if (
+            QUALIFIERS.intersection(properties)
+            or properties.get("assertion", "affirmed") != "affirmed"
+        ):
             # This first renderer expresses an unqualified record relationship.
             # Decline records whose additional semantic qualifiers need interpretation.
             return "unverified", ()
@@ -352,8 +348,9 @@ class DirectedRelationSelector:
                         "proposal endpoint differs from recorded identity"
                     )
             qualifiers = edge.get("properties")
-            if isinstance(qualifiers, dict) and _QUALIFIER_FIELDS.intersection(
-                qualifiers
+            if isinstance(qualifiers, dict) and (
+                QUALIFIERS.intersection(qualifiers)
+                or qualifiers.get("assertion", "affirmed") != "affirmed"
             ):
                 raise _InvalidGraph("proposal carries unsupported semantic qualifiers")
         except _InvalidGraph:
@@ -401,6 +398,8 @@ class DirectedRelationSelector:
                 properties = TypeAdapter(dict[str, JsonValue]).validate_python(
                     raw, strict=True
                 )
+                properties.pop(REPORTS, None)
+                properties.pop("confidence_source_for", None)
                 sources, targets = row["sources"], row["targets"]
                 if len(sources) != 1 or len(targets) != 1:
                     raise _InvalidGraph("record has ambiguous structural endpoints")

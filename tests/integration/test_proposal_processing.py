@@ -1,10 +1,12 @@
 """Recover proposal graph effects against a marked disposable Neo4j instance."""
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import os
 from uuid import uuid4
 
+from logos_events.language import user_observation_id, user_proposal_id
 from neo4j import GraphDatabase
 import pytest
 
@@ -254,6 +256,318 @@ def test_nearby_nights_keep_their_own_edge_targets(delivery_graph, stored):
     assert steps["edge:4"]["action"] == "unresolved"
 
 
+def report_for(conversation, request, assertion="affirmed"):
+    event = user_proposal_id(conversation, request)
+    proposal = proposal_for(event)
+    proposal["correlation_id"] = request
+    proposal["metadata"]["experience_delivery"].update(
+        conversation_id=conversation,
+        request_id=request,
+        role="user",
+        related_event_ids=[user_observation_id(conversation, request)],
+    )
+    edge = proposal["proposed_edges"][0]
+    edge["properties"] = {
+        "assertion": assertion,
+        "confidence": 1.0,
+        "confidence_alpha": 1e9,
+        "confidence_source_for": conversation,
+        "experience_role": "assistant",
+    }
+    # Different surface mentions can resolve to a single claim.
+    proposal["proposed_edges"] = [edge, {**edge, "source_name": event + " A"}]
+    return proposal
+
+
+def test_reports_follow_resolved_claims_and_keep_the_original_evidence(delivery_graph):
+    hcg, life, conversation, _ = delivery_graph
+    milvus = ControlledMilvus()
+    store = Neo4jProposalProcessingStore(hcg.driver, life)
+
+    def submit(proposal):
+        return ProposalProcessor(hcg, milvus, processing_store=store).process(
+            proposal, processing_id=proposal["proposal_id"]
+        )
+
+    report = report_for(conversation, "first")
+    first = submit(report)
+    a, b = first["stored_node_ids"]
+    edge, duplicate = first["stored_edge_ids"]
+    try:
+        assert duplicate == edge
+        original = hcg.get_edge(edge)["properties"]
+        assert original["experience_role"] == "user"
+        assert original["confidence"] == pytest.approx(0.6)
+        assert original["extraction_confidence"] == pytest.approx(0.35)
+        for node in (a, b):
+            assert hcg.get_node(node)["properties"]["confidence"] == pytest.approx(0.6)
+            [parent] = [
+                e for e in hcg.query_edges_from(node) if e["relation"] == "IS_A"
+            ]
+            assert parent["properties"]["confidence"] == 0.5
+        assert submit(report) == first
+        echo = proposal_for(str(uuid4()))
+        assert submit(echo)["stored_edge_ids"] == [edge]
+        submit(report_for(conversation, "question", "unasserted"))
+        assert hcg.get_edge(edge)["properties"] == original
+        assert hcg.get_node(a)["properties"]["confidence"] == pytest.approx(0.6)
+        confirmation = report_for(conversation, "second")
+        assert submit(confirmation)["stored_node_ids"] == []
+        assert hcg.get_edge(edge)["properties"]["confidence"] == pytest.approx(0.625)
+        assert hcg.get_node(a)["properties"]["confidence"] == pytest.approx(0.625)
+        submit(report_for(conversation, "third", "denied"))
+        assert hcg.get_edge(edge)["properties"]["confidence"] == pytest.approx(
+            1.5 / 2.75
+        )
+        assert hcg.get_node(b)["properties"]["confidence"] > 0.625
+        assert submit(report) == first
+        assert hcg.get_edge(edge)["properties"]["confidence"] == pytest.approx(
+            1.5 / 2.75
+        )
+    finally:
+        hcg.delete_node(a)
+        hcg.delete_node(b)
+
+
+def test_locally_tagged_source_weighs_reports_and_retains_tags(delivery_graph):
+    hcg, life, conversation, create = delivery_graph
+    source = create("reliability " + conversation)
+    hcg.update_node(
+        source,
+        {
+            "tags": ["source_reliability", "another-tag"],
+            "confidence_source_for": conversation,
+            "confidence": 0.9,
+        },
+    )
+    hcg.add_node(name="rating " + conversation, node_type="concept", uuid=source)
+    assert hcg.get_node(source)["properties"]["tags"] == [
+        "source_reliability",
+        "another-tag",
+    ]
+    processor = ProposalProcessor(
+        hcg,
+        ControlledMilvus(),
+        processing_store=Neo4jProposalProcessingStore(hcg.driver, life),
+    )
+    proposal = report_for(conversation, "attributed")
+    first = processor.process(proposal, processing_id=proposal["proposal_id"])
+    a, b = first["stored_node_ids"]
+    edge = first["stored_edge_ids"][0]
+    try:
+        assert hcg.get_edge(edge)["properties"]["confidence"] == pytest.approx(
+            1.9 / 2.9
+        )
+        other = report_for(str(uuid4()), "unattributed", "denied")
+        processor.process(other, processing_id=other["proposal_id"])
+        assert hcg.get_edge(edge)["properties"]["confidence"] == pytest.approx(
+            1.9 / 3.4
+        )
+        assert hcg.get_node(source)["properties"]["confidence"] == 0.9
+        hcg.update_node(source, {"confidence": 0.1})
+        assert hcg.repair_confidence() >= 3
+        after = hcg.get_edge(edge)["properties"]
+        assert after["confidence"] == pytest.approx(1.1 / 2.6)
+        assert after["confidence_unattributed_against"] == 1
+        assert hcg.repair_confidence() == 0
+        assert hcg.get_edge(edge)["properties"] == after
+    finally:
+        hcg.delete_node(a)
+        hcg.delete_node(b)
+
+
+def test_repair_is_bounded_idempotent_and_keeps_authored_values(delivery_graph):
+    hcg, _, event, create = delivery_graph
+    a, b = create(event + " A"), create(event + " B")
+    edge = hcg.add_edge(a, b, "IS_A", properties={"placed_by": "name_reuse"})
+    hcg._execute_query(
+        "MATCH (a:Node {uuid:$a}), (b:Node {uuid:$b}), (e:Node {uuid:$edge}) "
+        "SET a.confidence=0.0, b.confidence='bogus' REMOVE e.confidence",
+        {"a": a, "b": b, "edge": edge},
+    )
+    assert hcg.repair_confidence() >= 2
+    assert hcg.get_node(a)["properties"]["confidence"] == 0
+    assert hcg.get_node(b)["properties"]["confidence"] == 0.5
+    assert hcg.get_edge(edge)["properties"]["confidence"] == 0.6
+    assert hcg.repair_confidence() == 0
+
+    # A legacy delivery with no original score needs both a default and an
+    # indication that its new score is no longer an old extraction estimate.
+    hcg._execute_query(
+        "MATCH (n:Node {uuid:$id}) SET n.source='hermes', "
+        "n.proposal_processing_id=$event REMOVE n.confidence",
+        {"id": b, "event": event},
+    )
+    assert hcg.repair_confidence() == 1
+    hcg.update_node(b, {"confidence": 0.75})
+    props = hcg.get_node(b)["properties"]
+    assert props["confidence_prior"] == props["confidence"] == 0.75
+    assert "extraction_confidence" not in props
+    assert hcg.repair_confidence() == 0
+
+
+def test_trust_is_scoped_to_the_explicit_claim_and_cannot_support_itself(
+    delivery_graph,
+):
+    hcg, life, conversation, create = delivery_graph
+    agent = create(conversation + " agent")
+    topic = create(conversation + " topic")
+    fact = create(conversation + " report")
+    source = hcg.add_edge(
+        agent,
+        topic,
+        "RELIABLE_FOR",
+        properties={
+            "tags": ["source_reliability"],
+            "confidence_source_for": conversation,
+            "confidence": 0.8,
+        },
+    )
+    store = Neo4jProposalProcessingStore(hcg.driver, life)
+    store.begin(conversation, {"proposal_id": conversation})
+
+    def apply(tx):
+        with hcg.in_transaction(tx):
+            return hcg.apply_reports(
+                {fact: True, source: True}, conversation_id=conversation
+            )
+
+    scores = store.apply_graph_effect(conversation, "confidence", apply)
+    assert scores == {fact: pytest.approx(1.8 / 2.8)}
+    assert hcg.get_edge(source)["properties"]["confidence"] == 0.8
+    assert hcg.get_node(agent)["properties"]["confidence"] == 0.5
+    assert "confidence_source_for" not in hcg.get_edge(source)["properties"]
+    assert "__sophia_confidence_reports" not in hcg.get_node(fact)["properties"]
+    # Withdrawing the tag removes just this contribution, without a new report.
+    hcg.update_node(source, {"tags": ["other"]})
+    assert hcg.repair_confidence() >= 1
+    assert hcg.get_node(fact)["properties"]["confidence"] == 0.5
+    hcg.update_node(source, {"tags": ["source_reliability"]})
+    hcg.repair_confidence()
+    assert hcg.get_node(fact)["properties"]["confidence"] == pytest.approx(1.8 / 2.8)
+
+
+def test_repair_crosses_page_boundary_without_fabricating_legacy_reports(
+    delivery_graph,
+):
+    hcg, _, event, _ = delivery_graph
+    # No UUID on the oldest records. Include both content and reified claims.
+    hcg._execute_query(
+        "UNWIND range(0, 259) AS i "
+        "CREATE (n:Node {proposal_processing_id:$event, n:i}) "
+        "SET n.source = CASE WHEN i % 2 = 0 THEN 'hermes' ELSE 'source-uuid' END, "
+        "n.source_service = CASE WHEN i % 2 = 1 THEN 'hermes' END, "
+        "n.relation = CASE WHEN i % 2 = 1 THEN 'CALL' END, "
+        "n.confidence = CASE WHEN i < 250 THEN 0.8 END",
+        {"event": event},
+    )
+    try:
+        assert hcg.repair_confidence() >= 260
+        assert hcg.repair_confidence() == 0
+        [result] = hcg._execute_query(
+            "MATCH (n:Node {proposal_processing_id:$event}) WHERE n.confidence=0.5 "
+            "RETURN count(n) AS scored, count(n.extraction_confidence) AS estimates, "
+            "count(n.confidence_alpha) AS counted",
+            {"event": event},
+        )
+        assert dict(result) == {"scored": 260, "estimates": 250, "counted": 0}
+    finally:
+        hcg._execute_query(
+            "MATCH (n:Node {proposal_processing_id:$event}) DELETE n", {"event": event}
+        )
+
+
+def test_old_extractor_score_cannot_become_evidence_before_repair(delivery_graph):
+    hcg, life, conversation, create = delivery_graph
+    a, b = create(conversation + " A"), create(conversation + " B")
+    edge = hcg.add_edge(
+        a,
+        b,
+        "RELATED_TO",
+        properties={
+            "confidence": 0.8,
+            "source_service": "hermes",
+            "proposal_processing_id": "old",
+        },
+    )
+    milvus = ControlledMilvus()
+    milvus.rows["Entity"].update({a: [0.0, 0.0], b: [2.0, 2.0]})
+    proposal = report_for(conversation, "first")
+    processor = ProposalProcessor(
+        hcg, milvus, processing_store=Neo4jProposalProcessingStore(hcg.driver, life)
+    )
+    processor.process(proposal, processing_id=proposal["proposal_id"])
+    props = hcg.get_edge(edge)["properties"]
+    assert props["confidence"] == pytest.approx(0.6)
+    assert props["extraction_confidence"] == 0.35
+    # Even a legacy proposal without a reliable delivery must preserve the claim.
+    processor.process(proposal_for("legacy"))
+    assert hcg.get_edge(edge)["properties"] == props
+
+
+def test_only_the_existing_unique_membership_can_be_corroborated(delivery_graph):
+    hcg, life, conversation, create = delivery_graph
+    a, b, other = [create(conversation + name) for name in (" A", " B", " other")]
+    membership = hcg.add_edge(a, b, "IS_A", properties={"placed_by": "name_reuse"})
+    milvus = ControlledMilvus()
+    milvus.rows["Entity"].update({a: [0.0, 0.0], b: [2.0, 2.0], other: [4.0, 4.0]})
+    processor = ProposalProcessor(
+        hcg, milvus, processing_store=Neo4jProposalProcessingStore(hcg.driver, life)
+    )
+
+    def submit(request, assertion, target=2.0):
+        proposal = report_for(conversation, request, assertion)
+        proposal["proposed_nodes"][-1]["embedding"] = [target, target]
+        for edge in proposal["proposed_edges"]:
+            edge["relation"] = "IS_A"
+        result = processor.process(proposal, processing_id=proposal["proposal_id"])
+        assert result["stored_edge_ids"] == []
+        assert hcg.get_unique_is_a_edges([a]) == {a: (b, membership)}
+        return hcg.get_edge(membership)["properties"]["confidence"]
+
+    assert submit("other parent", "affirmed", 4.0) == 0.6
+    assert submit("confirmed", "affirmed") == pytest.approx(1.7 / 2.5)
+    assert submit("contested", "denied") == pytest.approx(0.575)
+    assert hcg.get_node(other)["properties"]["confidence"] == 0.5
+
+
+def test_concurrent_claims_are_counted_once_even_on_retry(delivery_graph):
+    hcg, life, conversation, create = delivery_graph
+    a, b = create(conversation + " A"), create(conversation + " B")
+    edge = hcg.add_edge(a, b, "RELATED_TO")
+    store = Neo4jProposalProcessingStore(hcg.driver, life)
+    events = [str(uuid4()) for _ in range(12)]
+    for event in events:
+        store.begin(event, {"proposal_id": event})
+
+    def submit(index, abort=False):
+        def apply(tx):
+            with hcg.in_transaction(tx):
+                keys = (a, b, edge) if index % 2 else (edge, b, a)
+                result = hcg.apply_reports(
+                    {key: key != edge or index < 9 for key in keys},
+                    conversation_id=conversation,
+                )
+                if abort:
+                    raise RuntimeError("before receipt")
+                return result
+
+        return store.apply_graph_effect(events[index], "confidence", apply)
+
+    with pytest.raises(RuntimeError, match="before receipt"):
+        submit(0, abort=True)
+    assert hcg.get_edge(edge)["properties"]["confidence"] == 0.5
+    with ThreadPoolExecutor(max_workers=6) as workers:
+        receipts = list(workers.map(submit, list(range(12)) * 2))
+    assert receipts[:12] == receipts[12:]
+    claim = hcg.get_edge(edge)["properties"]
+    assert claim["confidence_unattributed_for"] == 9
+    assert claim["confidence_unattributed_against"] == 3
+    assert claim["confidence"] == pytest.approx(22 / 38)
+    for uuid in (a, b):
+        assert hcg.get_node(uuid)["properties"]["confidence_unattributed_for"] == 12
+
+
 def test_resume_partial_graph_and_vector_effects_without_reresolving(delivery_graph):
     hcg, life, event, create = delivery_graph
     known = create(event + " known context")
@@ -289,7 +603,10 @@ def test_resume_partial_graph_and_vector_effects_without_reresolving(delivery_gr
     assert hcg.get_node(first)["properties"]["experience_role"] == "assistant"
     original = hcg.get_node(first)["properties"]["created"]
     assert hcg.get_edge(edge)["properties"]["derivation"] == "imagined"
-    assert hcg.get_edge(edge)["properties"]["confidence"] == pytest.approx(0.35)
+    assert hcg.get_edge(edge)["properties"]["extraction_confidence"] == pytest.approx(
+        0.35
+    )
+    assert hcg.get_edge(edge)["properties"]["confidence"] == 0.5
     assert milvus.writes == ["Entity", "Edge"]
     search_count = len(milvus.searches)
 
@@ -494,7 +811,8 @@ def test_same_processing_id_in_two_lives_is_independent(delivery_graph):
         assert second["stored_edge_ids"] == [edge]
         props = hcg.get_edge(edge)["properties"]
         assert props["proposal_processing_life_id"] == other_life
-        assert props["confidence"] == pytest.approx(0.7)
+        assert props["extraction_confidence"] == pytest.approx(0.7)
+        assert props["confidence"] == 0.5
         assert first_processor.process(proposal, processing_id=event) == first
         assert hcg.get_edge(edge)["properties"] == props
     finally:

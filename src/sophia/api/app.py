@@ -97,6 +97,8 @@ from sophia.planner.tabletop import Placement
 from sophia.executor import Executor
 from sophia.knowledge_graph import KnowledgeGraph, Node, Edge
 from sophia.hcg_client import HCGClient
+from sophia.hcg_client.confidence import FIELDS as CONFIDENCE_FIELDS
+from sophia.hcg_client.confidence import prior
 from sophia.cwm_g import ContinuousWorkingMemoryGenerative
 from sophia.cwm_a import ContinuousWorkingMemoryAssociative, CWMAStateService
 from sophia.jepa import JEPARunner
@@ -462,6 +464,15 @@ async def _stop_feedback_delivery(
         pass
     except Exception:
         logger.exception("Feedback worker stopped with an error")
+
+
+async def _initialize_confidence(client: HCGClient) -> None:
+    """Repair old graphs independently of Milvus, Redis and request handling."""
+    try:
+        count = await asyncio.to_thread(client.repair_confidence)
+        logger.info("Initialized confidence on %d HCG records", count)
+    except Exception:
+        logger.exception("Could not initialize legacy HCG confidence")
 
 
 @asynccontextmanager
@@ -920,7 +931,16 @@ async def _service_lifespan(
 
     logger.info("Sophia API service started successfully")
 
-    yield
+    repair = (
+        asyncio.create_task(_initialize_confidence(_hcg_client))
+        if _hcg_client is not None
+        else None
+    )
+    try:
+        yield
+    finally:
+        if repair is not None:
+            await repair
 
     # Shutdown
     logger.info("Shutting down Sophia API service...")
@@ -1151,7 +1171,11 @@ def create_app() -> FastAPI:
                 )
 
             # Extract state from node properties
-            state_data = state_node.get("properties", {})
+            state_data = {
+                k: v
+                for k, v in state_node.get("properties", {}).items()
+                if k not in CONFIDENCE_FIELDS
+            }
 
             return StateResponse(
                 state=state_data,
@@ -1510,7 +1534,11 @@ def create_app() -> FastAPI:
 
             # Read current state from Neo4j HCG
             state_node = _hcg_client.get_node("current_state")
-            current_state = state_node.get("properties", {}) if state_node else {}
+            current_state = {
+                k: v
+                for k, v in (state_node or {}).get("properties", {}).items()
+                if k not in CONFIDENCE_FIELDS
+            }
             proposal = await asyncio.to_thread(
                 _planner.propose, goal_payload, current_state
             )
@@ -3164,7 +3192,7 @@ def create_app() -> FastAPI:
                     },
                     "source": "persona_api",
                     "derivation": "observed",
-                    "confidence": request.confidence or 1.0,
+                    "confidence": prior(estimate=request.confidence),
                     "tags": [f"entry_type:{request.entry_type}"],
                     "links": {},
                 },
@@ -3363,7 +3391,7 @@ def create_app() -> FastAPI:
                     },
                     "source": "persona_api",
                     "derivation": "observed",
-                    "confidence": updated_entry.confidence or 1.0,
+                    "confidence": prior(estimate=updated_entry.confidence),
                     "tags": [f"entry_type:{updated_entry.entry_type}"],
                     "links": {},
                 },

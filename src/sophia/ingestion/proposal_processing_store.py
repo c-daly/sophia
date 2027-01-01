@@ -119,6 +119,8 @@ class Neo4jProposalProcessingStore:
             return
         with self._driver.session(database=self._database) as session:
             for statement in (
+                "CREATE INDEX sophia_confidence_source IF NOT EXISTS "
+                "FOR (n:Node) ON (n.confidence_source_for)",
                 "CREATE CONSTRAINT sophia_proposal_identity IF NOT EXISTS "
                 "FOR (p:SophiaProposalProcessing) REQUIRE (p.life_id, p.processing_id) IS UNIQUE",
                 "CREATE CONSTRAINT sophia_proposal_step IF NOT EXISTS "
