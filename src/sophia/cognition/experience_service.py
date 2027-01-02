@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, TypeVar
 
 import torch
@@ -152,6 +153,33 @@ class ExperienceCoordinator:
     def readback(self, receipt: AdmissionReceipt) -> DecodedExperience:
         """Decode the actual retained occurrence addressed by a durable receipt."""
         return self._decoder.decode(self._memory.readback(receipt))
+
+    def readback_for_recollection(
+        self,
+        receipts: tuple[AdmissionReceipt, ...],
+        cached: Collection[int],
+        pool: ThreadPoolExecutor | None,
+    ) -> dict[int, Experience]:
+        """Verify every receipt in order, then decode only detached cache misses."""
+        missing = []
+        for receipt in receipts:
+            # A cached quote never vouches for live ownership or intact vectors.
+            retained = self._memory.readback(receipt)
+            if receipt.sequence not in cached:
+                missing.append(retained)
+        if pool is None or len(missing) < 2:
+            return {
+                item.receipt.sequence: self._decoder.decode(item).experience
+                for item in missing
+            }
+        pending = {}
+        try:
+            for item in missing:
+                pending[item.receipt.sequence] = pool.submit(self._decoder.decode, item)
+            return {seq: work.result().experience for seq, work in pending.items()}
+        finally:
+            # A failed decode must not leave work behind for the next delivery.
+            wait(pending.values())
 
     def verify_admission(
         self,

@@ -41,6 +41,11 @@ from sophia.cognition.language_decisions import (
     InvalidLanguageDecision,
     LanguageDecisionConflict,
 )
+from sophia.cognition.transcript_cache import (
+    MAX_QUOTE_CHARS,
+    RecollectionQuote,
+    TranscriptCache,
+)
 from sophia.ingestion.association_delivery import (
     AssociationDelivery,
     GraphProcessingResult,
@@ -53,6 +58,8 @@ from sophia.ingestion.proposal_processor import ProposalProcessor
 from sophia.ingestion.proposal_recognition import ProposalRecognition
 
 if TYPE_CHECKING:
+    from concurrent.futures import ThreadPoolExecutor
+
     from sophia.cognition.followup_communication import (
         FollowupCommunicationSelector,
         FollowupSelectionResult,
@@ -64,7 +71,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 GENERATION_PATTERN = r"^[0-9]{20}:[0-9a-f]{64}:[0-9]{2}$"
 MAX_RECOLLECTIONS = 3
-MAX_QUOTE_CHARS = 1024
 # Milvus stores FLOAT_VECTOR values. Reject values that cannot reach its
 # numeric representation before journaling an unprocessable proposal.
 _FLOAT32_MAX = 3.4028234663852886e38
@@ -383,10 +389,14 @@ class ConversationDeliveryCoordinator:
         followup_selector: FollowupCommunicationSelector | None = None,
         *,
         processor_factory: Callable[[], ProposalProcessor] | None = None,
+        recollection_pool: ThreadPoolExecutor | None = None,
+        quote_cache: TranscriptCache | None = None,
     ) -> None:
         self._experiences = experiences
         self._processor = processor
         self._processor_factory = processor_factory
+        self._recollection_pool = recollection_pool
+        self._quote_cache = quote_cache
         self._associations = associations
         self._language_selection = language_selection
         self._followup_selector = followup_selector
@@ -421,40 +431,64 @@ class ConversationDeliveryCoordinator:
         except (OverflowError, ValueError):
             # A historical occurrence outside the generation clock stays in AM.
             return None
+        candidates = tuple(
+            prior
+            for prior in associations[:MAX_RECOLLECTIONS]
+            if prior.life_id == receipt.life_id
+            and prior.sequence < receipt.sequence
+            and prior.occurred_at <= observation.occurred_at
+        )
+        chat = observation.conversation_id
+        cached = (
+            self._quote_cache.lookup_quotes(chat, candidates)
+            if self._quote_cache is not None
+            else {}
+        )
+        decoded = self._experiences.readback_for_recollection(
+            candidates, cached.keys(), self._recollection_pool
+        )
         evidence = []
-        for prior in associations[:MAX_RECOLLECTIONS]:
-            if (
-                prior.life_id != receipt.life_id
-                or prior.sequence >= receipt.sequence
-                or prior.occurred_at > observation.occurred_at
-            ):
-                continue
-            earlier = self._experiences.readback(prior).experience
-            text = earlier.utterance()
-            if (
-                not text
-                or not text[:MAX_QUOTE_CHARS].strip()
-                or earlier.source != "hermes"
-                or earlier.conversation_id != observation.conversation_id
-                or earlier.request_id == observation.request_id
-            ):
-                continue
+        verified = []
+        for prior in candidates:
+            quote = cached.get(prior.sequence)
+            if quote is None:
+                earlier = decoded[prior.sequence]
+                text = earlier.utterance()
+                if (
+                    not text
+                    or not text[:MAX_QUOTE_CHARS].strip()
+                    or earlier.source != "hermes"
+                    or earlier.conversation_id != chat
+                ):
+                    continue
+                quote = RecollectionQuote(
+                    request_id=earlier.request_id,
+                    role=earlier.role,
+                    text=text[:MAX_QUOTE_CHARS],
+                    truncated=len(text) > MAX_QUOTE_CHARS,
+                )
             origin = (
-                user_observation_id if earlier.role == "user" else assistant_output_id
+                user_observation_id if quote.role == "user" else assistant_output_id
             )
-            if earlier.event_id != origin(earlier.conversation_id, earlier.request_id):
+            if quote.request_id == observation.request_id or prior.event_id != origin(
+                chat, quote.request_id
+            ):
                 continue
+            if prior.sequence not in cached:
+                verified.append((prior, quote))
             evidence.append(
                 {
-                    "event_id": earlier.event_id,
+                    "event_id": prior.event_id,
                     "sequence": prior.sequence,
-                    "occurred_at": earlier.occurred_at.isoformat(),
-                    "source": earlier.source,
-                    "role": earlier.role,
-                    "text": text[:MAX_QUOTE_CHARS],
-                    "truncated": len(text) > MAX_QUOTE_CHARS,
+                    "occurred_at": prior.occurred_at.isoformat(),
+                    "source": "hermes",
+                    "role": quote.role,
+                    "text": quote.text,
+                    "truncated": quote.truncated,
                 }
             )
+        if self._quote_cache is not None and verified:
+            self._quote_cache.remember_quotes(chat, verified)
         # The observation occurred at Hermes' turn start, before either proposal.
         # An empty result supersedes stale quotes too.
         return {

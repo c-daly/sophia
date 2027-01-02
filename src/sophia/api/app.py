@@ -744,6 +744,8 @@ async def _service_lifespan(
         resources.push_async_callback(graph.close)
 
     if experience_service is not None and _hcg_client is not None:
+        from concurrent.futures import ThreadPoolExecutor
+
         from sophia.api.conversations import TranscriptReads
         from sophia.cognition.conversation_transcript import ConversationTranscript
         from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
@@ -751,6 +753,7 @@ async def _service_lifespan(
         from sophia.ingestion.association_delivery import AssociationDelivery
         from sophia.ingestion.association_store import Neo4jAssociationPlanStore
         from sophia.ingestion.conversation_delivery import (
+            MAX_RECOLLECTIONS,
             ConversationDeliveryCoordinator,
         )
 
@@ -782,11 +785,12 @@ async def _service_lifespan(
             retry=Retry(NoBackoff(), 0),
         )
         resources.callback(transcript_redis.close)
+        transcript_cache = TranscriptCache(transcript_redis)
         app.state.conversation_transcript = TranscriptReads(
             ConversationTranscript(
                 experiences,
                 Neo4jExperienceStore(replay_driver, _hcg_client.database),
-                TranscriptCache(transcript_redis),
+                transcript_cache,
             )
         )
         resources.push_async_callback(app.state.conversation_transcript.close)
@@ -866,6 +870,11 @@ async def _service_lifespan(
                 logger.info(
                     "Follow-up actions remain retained until Hermes authorization is configured"
                 )
+        recollection_pool = resources.enter_context(
+            ThreadPoolExecutor(
+                max_workers=MAX_RECOLLECTIONS, thread_name_prefix="sophia-recollection"
+            )
+        )
         app.state.delivery_coordinator = ConversationDeliveryCoordinator(
             experiences,
             None,
@@ -873,6 +882,8 @@ async def _service_lifespan(
             language_selection,
             followup_selector,
             processor_factory=lambda: graph.require().processor,
+            recollection_pool=recollection_pool,
+            quote_cache=transcript_cache,
         )
 
     # Raw experience admission remains possible when graph processing is unavailable.
