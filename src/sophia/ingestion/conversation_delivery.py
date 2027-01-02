@@ -16,6 +16,7 @@ from logos_events.language import (
     assistant_output_id,
     user_generation,
     user_observation_id,
+    user_proposal_id,
 )
 from pydantic import (
     AwareDatetime,
@@ -31,6 +32,7 @@ from pydantic_core import PydanticSerializationError
 from sophia.api.models import HermesProposalRequest
 from sophia.cognition.experience import (
     AdmissionReceipt,
+    EncodedExperience,
     Experience,
     ExperienceKind,
     canonical_json,
@@ -40,6 +42,11 @@ from sophia.cognition.experience_store import JournalConflictError
 from sophia.cognition.language_decisions import (
     InvalidLanguageDecision,
     LanguageDecisionConflict,
+)
+from sophia.cognition.transcript_cache import (
+    MAX_QUOTE_CHARS,
+    RecollectionQuote,
+    TranscriptCache,
 )
 from sophia.ingestion.association_delivery import (
     AssociationDelivery,
@@ -53,17 +60,19 @@ from sophia.ingestion.proposal_processor import ProposalProcessor
 from sophia.ingestion.proposal_recognition import ProposalRecognition
 
 if TYPE_CHECKING:
+    from concurrent.futures import ThreadPoolExecutor
+
     from sophia.cognition.followup_communication import (
         FollowupCommunicationSelector,
         FollowupSelectionResult,
     )
     from sophia.cognition.language_decisions import LanguageDecisionPublication
+    from sophia.ingestion.association_store import StoredAssociationPlan
     from sophia.ingestion.language_selection import LanguageSelection
 
 logger = logging.getLogger(__name__)
 GENERATION_PATTERN = r"^[0-9]{20}:[0-9a-f]{64}:[0-9]{2}$"
 MAX_RECOLLECTIONS = 3
-MAX_QUOTE_CHARS = 1024
 # Milvus stores FLOAT_VECTOR values. Reject values that cannot reach its
 # numeric representation before journaling an unprocessable proposal.
 _FLOAT32_MAX = 3.4028234663852886e38
@@ -257,7 +266,10 @@ class ConversationDelivery(BaseModel):
         try:
             payload = proposal.model_dump(mode="json", exclude_none=True)
             _validate_graph_payload(payload)
-            if "language_intent" in metadata and "experience_delivery" not in metadata:
+            if proposal.query is not None and "language_intent" in metadata:
+                raise InvalidDelivery("proposal has two query sources")
+            has_query = proposal.query is not None or "language_intent" in metadata
+            if has_query and "experience_delivery" not in metadata:
                 raise InvalidDelivery("explicit query proposal requires a typed origin")
             if "experience_delivery" in metadata:
                 origin = ProposalOrigin.model_validate(metadata["experience_delivery"])
@@ -275,7 +287,7 @@ class ConversationDelivery(BaseModel):
                     or origin.request_id != proposal.correlation_id
                 ):
                     raise InvalidDelivery("proposal identity disagrees with its origin")
-                if "language_intent" in metadata:
+                if has_query:
                     if proposal.source_service != "hermes" or origin.role != "user":
                         raise InvalidDelivery(
                             "explicit query proposal requires a Hermes user origin"
@@ -283,6 +295,20 @@ class ConversationDelivery(BaseModel):
                     if proposal.proposed_edges:
                         raise InvalidDelivery(
                             "explicit query proposal contains assertion edges"
+                        )
+                    if proposal.query is not None and (
+                        origin.event_id
+                        != user_proposal_id(origin.conversation_id, origin.request_id)
+                        or origin.related_event_ids
+                        != (
+                            user_observation_id(
+                                origin.conversation_id, origin.request_id
+                            ),
+                        )
+                        or not (proposal.raw_text or "").strip()
+                    ):
+                        raise InvalidDelivery(
+                            "query does not identify its originating observation"
                         )
                 return cls(
                     id=transport_id or f"direct-{proposal.proposal_id}",
@@ -358,6 +384,14 @@ def _proposal_material(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 @dataclass(frozen=True)
+class PreparedDelivery:
+    """Ephemeral CPU work. No sequence or clock tick exists yet."""
+
+    delivery: ConversationDelivery
+    encoded: EncodedExperience
+
+
+@dataclass(frozen=True)
 class DeliveryOutcome:
     delivery: ConversationDelivery
     receipt: AdmissionReceipt
@@ -368,6 +402,7 @@ class DeliveryOutcome:
     # Keep the original candidates for inspection even when nothing is quotable.
     associations: tuple[AdmissionReceipt, ...] = ()
     recollection: dict[str, Any] | None = None
+    speech_pending: bool = False
 
 
 class ConversationDeliveryCoordinator:
@@ -382,10 +417,14 @@ class ConversationDeliveryCoordinator:
         followup_selector: FollowupCommunicationSelector | None = None,
         *,
         processor_factory: Callable[[], ProposalProcessor] | None = None,
+        recollection_pool: ThreadPoolExecutor | None = None,
+        quote_cache: TranscriptCache | None = None,
     ) -> None:
         self._experiences = experiences
         self._processor = processor
         self._processor_factory = processor_factory
+        self._recollection_pool = recollection_pool
+        self._quote_cache = quote_cache
         self._associations = associations
         self._language_selection = language_selection
         self._followup_selector = followup_selector
@@ -396,8 +435,15 @@ class ConversationDeliveryCoordinator:
     def ensure_ready(self) -> None:
         self._experiences.ensure_ready()
 
-    def _admit(self, experience: Experience) -> AdmissionReceipt:
+    def intake_busy(self, busy: bool) -> None:
+        self._experiences.intake_busy(busy)
+
+    def _admit(
+        self, experience: Experience, prepared: EncodedExperience | None = None
+    ) -> AdmissionReceipt:
         try:
+            if prepared is not None:
+                return self._experiences.admit_prepared(prepared)
             return self._experiences.admit(experience)
         except JournalConflictError as error:
             raise ConflictingDelivery(
@@ -420,40 +466,64 @@ class ConversationDeliveryCoordinator:
         except (OverflowError, ValueError):
             # A historical occurrence outside the generation clock stays in AM.
             return None
+        candidates = tuple(
+            prior
+            for prior in associations[:MAX_RECOLLECTIONS]
+            if prior.life_id == receipt.life_id
+            and prior.sequence < receipt.sequence
+            and prior.occurred_at <= observation.occurred_at
+        )
+        chat = observation.conversation_id
+        cached = (
+            self._quote_cache.lookup_quotes(chat, candidates)
+            if self._quote_cache is not None
+            else {}
+        )
+        decoded = self._experiences.readback_for_recollection(
+            candidates, cached.keys(), self._recollection_pool
+        )
         evidence = []
-        for prior in associations[:MAX_RECOLLECTIONS]:
-            if (
-                prior.life_id != receipt.life_id
-                or prior.sequence >= receipt.sequence
-                or prior.occurred_at > observation.occurred_at
-            ):
-                continue
-            earlier = self._experiences.readback(prior).experience
-            text = earlier.utterance()
-            if (
-                not text
-                or not text[:MAX_QUOTE_CHARS].strip()
-                or earlier.source != "hermes"
-                or earlier.conversation_id != observation.conversation_id
-                or earlier.request_id == observation.request_id
-            ):
-                continue
+        verified = []
+        for prior in candidates:
+            quote = cached.get(prior.sequence)
+            if quote is None:
+                earlier = decoded[prior.sequence]
+                text = earlier.utterance()
+                if (
+                    not text
+                    or not text[:MAX_QUOTE_CHARS].strip()
+                    or earlier.source != "hermes"
+                    or earlier.conversation_id != chat
+                ):
+                    continue
+                quote = RecollectionQuote(
+                    request_id=earlier.request_id,
+                    role=earlier.role,
+                    text=text[:MAX_QUOTE_CHARS],
+                    truncated=len(text) > MAX_QUOTE_CHARS,
+                )
             origin = (
-                user_observation_id if earlier.role == "user" else assistant_output_id
+                user_observation_id if quote.role == "user" else assistant_output_id
             )
-            if earlier.event_id != origin(earlier.conversation_id, earlier.request_id):
+            if quote.request_id == observation.request_id or prior.event_id != origin(
+                chat, quote.request_id
+            ):
                 continue
+            if prior.sequence not in cached:
+                verified.append((prior, quote))
             evidence.append(
                 {
-                    "event_id": earlier.event_id,
+                    "event_id": prior.event_id,
                     "sequence": prior.sequence,
-                    "occurred_at": earlier.occurred_at.isoformat(),
-                    "source": earlier.source,
-                    "role": earlier.role,
-                    "text": text[:MAX_QUOTE_CHARS],
-                    "truncated": len(text) > MAX_QUOTE_CHARS,
+                    "occurred_at": prior.occurred_at.isoformat(),
+                    "source": "hermes",
+                    "role": quote.role,
+                    "text": quote.text,
+                    "truncated": quote.truncated,
                 }
             )
+        if self._quote_cache is not None and verified:
+            self._quote_cache.remember_quotes(chat, verified)
         # The observation occurred at Hermes' turn start, before either proposal.
         # An empty result supersedes stale quotes too.
         return {
@@ -477,53 +547,117 @@ class ConversationDeliveryCoordinator:
     def process_proposal(self, proposal: HermesProposalRequest) -> DeliveryOutcome:
         return self._process(ConversationDelivery.from_proposal(proposal))
 
+    def _experience(
+        self, delivery: ConversationDelivery, material: dict[str, JsonValue]
+    ) -> Experience:
+        return Experience(
+            life_id=self._experiences.life_id,
+            event_id=delivery.event_id,
+            conversation_id=delivery.conversation_id,
+            request_id=delivery.request_id,
+            kind=delivery.experience_kind,
+            source=delivery.source,
+            role=delivery.role,
+            occurred_at=delivery.occurred_at,
+            produced_at=delivery.produced_at,
+            related_event_ids=delivery.related_event_ids,
+            content_json=canonical_json(
+                {"payload": material, "generation": delivery.generation}
+            ),
+        )
+
+    @staticmethod
+    def _origin(delivery: ConversationDelivery) -> bool:
+        return (
+            delivery.source == "hermes"
+            and delivery.role == "user"
+            and delivery.experience_kind == ExperienceKind.OBSERVATION
+            and delivery.event_id
+            == user_observation_id(delivery.conversation_id, delivery.request_id)
+        )
+
+    def prepare_message(self, message: dict[str, Any]) -> PreparedDelivery:
+        delivery = ConversationDelivery.from_message(message)
+        material = (
+            _proposal_material(delivery.payload)
+            if delivery.kind == "proposal"
+            else delivery.payload
+        )
+        experience = self._experience(delivery, material)
+        return PreparedDelivery(delivery, self._experiences.prepare(experience))
+
+    def admit_prepared(self, prepared: PreparedDelivery) -> DeliveryOutcome:
+        """Only the FIFO intake worker may commit prepared work."""
+        return self._process(
+            prepared.delivery, defer_graph=True, prepared=prepared.encoded
+        )
+
+    def finish_speech(self, message: dict[str, Any]) -> DeliveryOutcome:
+        """Resume an admitted utterance at its original cutoff, even after a restart."""
+        delivery = ConversationDelivery.from_message(message)
+        experience = self._experience(delivery, delivery.payload)
+        if delivery.kind != "experience" or experience.utterance() is None:
+            raise InvalidDelivery("expected an admitted speech event")
+        receipt = self._experiences.admitted_receipt(experience)
+        associations = self._experiences.associate(
+            receipt, conversation_id=delivery.conversation_id
+        )
+        raw_origin = self._origin(delivery)
+        return DeliveryOutcome(
+            delivery,
+            receipt,
+            context=[] if not raw_origin and delivery.generation is not None else None,
+            associations=associations,
+            recollection=(
+                self._recollection(experience, receipt, associations)
+                if raw_origin
+                else None
+            ),
+        )
+
     def _process(
-        self, delivery: ConversationDelivery, *, defer_graph: bool = False
+        self,
+        delivery: ConversationDelivery,
+        *,
+        defer_graph: bool = False,
+        prepared: EncodedExperience | None = None,
     ) -> DeliveryOutcome:
+        material = (
+            _proposal_material(delivery.payload)
+            if delivery.kind == "proposal" and prepared is None
+            else delivery.payload
+        )
+        experience = (
+            prepared.experience
+            if prepared is not None
+            else self._experience(delivery, material)
+        )
         with self._lock:
-            material = (
-                _proposal_material(delivery.payload)
-                if delivery.kind == "proposal"
-                else delivery.payload
-            )
-            experience = Experience(
-                life_id=self._experiences.life_id,
-                event_id=delivery.event_id,
-                conversation_id=delivery.conversation_id,
-                request_id=delivery.request_id,
-                kind=delivery.experience_kind,
-                source=delivery.source,
-                role=delivery.role,
-                occurred_at=delivery.occurred_at,
-                produced_at=delivery.produced_at,
-                related_event_ids=delivery.related_event_ids,
-                content_json=canonical_json(
-                    {"payload": material, "generation": delivery.generation}
-                ),
-            )
-            receipt = self._admit(experience)
+            receipt = self._admit(experience, prepared)
             if delivery.kind == "experience":
                 is_speech = experience.utterance() is not None
+                # Only detached, prefix-bound recall can run later. Decisions
+                # and follow-ups remain serialized with the originating turn.
+                deferred = is_speech and prepared is not None
                 associations = (
                     self._experiences.associate(
                         receipt, conversation_id=delivery.conversation_id
                     )
-                    if is_speech
+                    if is_speech and not deferred
                     else ()
                 )
                 # A failed extraction has no new graph result; its known outcome
                 # supersedes the earlier generation without asserting absence of facts.
-                raw_origin = (
-                    delivery.source == "hermes"
-                    and delivery.role == "user"
-                    and delivery.experience_kind == ExperienceKind.OBSERVATION
-                    and delivery.event_id
-                    == user_observation_id(
-                        delivery.conversation_id, delivery.request_id
-                    )
-                )
+                raw_origin = self._origin(delivery)
                 publication = None
-                if raw_origin and self._language_selection is not None:
+                # The normal observation-first path needs no extra journal read.
+                if (
+                    raw_origin
+                    and self._language_selection is not None
+                    and self._experiences.has_admitted(
+                        user_proposal_id(delivery.conversation_id, delivery.request_id)
+                    )
+                ):
                     try:
                         publication = self._language_selection.recover_observation(
                             delivery, self._associations
@@ -557,7 +691,9 @@ class ConversationDeliveryCoordinator:
                     # never publish the older proposal's contextual generation.
                     context=(
                         []
-                        if not raw_origin and delivery.generation is not None
+                        if not deferred
+                        and not raw_origin
+                        and delivery.generation is not None
                         else None
                     ),
                     language_decision=publication,
@@ -565,9 +701,10 @@ class ConversationDeliveryCoordinator:
                     associations=associations,
                     recollection=(
                         self._recollection(experience, receipt, associations)
-                        if raw_origin and is_speech
+                        if raw_origin and is_speech and not deferred
                         else None
                     ),
+                    speech_pending=deferred,
                 )
             if defer_graph:
                 return DeliveryOutcome(delivery, receipt)
@@ -612,16 +749,6 @@ class ConversationDeliveryCoordinator:
             self._record_graph_failure(delivery, error)
             raise
 
-        with self._lock:
-            return self._commit_graph(delivery, receipt, material, result)
-
-    def _commit_graph(
-        self,
-        delivery: ConversationDelivery,
-        receipt: AdmissionReceipt,
-        material: dict[str, JsonValue],
-        result: dict[str, Any],
-    ) -> DeliveryOutcome:
         timestamp = _source_time(result["processing_completed_at"])
         annotation_id = graph_annotation_event_id(delivery.event_id)
         annotation = Experience(
@@ -643,11 +770,26 @@ class ConversationDeliveryCoordinator:
                 }
             ),
         )
+        # The graph lock serializes plans. Preparation already limits eligible
+        # evidence to the proposal's original receipt sequence, so later speech
+        # can enter while bindings and the durable plan are being resolved.
         plan = (
             self._associations.prepare(receipt, annotation, material, result)
             if self._associations is not None
             else None
         )
+        # Keep annotation, bound material and language decisions together.
+        with self._lock:
+            return self._commit_graph(delivery, receipt, annotation, plan, result)
+
+    def _commit_graph(
+        self,
+        delivery: ConversationDelivery,
+        receipt: AdmissionReceipt,
+        annotation: Experience,
+        plan: StoredAssociationPlan | None,
+        result: dict[str, Any],
+    ) -> DeliveryOutcome:
         annotation_receipt = self._admit(annotation)
         context = list(result.get("relevant_context", []))
         additional_context: list[dict[str, Any]] = []
@@ -655,7 +797,11 @@ class ConversationDeliveryCoordinator:
             additional_context = self._associations.commit(plan, annotation)
             context.extend(additional_context)
         publication = None
-        if self._language_selection is not None and delivery.role == "user":
+        if (
+            self._language_selection is not None
+            and delivery.role == "user"
+            and self._language_selection.has_query(delivery.payload)
+        ):
             try:
                 publication = self._language_selection.process(
                     delivery,
@@ -672,7 +818,7 @@ class ConversationDeliveryCoordinator:
                 # The graph and associative processing have already committed.
                 # Retain the failure as an actual occurrence and complete the
                 # existing delivery instead of indefinitely retrying an invalid act.
-                self._record_language_failure(delivery, error, annotation_id)
+                self._record_language_failure(delivery, error, annotation.event_id)
         followup = None
         if publication is not None and self._followup_selector is not None:
             # The decision is already committed, even if its Redis projection

@@ -2,6 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
@@ -12,7 +13,17 @@ import pytest
 import redis
 
 from logos_config import RedisConfig
-from sophia.feedback.proposal_queue import GraphProposalQueue, ProposalQueue
+from logos_events.language import user_observation_id
+from sophia.cognition.continuing_memory import ContinuingMemory
+from sophia.cognition.experience_service import ExperienceService
+from sophia.cognition.experience_store import Neo4jExperienceStore
+from sophia.feedback.proposal_queue import (
+    GraphProposalQueue,
+    ProposalQueue,
+    SpeechQueue,
+)
+from sophia.feedback.proposal_worker import ProposalWorker
+from sophia.ingestion.conversation_delivery import ConversationDeliveryCoordinator
 
 pytestmark = pytest.mark.integration
 
@@ -41,6 +52,12 @@ def delivery_queue():
         queue.PROCESSING_KEY,
         GraphProposalQueue.QUEUE_KEY,
         GraphProposalQueue.PROCESSING_KEY,
+        *(
+            key
+            for lane in range(SpeechQueue.PARTITIONS)
+            for q in [SpeechQueue(queue, lane)]
+            for key in (q.QUEUE_KEY, q.PROCESSING_KEY)
+        ),
         queue.DEAD_LETTER_KEY,
         queue.CONTEXT_PREFIX + conversation,
         queue.GENERATION_PREFIX + conversation,
@@ -421,3 +438,127 @@ def test_failed_handoff_keeps_exact_intake_claim(delivery_queue):
         intake.handoff(claim)
     assert intake.claim() == claim
     assert intake.redis.get(GraphProposalQueue.QUEUE_KEY) == b"bad destination type"
+
+
+def test_speech_routing_and_peek_preserve_fifo_across_redis_disconnect(delivery_queue):
+    intake, config, _ = delivery_queue
+    chats = ["a", "a", "d"]
+    lanes = {q.QUEUE_KEY: q for q in (SpeechQueue(intake, i) for i in range(2))}
+    assert SpeechQueue.pending_key("a") != SpeechQueue.pending_key("d")
+    for i, chat in enumerate(chats):
+        intake.enqueue({"order": i}, chat)
+    peeked = intake.peek(2)
+    assert len(peeked) == 2 and intake.pending_count() == 3
+    for i, chat in enumerate(chats):
+        claim = intake.claim()
+        assert claim and claim.message["payload"]["order"] == i
+        if i < 2:
+            assert claim == peeked[i]
+        assert intake.handoff_speech(claim, chat)
+        assert not intake.handoff_speech(claim, chat)
+    blocked = lanes[SpeechQueue.pending_key("a")]
+    assert blocked.claim() == peeked[0]
+    other = lanes[SpeechQueue.pending_key("d")]
+    later = other.claim()
+    assert later.message["payload"]["order"] == 2 and other.ack(later)
+    successor = ProposalQueue(config)
+    try:
+        recovered = next(
+            q
+            for q in (SpeechQueue(successor, i) for i in range(2))
+            if q.QUEUE_KEY == blocked.QUEUE_KEY
+        )
+        assert recovered.recover_abandoned() == 1
+        for original in peeked:
+            assert recovered.claim() == original and recovered.ack(original)
+    finally:
+        successor.redis.close()
+
+
+def test_speech_recovers_after_admission_and_after_publication(
+    delivery_queue, isolated_life, monkeypatch
+):
+    queue, _, chat = delivery_queue
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    scope = json.dumps([life, chat], separators=(",", ":"))
+    key = queue.RECOLLECTION_PREFIX + scope
+    lane = next(
+        q
+        for q in (SpeechQueue(queue, i) for i in range(2))
+        if q.QUEUE_KEY == SpeechQueue.pending_key(chat)
+    )
+    start = datetime.now(UTC)
+    events = []
+    for i in range(2):
+        request = str(uuid4())
+        when = (start + timedelta(seconds=i)).isoformat()
+        event = user_observation_id(chat, request)
+        events.append(event)
+        message = dict(
+            version=1,
+            id=str(uuid4()),
+            kind="experience",
+            experience_kind="observation",
+            event_id=event,
+            request_id=request,
+            conversation_id=chat,
+            occurred_at=when,
+            created_at=when,
+            source="hermes",
+            role="user",
+            payload={"text": "Bronze ledger"},
+        )
+        queue.redis.lpush(queue.QUEUE_KEY, json.dumps(message))
+
+    def disconnect(*args):
+        raise redis.ConnectionError("interrupted")
+
+    with ThreadPoolExecutor(2) as pool:
+        for attempt in range(3):
+            memory = ContinuingMemory(store, life, checkpoint_interval=2)
+            try:
+                service = ConversationDeliveryCoordinator(
+                    ExperienceService(memory).coordinator, None
+                )
+                intake = ProposalWorker(
+                    queue,
+                    service,
+                    graph_queue=GraphProposalQueue(queue),
+                    preparation_pool=pool,
+                )
+                speech = ProposalWorker(lane, service)
+                if attempt == 0:
+                    with monkeypatch.context() as patch:
+                        patch.setattr(queue, "handoff_speech", disconnect)
+                        with pytest.raises(redis.ConnectionError):
+                            intake._process_claim()
+                    assert memory.sequence == 1 and lane.pending_count() == 0
+                elif attempt == 1:
+                    intake._process_claim()
+                    intake._process_claim()
+                    assert memory.sequence == lane.pending_count() == 2
+                    with monkeypatch.context() as patch:
+                        patch.setattr(lane, "ack", disconnect)
+                        with pytest.raises(redis.ConnectionError):
+                            speech._process_claim()
+                    first = queue.redis.get(key)
+                    assert json.loads(first)["cue_event_id"] == events[0]
+                    assert not json.loads(first)["evidence"]
+                else:
+                    speech._process_claim()
+                    assert queue.redis.get(key) == first
+                    speech._process_claim()
+                    last = json.loads(queue.redis.get(key))
+                    assert last["cue_event_id"] == events[1]
+                    assert [q["event_id"] for q in last["evidence"]] == events[:1]
+                    assert memory.sequence == 2
+                    for work in (queue, lane):
+                        assert (
+                            work.pending_count()
+                            == queue.redis.llen(work.PROCESSING_KEY)
+                            == 0
+                        )
+                    queue.redis.delete(key)
+            finally:
+                memory.close()

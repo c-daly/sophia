@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import Counter
 
+import pytest
+
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.emergence_clustering import HierarchyNode
 from sophia.maintenance.emergence_types import Member, NameResult
@@ -13,10 +15,17 @@ from sophia.maintenance.type_rollup_handler import (
 )
 
 
-class FakeHCG:
+from tests.maintenance.relationship_double import (
+    RecordingRelationships,
+    WithRelationships,
+)
+
+
+class FakeHCG(WithRelationships):
     """In-memory type-def graph: nodes + reified IS_A edges, recording writes."""
 
     def __init__(self, type_defs, members=None, is_a=None, other_edges=None):
+        self.relationships = RecordingRelationships(self)
         # type_defs: list of {uuid,name,properties{type,ancestors}}
         self.nodes = {td["uuid"]: td for td in type_defs}
         for m in members or []:  # entity members carry a type_uuid
@@ -38,13 +47,21 @@ class FakeHCG:
         self.writes = []  # (op, *args)
 
     def get_all_type_definitions(self):
-        # Mirrors the real client: structural match on the node type
-        # (MATCH (t:Node {type: "type_definition"})), never a flag (#171).
+        # This fixture marks its catalog explicitly. The live tests obtain the
+        # same catalog through incoming IS_A edges in Neo4j.
         return [
             n
             for n in self.nodes.values()
             if (n.get("properties") or {}).get("type") == "type_definition"
         ]
+
+    def get_unique_is_a_parents(self, uuids):
+        result = {}
+        for key in uuids:
+            edges = [e for e in self.query_edges_from(key) if e["relation"] == "IS_A"]
+            if len(edges) == 1:
+                result[key] = edges[0]["target"]
+        return result
 
     def get_node(self, uuid):
         return self.nodes.get(uuid)
@@ -70,7 +87,13 @@ class FakeHCG:
         self._eid += 1
         eid = f"edge{self._eid}"
         self.edges.append(
-            {"id": eid, "source": source, "target": target, "relation": relation}
+            {
+                "id": eid,
+                "source": source,
+                "target": target,
+                "relation": relation,
+                "properties": kw.get("properties") or {},
+            }
         )
         self.writes.append(("add_edge", source, target, relation))
         return eid
@@ -103,18 +126,22 @@ class FakeHCG:
 
 
 class FakeMilvus:
-    def __init__(self, centroids):  # {uuid: vector}
-        self.centroids = dict(centroids)
+    def __init__(self, vectors):
+        self.vectors = dict(vectors)
+        self.models = {}
+        self.reads = []
 
     def get_embedding(self, node_type, uuid):
-        v = self.centroids.get(str(uuid))
-        return {"uuid": uuid, "embedding": v, "embedding_model": "m"} if v else None
-
-    def find_nearest_types(self, query_embedding, top_k=1):
-        return []  # no pre-existing super-types -> always mint
-
-    def update_centroid(self, type_uuid, centroid, model):
-        self.centroids[type_uuid] = centroid
+        assert node_type == "Entity"
+        self.reads.append(uuid)
+        v = self.vectors.get(uuid)
+        if v:
+            return {
+                "uuid": uuid,
+                "embedding": v,
+                "embedding_model": self.models.get(uuid, "m"),
+            }
+        return None
 
 
 def _td(uuid, name, ancestors):
@@ -126,12 +153,14 @@ def _td(uuid, name, ancestors):
 
 
 def _cfg():
-    return MaintenanceConfig()
+    return MaintenanceConfig(rollup_sim_threshold=0.7)
 
 
-def _handler(hcg, milvus, mint_calls=None, name_label="mathematics"):
+def _handler(hcg, milvus, mint_calls=None, name_label="mathematics", parent=None):
     def name_fn(cluster, candidates, url, tok):
-        return NameResult(label=name_label, description="", confidence=0.9)
+        return NameResult(
+            label=name_label, description="", confidence=0.9, parent=parent
+        )
 
     def mint_fn(
         cluster,
@@ -150,7 +179,6 @@ def _handler(hcg, milvus, mint_calls=None, name_label="mathematics"):
             "properties": {"type": "type_definition"},
         }
         hcg.add_edge(uuid, parent_type_uuid, "IS_A")
-        milvus.update_centroid(uuid, cluster.embeddings[0], "m")
         if mint_calls is not None:
             mint_calls.append((name.label, parent_type_uuid))
         return uuid
@@ -260,13 +288,14 @@ def test_seeded_root_flows_through_load_type_layer():
     handler = _handler(hcg, milvus)
     rows = handler._load_type_layer()
     assert {r["uuid"] for r in rows} == {"type_object", "type_dog_aa"}
-    # the seeded root defaults to the canonical [root, node] chain
-    seeded_row = next(r for r in rows if r["uuid"] == "type_object")
-    assert seeded_row["ancestors"] == ["root", "node"]
+    assert milvus.reads == []
 
 
-def test_tier1_lifts_explicit_subsumption(monkeypatch):
-    """A HAS_PART member edge between two types lifts child under parent as IS_A."""
+@pytest.mark.parametrize(
+    "predicate", ["HAS_PART", "PART_OF", "INCLUDES", "COMPOSED_OF", "ALSO_KNOWN_AS"]
+)
+def test_member_relationships_never_create_type_subsumption(monkeypatch, predicate):
+    """The relationship is scoped to its own endpoints."""
     import sophia.maintenance.type_rollup_handler as tr
 
     # two leaf types, each flat under entity; one entity member each
@@ -288,8 +317,7 @@ def test_tier1_lifts_explicit_subsumption(monkeypatch):
             "relation": "IS_A",
         },
     ]
-    # The domain edge under scrutiny: e1 HAS_PART e2 => insect_part IS_A anatomy.
-    other_edges = [{"id": "r1", "source": "e1", "target": "e2", "relation": "HAS_PART"}]
+    other_edges = [{"id": "r1", "source": "e1", "target": "e2", "relation": predicate}]
     hcg = FakeHCG(tds, members=members, is_a=is_a_edges, other_edges=other_edges)
     milvus = FakeMilvus(
         {"type_anatomy_aa": [1.0, 0.0], "type_insect_part_bb": [0.0, 1.0]}
@@ -298,178 +326,124 @@ def test_tier1_lifts_explicit_subsumption(monkeypatch):
         tr, "find_emergent_hierarchy_threshold", lambda *a, **k: []
     )  # tier 2 off
     _handler(hcg, milvus).run()
-    # insect part (e2's type, the TARGET of HAS_PART) is the child of anatomy (e1's type)
-    assert any(
-        e["source"] == "type_insect_part_bb"
-        and e["target"] == "type_anatomy_aa"
-        and e["relation"] == "IS_A"
-        for e in hcg.edges
-    )
+    assert hcg.edges == [*is_a_edges, *other_edges]
+    assert not hcg.writes
 
 
-def test_tier2_mints_supertype_and_reparents(monkeypatch):
-    """Residual types cluster into a super-type; leaves re-parent under it."""
-    import sophia.maintenance.type_rollup_handler as tr
-
-    tds = [
-        _td("type_calculus_aa", "calculus", ["root", "node", "entity"]),
-        _td("type_algebra_bb", "algebra", ["root", "node", "entity"]),
-    ]
-    hcg = FakeHCG(tds)
-    milvus = FakeMilvus({"type_calculus_aa": [1.0, 0.0], "type_algebra_bb": [0.9, 0.1]})
-    # mock hierarchy: one super-node over the two leaves
-    leaf = HierarchyNode(
-        members=[
-            Member(
-                "type_calculus_aa",
-                "calculus",
-                [1.0, 0.0],
-                Counter(),
-                "type_definition",
-                None,
-                [],
-                "m",
-            ),
-            Member(
-                "type_algebra_bb",
-                "algebra",
-                [0.9, 0.1],
-                Counter(),
-                "type_definition",
-                None,
-                [],
-                "m",
-            ),
-        ],
-        centroid=[0.95, 0.05],
-        children=[
-            HierarchyNode(
-                members=[
-                    Member(
-                        "type_calculus_aa",
-                        "calculus",
-                        [1.0, 0.0],
-                        Counter(),
-                        "type_definition",
-                        None,
-                        [],
-                        "m",
-                    )
-                ],
-                centroid=[1.0, 0.0],
-            ),
-            HierarchyNode(
-                members=[
-                    Member(
-                        "type_algebra_bb",
-                        "algebra",
-                        [0.9, 0.1],
-                        Counter(),
-                        "type_definition",
-                        None,
-                        [],
-                        "m",
-                    )
-                ],
-                centroid=[0.9, 0.1],
-            ),
-        ],
-    )
-    monkeypatch.setattr(tr, "find_emergent_hierarchy_threshold", lambda *a, **k: [leaf])
-    mint_calls = []
-    _handler(hcg, milvus, mint_calls=mint_calls).run()
-    # a super-type was minted (type-only) and both leaves now sit under it
-    assert mint_calls == [("mathematics", "type_entity")]
-    super_uuid = "type_mathematics_super01"
-    for leaf_uuid in ("type_calculus_aa", "type_algebra_bb"):
-        assert any(
-            e["source"] == leaf_uuid
-            and e["target"] == super_uuid
-            and e["relation"] == "IS_A"
-            for e in hcg.edges
+def _flat_math(*others):
+    # Membership is represented only by edges. No ancestor snapshot is needed.
+    hcg = FakeHCG([_td("a", "calculus", []), _td("b", "algebra", []), *others])
+    for key in ("a", "b"):
+        hcg.add_edge(
+            key, "type_entity", "IS_A", properties={"placed_by": "root_fallback"}
         )
-
-
-def test_rollup_is_idempotent(monkeypatch):
-    """Second run with no structural change writes nothing (the convergence anchor)."""
-    import sophia.maintenance.type_rollup_handler as tr
-
-    tds = [
-        _td("type_calculus_aa", "calculus", ["root", "node", "entity"]),
-        _td("type_algebra_bb", "algebra", ["root", "node", "entity"]),
-    ]
-    hcg = FakeHCG(tds)
-    milvus = FakeMilvus({"type_calculus_aa": [1.0, 0.0], "type_algebra_bb": [0.9, 0.1]})
-    leaf = HierarchyNode(
-        members=[
-            Member(
-                "type_calculus_aa",
-                "calculus",
-                [1.0, 0.0],
-                Counter(),
-                "type_definition",
-                None,
-                [],
-                "m",
-            ),
-            Member(
-                "type_algebra_bb",
-                "algebra",
-                [0.9, 0.1],
-                Counter(),
-                "type_definition",
-                None,
-                [],
-                "m",
-            ),
-        ],
-        centroid=[0.95, 0.05],
-        children=[
-            HierarchyNode(
-                members=[
-                    Member(
-                        "type_calculus_aa",
-                        "calculus",
-                        [1.0, 0.0],
-                        Counter(),
-                        "type_definition",
-                        None,
-                        [],
-                        "m",
-                    )
-                ],
-                centroid=[1.0, 0.0],
-            ),
-            HierarchyNode(
-                members=[
-                    Member(
-                        "type_algebra_bb",
-                        "algebra",
-                        [0.9, 0.1],
-                        Counter(),
-                        "type_definition",
-                        None,
-                        [],
-                        "m",
-                    )
-                ],
-                centroid=[0.9, 0.1],
-            ),
-        ],
-    )
-    monkeypatch.setattr(tr, "find_emergent_hierarchy_threshold", lambda *a, **k: [leaf])
-    # First run: existing super-type so no mint; FakeMilvus.find_nearest_types must return it 2nd time
-    h = _handler(hcg, milvus)
-    h.run()
-    # After run 1, make find_nearest_types return the minted super-type so run 2 reconciles (no new mint)
-    super_uuid = "type_mathematics_super01"
-    milvus.find_nearest_types = lambda q, top_k=1: [{"uuid": super_uuid, "score": 0.0}]
     hcg.writes.clear()
-    _handler(hcg, milvus).run()  # second pass
-    # idempotent: re-parent is a no-op, only allowed write is the (idempotent) add_edge MERGE which returns existing
-    assert all(
-        op != "update_node" for op, *_ in hcg.writes
-    ), f"unexpected writes: {hcg.writes}"
+    return hcg, FakeMilvus({"a": [1.0, 0.0], "b": [0.9, 0.1]})
+
+
+def test_default_rollup_does_not_request_vectors_or_naming():
+    hcg, milvus = _flat_math()
+    handler = _handler(hcg, milvus)
+    handler._config = MaintenanceConfig()
+    handler.run()
+    assert milvus.reads == []
+    assert not hcg.writes
+
+
+def test_name_embedding_proposal_mints_once_then_leaves_both_subtrees_alone():
+    hcg, milvus = _flat_math()
+    minted = []
+    handler = _handler(hcg, milvus, minted)
+    handler.run()
+    assert minted == [("mathematics", "type_entity")]
+    assert sorted(milvus.reads) == ["a", "b"]
+    parent = "type_mathematics_super01"
+    assert hcg.get_unique_is_a_parents(["a", "b", parent]) == {
+        "a": parent,
+        "b": parent,
+        parent: "type_entity",
+    }
+    # No ancestors property, even on the newly minted super. Re-running
+    # should neither cluster these leaves nor move the super back and forth.
+    milvus.reads.clear()
+    hcg.writes.clear()
+    for _ in range(3):
+        _handler(hcg, milvus, minted).run()
+    assert len(minted) == 1
+    assert not milvus.reads
+    assert not hcg.writes
+
+
+@pytest.mark.parametrize("parent", [None, "other", "ambiguous"])
+def test_a_missing_refined_or_ambiguous_parent_stays_out_of_residuals(parent):
+    hcg, milvus = _flat_math(_td("other", "science", []))
+    if parent != "ambiguous":
+        hcg.delete_edges_between("a", "type_entity", "IS_A")
+    if parent:
+        hcg.add_edge("a", "other", "IS_A")
+    hcg.writes.clear()
+    _handler(hcg, milvus).run()
+    assert not hcg.writes
+
+
+@pytest.mark.parametrize("different", ["width", "model", "unknown", "absent"])
+def test_only_compatible_embeddings_propose_groups(different):
+    hcg, milvus = _flat_math()
+    if different == "absent":
+        del milvus.vectors["b"]
+    elif different == "width":
+        milvus.vectors["b"].append(0.0)
+    else:
+        milvus.models["b"] = different
+    _handler(hcg, milvus).run()
+    assert sorted(milvus.reads) == ["a", "b"]
+    assert not hcg.writes
+
+
+@pytest.mark.parametrize(
+    "label", ["calculus", "  ALGEBRA ", "Concept", "_cognition", "_reserved_goal", ""]
+)
+def test_a_peer_or_protected_name_cannot_become_the_parent(label):
+    hcg, milvus = _flat_math()
+    minted = []
+    _handler(hcg, milvus, minted, name_label=label).run()
+    assert not minted
+    assert not hcg.writes
+
+
+@pytest.mark.parametrize("existing", ["mathematics", "Mathematics"])
+def test_only_the_named_type_is_reused_even_with_a_closer_neighbor(existing):
+    hcg, milvus = _flat_math(
+        _td("cover", existing, []), _td("neighbor", "different", [])
+    )
+    hcg.add_edge("cover", "type_concept", "IS_A")
+    hcg.add_edge("neighbor", "type_concept", "IS_A")
+    milvus.vectors.update(cover=[0.0, 1.0], neighbor=[0.95, 0.05])
+    minted = []
+    _handler(hcg, milvus, minted, name_label="mathematics").run()
+    assert not minted
+    assert hcg.get_unique_is_a_parents(["a", "b", "cover", "neighbor"]) == {
+        "a": "cover",
+        "b": "cover",
+        "cover": "type_concept",
+        "neighbor": "type_concept",
+    }
+
+
+@pytest.mark.parametrize("parent", ["concept", "science"])
+def test_supertype_grafts_under_named_realm_or_deeper_type(parent):
+    hcg, milvus = _flat_math(_td("type_science", "science", []))
+    hcg.add_edge("type_science", "type_concept", "IS_A")
+    minted = []
+    handler = _handler(hcg, milvus, minted, parent=parent)
+    handler.run()
+    assert minted == [("mathematics", "type_" + parent)]
+    super_uuid = "type_mathematics_super01"
+    assert hcg.get_unique_is_a_parents(["a", "b", super_uuid]) == {
+        "a": super_uuid,
+        "b": super_uuid,
+        super_uuid: "type_" + parent,
+    }
 
 
 def test_cycle_is_recorded_as_ambiguous_not_minted_as_edge():
@@ -534,97 +508,6 @@ def test_adjacency_ignores_instance_taxonomy():
     assert "natural_resource_inst" not in h._children_of  # instance edge excluded
 
 
-def test_name_reconcile_reuses_existing_type(monkeypatch):
-    """Minting a super whose coined name already exists reuses that type-def
-    rather than minting a duplicate-named one (#160 Fix D)."""
-    import sophia.maintenance.type_rollup_handler as tr
-
-    # An existing 'mathematics' type-def plus two leaves to cluster under it.
-    tds = [
-        _td("type_mathematics_existing", "mathematics", ["root", "node", "entity"]),
-        _td("type_calculus_aa", "calculus", ["root", "node", "entity"]),
-        _td("type_algebra_bb", "algebra", ["root", "node", "entity"]),
-    ]
-    hcg = FakeHCG(tds)
-    milvus = FakeMilvus(
-        {
-            "type_mathematics_existing": [0.5, 0.5],
-            "type_calculus_aa": [1.0, 0.0],
-            "type_algebra_bb": [0.9, 0.1],
-        }
-    )
-    leaf = HierarchyNode(
-        members=[
-            Member(
-                "type_calculus_aa",
-                "calculus",
-                [1.0, 0.0],
-                Counter(),
-                "type_definition",
-                None,
-                [],
-                "m",
-            ),
-            Member(
-                "type_algebra_bb",
-                "algebra",
-                [0.9, 0.1],
-                Counter(),
-                "type_definition",
-                None,
-                [],
-                "m",
-            ),
-        ],
-        centroid=[0.95, 0.05],
-        children=[
-            HierarchyNode(
-                members=[
-                    Member(
-                        "type_calculus_aa",
-                        "calculus",
-                        [1.0, 0.0],
-                        Counter(),
-                        "type_definition",
-                        None,
-                        [],
-                        "m",
-                    )
-                ],
-                centroid=[1.0, 0.0],
-            ),
-            HierarchyNode(
-                members=[
-                    Member(
-                        "type_algebra_bb",
-                        "algebra",
-                        [0.9, 0.1],
-                        Counter(),
-                        "type_definition",
-                        None,
-                        [],
-                        "m",
-                    )
-                ],
-                centroid=[0.9, 0.1],
-            ),
-        ],
-    )
-    monkeypatch.setattr(tr, "find_emergent_hierarchy_threshold", lambda *a, **k: [leaf])
-    mint_calls = []
-    # name_fn coins 'mathematics' -> collides with the existing type-def.
-    _handler(hcg, milvus, mint_calls=mint_calls, name_label="mathematics").run()
-    # No new super minted; the existing type-def is reused as the parent.
-    assert mint_calls == []
-    for leaf_uuid in ("type_calculus_aa", "type_algebra_bb"):
-        assert any(
-            e["source"] == leaf_uuid
-            and e["target"] == "type_mathematics_existing"
-            and e["relation"] == "IS_A"
-            for e in hcg.edges
-        )
-
-
 def test_reused_super_is_reparented_to_intended_parent(monkeypatch):
     """A super reused (by name) as a NESTED node must be re-parented to its
     intended parent, not left at its old position (#160 review must-fix)."""
@@ -649,19 +532,21 @@ def test_reused_super_is_reparented_to_intended_parent(monkeypatch):
     def _m(uuid, name, vec):
         return Member(uuid, name, vec, Counter(), "type_definition", None, [], "m")
 
+    for key in ("type_trig_aa", "type_calculus_bb", "type_geometry_existing"):
+        hcg.add_edge(
+            key, "type_entity", "IS_A", properties={"placed_by": "root_fallback"}
+        )
     trig, calc = _m("type_trig_aa", "trig", [0.4, 0.6]), _m(
         "type_calculus_bb", "calculus", [1.0, 0.0]
     )
     top = HierarchyNode(
         members=[trig, calc],
-        centroid=[0.6, 0.4],
         children=[
             HierarchyNode(  # internal -> will reuse 'geometry' by name
                 members=[trig],
-                centroid=[0.4, 0.6],
-                children=[HierarchyNode(members=[trig], centroid=[0.4, 0.6])],
+                children=[HierarchyNode(members=[trig])],
             ),
-            HierarchyNode(members=[calc], centroid=[1.0, 0.0]),  # leaf
+            HierarchyNode(members=[calc]),  # leaf
         ],
     )
     monkeypatch.setattr(tr, "find_emergent_hierarchy_threshold", lambda *a, **k: [top])
@@ -690,7 +575,6 @@ def test_reused_super_is_reparented_to_intended_parent(monkeypatch):
             "properties": {"type": "type_definition"},
         }
         hcg.add_edge(uuid, parent_type_uuid, "IS_A")
-        milvus.update_centroid(uuid, cluster.embeddings[0], "m")
         mint_calls.append(name.label)
         return uuid
 
@@ -724,114 +608,8 @@ def test_reused_super_is_reparented_to_intended_parent(monkeypatch):
     )
 
 
-def test_centroid_match_never_selects_a_cluster_member_as_its_own_super(monkeypatch):
-    """A cluster centroid is the mean of its members, so its nearest existing
-    type is frequently one of those members. Reusing a member as the cluster's
-    super-type persists a peer-as-parent IS_A edge (member-of-X IS_A
-    sibling-member-of-X) and a wrong ancestor cascade. The member-exclusion in
-    `_match_existing_type` must skip such hits and mint a fresh super instead
-    (greptile #161)."""
-    import sophia.maintenance.type_rollup_handler as tr
-
-    tds = [
-        _td("type_calculus_aa", "calculus", ["root", "node", "entity"]),
-        _td("type_algebra_bb", "algebra", ["root", "node", "entity"]),
-    ]
-    hcg = FakeHCG(tds)
-    milvus = FakeMilvus({"type_calculus_aa": [1.0, 0.0], "type_algebra_bb": [0.9, 0.1]})
-    # The cluster centroid [0.95, 0.05] is nearest to its OWN member
-    # type_calculus_aa (cosine ~0.999, well above the 0.9 match threshold).
-    # Without exclusion the handler would reuse that member as the super-type.
-    milvus.find_nearest_types = lambda q, top_k=1: [
-        {"uuid": "type_calculus_aa", "score": 0.0}
-    ]
-    leaf = HierarchyNode(
-        members=[
-            Member(
-                "type_calculus_aa",
-                "calculus",
-                [1.0, 0.0],
-                Counter(),
-                "type_definition",
-                None,
-                [],
-                "m",
-            ),
-            Member(
-                "type_algebra_bb",
-                "algebra",
-                [0.9, 0.1],
-                Counter(),
-                "type_definition",
-                None,
-                [],
-                "m",
-            ),
-        ],
-        centroid=[0.95, 0.05],
-        children=[
-            HierarchyNode(
-                members=[
-                    Member(
-                        "type_calculus_aa",
-                        "calculus",
-                        [1.0, 0.0],
-                        Counter(),
-                        "type_definition",
-                        None,
-                        [],
-                        "m",
-                    )
-                ],
-                centroid=[1.0, 0.0],
-            ),
-            HierarchyNode(
-                members=[
-                    Member(
-                        "type_algebra_bb",
-                        "algebra",
-                        [0.9, 0.1],
-                        Counter(),
-                        "type_definition",
-                        None,
-                        [],
-                        "m",
-                    )
-                ],
-                centroid=[0.9, 0.1],
-            ),
-        ],
-    )
-    monkeypatch.setattr(tr, "find_emergent_hierarchy_threshold", lambda *a, **k: [leaf])
-    mint_calls = []
-    _handler(hcg, milvus, mint_calls=mint_calls).run()
-
-    # A fresh super-type was minted (the member was NOT reused as the parent).
-    assert mint_calls == [("mathematics", "type_entity")]
-    super_uuid = "type_mathematics_super01"
-    # No peer-as-parent edge: a member must never become its sibling's parent.
-    assert not any(
-        e["source"] == "type_algebra_bb"
-        and e["target"] == "type_calculus_aa"
-        and e["relation"] == "IS_A"
-        for e in hcg.edges
-    )
-    # Both leaves sit under the freshly minted super-type instead.
-    for leaf_uuid in ("type_calculus_aa", "type_algebra_bb"):
-        assert any(
-            e["source"] == leaf_uuid
-            and e["target"] == super_uuid
-            and e["relation"] == "IS_A"
-            for e in hcg.edges
-        )
-
-
-def test_reparent_drops_stale_is_a_even_without_edge_id():
-    """A type must never end up with two IS_A parents. When the stale edge was
-    persisted without an id/uuid, _current_is_a returns a parent but no edge
-    handle; delete_edge(None) would silently no-op. _reparent_one must fall
-    back to a (source, target, relation) delete so the old parent is removed
-    before the new IS_A is added (greptile #161)."""
+def test_legacy_edge_with_no_identity_is_never_deleted_by_endpoint():
+    """A separate link can be added without touching legacy attachments."""
     tds = [_td("type_child_aa", "child", ["root", "node", "entity"])]
     # Pre-existing IS_A edge to an OLD parent, persisted WITHOUT an id.
     stale = [
@@ -851,170 +629,8 @@ def test_reparent_drops_stale_is_a_even_without_edge_id():
         for e in hcg.edges
         if e["source"] == "type_child_aa" and e["relation"] == "IS_A"
     ]
-    # Exactly one IS_A parent, and it is the new one (stale edge removed).
-    assert is_a_targets == ["type_newparent_bb"]
-    assert "type_oldparent_xx" not in is_a_targets
-    # The id-less stale edge was removed via the triple-delete fallback.
-    assert ("delete_edges_between", "type_child_aa", "type_oldparent_xx", "IS_A") in (
-        hcg.writes
-    )
-
-
-def test_top_level_super_grafts_under_realm_root(monkeypatch):
-    """B (concept/process population): when Hermes names a ``parent`` for a
-    TOP-LEVEL super-type, the rollup roots it under that realm root (here
-    ``concept``) instead of flat under ``entity``, and the realm chain flows
-    down to the leaves. The rollup is the single hierarchy authority (#160)."""
-    import sophia.maintenance.type_rollup_handler as tr
-
-    tds = [
-        _td("type_concept", "concept", ["root", "node"]),  # seeded realm root
-        _td("type_calculus_aa", "calculus", ["root", "node", "entity"]),
-        _td("type_algebra_bb", "algebra", ["root", "node", "entity"]),
-    ]
-    hcg = FakeHCG(tds)
-    milvus = FakeMilvus({"type_calculus_aa": [1.0, 0.0], "type_algebra_bb": [0.9, 0.1]})
-
-    def _m(uuid, name, vec):
-        return Member(uuid, name, vec, Counter(), "type_definition", None, [], "m")
-
-    leaf = HierarchyNode(
-        members=[
-            _m("type_calculus_aa", "calculus", [1.0, 0.0]),
-            _m("type_algebra_bb", "algebra", [0.9, 0.1]),
-        ],
-        centroid=[0.95, 0.05],
-        children=[
-            HierarchyNode(
-                members=[_m("type_calculus_aa", "calculus", [1.0, 0.0])],
-                centroid=[1.0, 0.0],
-            ),
-            HierarchyNode(
-                members=[_m("type_algebra_bb", "algebra", [0.9, 0.1])],
-                centroid=[0.9, 0.1],
-            ),
-        ],
-    )
-    monkeypatch.setattr(tr, "find_emergent_hierarchy_threshold", lambda *a, **k: [leaf])
-
-    mint_calls: list = []
-
-    def name_fn(cluster, candidates, url, tok):
-        # `concept` must be offered as a candidate so Hermes can graft under it.
-        assert "concept" in candidates
-        return NameResult(
-            label="mathematics", description="", confidence=0.9, parent="concept"
-        )
-
-    def mint_fn(
-        cluster,
-        name,
-        *,
-        hcg,
-        milvus,
-        source_cluster_id,
-        parent_type_uuid,
-        realm,
-    ):
-        uuid = f"type_{name.label}_super01"
-        hcg.nodes[uuid] = {
-            "uuid": uuid,
-            "name": name.label,
-            "properties": {"type": "type_definition"},
-        }
-        hcg.add_edge(uuid, parent_type_uuid, "IS_A")
-        milvus.update_centroid(uuid, cluster.embeddings[0], "m")
-        mint_calls.append((name.label, parent_type_uuid))
-        return uuid
-
-    TypeRollupHandler(
-        config=_cfg(),
-        hcg=hcg,
-        milvus=milvus,
-        event_bus=None,
-        hermes_url="http://h",
-        token="t",
-        name_fn=name_fn,
-        mint_fn=mint_fn,
-    ).run()
-
-    # The super-type was rooted under `concept`, not `entity`.
-    assert mint_calls == [("mathematics", "type_concept")]
-    super_uuid = "type_mathematics_super01"
-    assert any(
-        e["source"] == super_uuid
-        and e["target"] == "type_concept"
-        and e["relation"] == "IS_A"
-        for e in hcg.edges
-    )
-    # The realm chain flows down to the leaves.
-    for leaf_uuid in ("type_calculus_aa", "type_algebra_bb"):
-        assert any(
-            e["source"] == leaf_uuid
-            and e["target"] == super_uuid
-            and e["relation"] == "IS_A"
-            for e in hcg.edges
-        )
-
-
-def test_centroid_match_never_reparents_a_seeded_realm_root(monkeypatch):
-    """Blocker (review): the reuse path must never move a seeded structural root.
-    A domain super-cluster whose centroid is nearest the seeded `concept`
-    centroid must MINT a fresh super, not reuse type_concept (which _reparent_one
-    would then move under the domain tree -- no cycle, so the cycle guard cannot
-    stop it). Realm roots are not cluster members, so exclude=members can't catch
-    this; the _PROTECTED_ROOT_UUIDS guard must."""
-    import sophia.maintenance.type_rollup_handler as tr
-
-    tds = [
-        _td("type_concept", "concept", ["root", "node"]),  # seeded root w/ centroid
-        _td("type_calculus_aa", "calculus", ["root", "node", "entity"]),
-        _td("type_algebra_bb", "algebra", ["root", "node", "entity"]),
-    ]
-    hcg = FakeHCG(tds)
-    milvus = FakeMilvus(
-        {
-            "type_concept": [0.95, 0.05],
-            "type_calculus_aa": [1.0, 0.0],
-            "type_algebra_bb": [0.9, 0.1],
-        }
-    )
-    # The cluster centroid is nearest the seeded concept centroid.
-    milvus.find_nearest_types = lambda q, top_k=1: [
-        {"uuid": "type_concept", "score": 0.0}
-    ]
-
-    def _m(uuid, name, vec):
-        return Member(uuid, name, vec, Counter(), "type_definition", None, [], "m")
-
-    leaf = HierarchyNode(
-        members=[
-            _m("type_calculus_aa", "calculus", [1.0, 0.0]),
-            _m("type_algebra_bb", "algebra", [0.9, 0.1]),
-        ],
-        centroid=[0.95, 0.05],
-        children=[
-            HierarchyNode(
-                members=[_m("type_calculus_aa", "calculus", [1.0, 0.0])],
-                centroid=[1.0, 0.0],
-            ),
-            HierarchyNode(
-                members=[_m("type_algebra_bb", "algebra", [0.9, 0.1])],
-                centroid=[0.9, 0.1],
-            ),
-        ],
-    )
-    monkeypatch.setattr(tr, "find_emergent_hierarchy_threshold", lambda *a, **k: [leaf])
-    mint_calls: list = []
-    # name_fn returns a normal label with no parent (no graft rebind interferes).
-    _handler(hcg, milvus, mint_calls=mint_calls, name_label="mathematics").run()
-
-    # The seeded concept root was NOT reused/reparented.
-    assert not any(
-        e["source"] == "type_concept" and e["relation"] == "IS_A" for e in hcg.edges
-    )
-    # A fresh super was minted under entity instead.
-    assert mint_calls == [("mathematics", "type_entity")]
+    assert set(is_a_targets) == {"type_newparent_bb", "type_oldparent_xx"}
+    assert not any(w[0].startswith("delete") for w in hcg.writes)
 
 
 def test_resolve_parent_accepts_covering_types_and_rejects_forbidden():
@@ -1094,61 +710,6 @@ def test_resolve_parent_accepts_covering_types_and_rejects_forbidden():
     assert handler._resolve_parent(None) is None
 
 
-def test_name_reconcile_is_case_insensitive(monkeypatch):
-    """`_uuid_by_name` is keyed case-insensitively: a stored type-def named with
-    different casing ("Mathematics") must still be reused when Hermes coins the
-    lowercase label ("mathematics"), instead of minting a case-variant duplicate
-    (review #165 gemini@365: case-insensitive lookup on the name->uuid map)."""
-    import sophia.maintenance.type_rollup_handler as tr
-
-    tds = [
-        _td("type_mathematics_existing", "Mathematics", ["root", "node", "entity"]),
-        _td("type_calculus_aa", "calculus", ["root", "node", "entity"]),
-        _td("type_algebra_bb", "algebra", ["root", "node", "entity"]),
-    ]
-    hcg = FakeHCG(tds)
-    milvus = FakeMilvus(
-        {
-            "type_mathematics_existing": [0.5, 0.5],
-            "type_calculus_aa": [1.0, 0.0],
-            "type_algebra_bb": [0.9, 0.1],
-        }
-    )
-
-    def _m(uuid, name, vec):
-        return Member(uuid, name, vec, Counter(), "type_definition", None, [], "m")
-
-    leaf = HierarchyNode(
-        members=[
-            _m("type_calculus_aa", "calculus", [1.0, 0.0]),
-            _m("type_algebra_bb", "algebra", [0.9, 0.1]),
-        ],
-        centroid=[0.95, 0.05],
-        children=[
-            HierarchyNode(
-                members=[_m("type_calculus_aa", "calculus", [1.0, 0.0])],
-                centroid=[1.0, 0.0],
-            ),
-            HierarchyNode(
-                members=[_m("type_algebra_bb", "algebra", [0.9, 0.1])],
-                centroid=[0.9, 0.1],
-            ),
-        ],
-    )
-    monkeypatch.setattr(tr, "find_emergent_hierarchy_threshold", lambda *a, **k: [leaf])
-    mint_calls: list = []
-    # Hermes coins lowercase 'mathematics'; the stored 'Mathematics' is reused.
-    _handler(hcg, milvus, mint_calls=mint_calls, name_label="mathematics").run()
-    assert mint_calls == []  # no case-variant duplicate minted
-    for leaf_uuid in ("type_calculus_aa", "type_algebra_bb"):
-        assert any(
-            e["source"] == leaf_uuid
-            and e["target"] == "type_mathematics_existing"
-            and e["relation"] == "IS_A"
-            for e in hcg.edges
-        )
-
-
 def test_resolve_parent_ignores_shadowing_domain_type():
     """A realm root must resolve to its canonical seeded uuid even when a
     case-variant domain type-def ("Concept") shadows the lowercased realm key in
@@ -1179,107 +740,6 @@ def test_resolve_parent_ignores_shadowing_domain_type():
     }
     assert handler._resolve_parent("concept") == "type_concept"
     assert handler._resolve_parent("process") == "type_process"
-
-
-def test_top_level_super_grafts_under_deeper_domain_type(monkeypatch):
-    """The design: a TOP-LEVEL super roots under the CLOSEST covering type Hermes
-    names, NOT just a realm root. Here Hermes names an existing deeper domain type
-    (`science`) as the parent, so `mathematics` roots under `science` (itself
-    under `concept`) -- not flat under `entity`, and not forced up to the realm
-    root. "Create the group as close as you can to the cluster name" (#165)."""
-    import sophia.maintenance.type_rollup_handler as tr
-
-    tds = [
-        _td("type_concept", "concept", ["root", "node"]),  # realm root
-        _td("type_science_xx", "science", ["root", "node", "concept"]),  # deeper cover
-        _td("type_calculus_aa", "calculus", ["root", "node", "entity"]),
-        _td("type_algebra_bb", "algebra", ["root", "node", "entity"]),
-    ]
-    # science roots under concept via an IS_A edge so realm_of walks to a realm.
-    is_a = [
-        {
-            "id": "i1",
-            "source": "type_science_xx",
-            "target": "type_concept",
-            "relation": "IS_A",
-        },
-    ]
-    hcg = FakeHCG(tds, is_a=is_a)
-    milvus = FakeMilvus({"type_calculus_aa": [1.0, 0.0], "type_algebra_bb": [0.9, 0.1]})
-
-    def _m(uuid, name, vec):
-        return Member(uuid, name, vec, Counter(), "type_definition", None, [], "m")
-
-    leaf = HierarchyNode(
-        members=[
-            _m("type_calculus_aa", "calculus", [1.0, 0.0]),
-            _m("type_algebra_bb", "algebra", [0.9, 0.1]),
-        ],
-        centroid=[0.95, 0.05],
-        children=[
-            HierarchyNode(
-                members=[_m("type_calculus_aa", "calculus", [1.0, 0.0])],
-                centroid=[1.0, 0.0],
-            ),
-            HierarchyNode(
-                members=[_m("type_algebra_bb", "algebra", [0.9, 0.1])],
-                centroid=[0.9, 0.1],
-            ),
-        ],
-    )
-    monkeypatch.setattr(tr, "find_emergent_hierarchy_threshold", lambda *a, **k: [leaf])
-
-    mint_calls: list = []
-
-    def name_fn(cluster, candidates, url, tok):
-        # `science` (a deeper domain type) is offered so Hermes can graft under it.
-        assert "science" in candidates
-        return NameResult(
-            label="mathematics", description="", confidence=0.9, parent="science"
-        )
-
-    def mint_fn(
-        cluster,
-        name,
-        *,
-        hcg,
-        milvus,
-        source_cluster_id,
-        parent_type_uuid,
-        realm,
-    ):
-        uuid = f"type_{name.label}_super01"
-        hcg.nodes[uuid] = {
-            "uuid": uuid,
-            "name": name.label,
-            "properties": {"type": "type_definition"},
-        }
-        hcg.add_edge(uuid, parent_type_uuid, "IS_A")
-        milvus.update_centroid(uuid, cluster.embeddings[0], "m")
-        mint_calls.append((name.label, parent_type_uuid))
-        return uuid
-
-    TypeRollupHandler(
-        config=_cfg(),
-        hcg=hcg,
-        milvus=milvus,
-        event_bus=None,
-        hermes_url="http://h",
-        token="t",
-        name_fn=name_fn,
-        mint_fn=mint_fn,
-    ).run()
-
-    # The super rooted under the DEEPER domain type `science`, not `entity`,
-    # and not lifted only as far as the `concept` realm root.
-    assert mint_calls == [("mathematics", "type_science_xx")]
-    super_uuid = "type_mathematics_super01"
-    assert any(
-        e["source"] == super_uuid
-        and e["target"] == "type_science_xx"
-        and e["relation"] == "IS_A"
-        for e in hcg.edges
-    )
 
 
 def test_accreted_content_node_cannot_shadow_protected_root_in_root_uuid_by_name():
@@ -1331,159 +791,15 @@ def test_accreted_content_node_cannot_shadow_protected_root_in_root_uuid_by_name
 
 
 # ---------------------------------------------------------------------------
-# Tests for edge-based _type_uuid_map (#209)
-# ---------------------------------------------------------------------------
+# Regression for stale cached type fields and multiple parents.
 
 
-def test_type_uuid_map_uses_is_a_edge_not_type_uuid_property():
-    """_type_uuid_map must return the IS_A-edge TARGET, not a type_uuid property.
-
-    On a positional/reseeded graph there is no `type_uuid` property; the IS_A
-    edge is the sole membership fact (placement.py L198, #209).
-    """
-    # Two type-defs (so the rollup doesn't short-circuit at len(rows) < 2).
-    tds = [
-        {"uuid": "type_animal", "name": "animal", "properties": {}},
-        {"uuid": "type_plant", "name": "plant", "properties": {}},
-    ]
-    # Two member nodes: explicitly no `type_uuid` property, membership only via
-    # IS_A edge.
-    is_a_edges = [
-        {
-            "id": "e1",
-            "source": "member_dog",
-            "target": "type_animal",
-            "relation": "IS_A",
-        },
-        {
-            "id": "e2",
-            "source": "member_oak",
-            "target": "type_plant",
-            "relation": "IS_A",
-        },
-    ]
-    # Members live in the FakeHCG node map so get_nodes_batch (unused now) would
-    # find them, but we do NOT give them a `type_uuid` property.
-    members = [
-        {"uuid": "member_dog", "name": "dog", "properties": {}},
-        {"uuid": "member_oak", "name": "oak", "properties": {}},
-    ]
-    hcg = FakeHCG(tds, members=members, is_a=is_a_edges)
-    handler = _handler(hcg, FakeMilvus({}))
-    handler._load_type_layer()
-    # _protected_root_uuids must be populated before calling _type_uuid_map.
-    handler._protected_root_uuids = frozenset(
-        handler._root_uuid_by_name.get(n, "")
-        for n in ("root", "node", "entity", "concept", "process", "cognition")
-    )
-
-    result = handler._type_uuid_map(["member_dog", "member_oak"])
-
-    assert (
-        result["member_dog"] == "type_animal"
-    ), "_type_uuid_map should return IS_A edge target, got %r" % result.get(
-        "member_dog"
-    )
-    assert (
-        result["member_oak"] == "type_plant"
-    ), "_type_uuid_map should return IS_A edge target, got %r" % result.get(
-        "member_oak"
-    )
-
-
-def test_type_uuid_map_ignores_type_uuid_property():
-    """Even if a stale `type_uuid` property is present, _type_uuid_map must use
-    the IS_A edge target, not the property value.  The property is a relic of
-    pre-positional graphs; trusting it causes the rollup to no-op on reseeded
-    graphs where edges and properties disagree.
-    """
-    tds = [
-        {"uuid": "type_animal", "name": "animal", "properties": {}},
-        {"uuid": "type_stale", "name": "stale_type", "properties": {}},
-    ]
-    is_a_edges = [
-        # Correct IS_A edge points at type_animal.
-        {
-            "id": "e1",
-            "source": "member_dog",
-            "target": "type_animal",
-            "relation": "IS_A",
-        },
-    ]
-    members = [
-        # Stale property points at type_stale -- should be ignored.
-        {
-            "uuid": "member_dog",
-            "name": "dog",
-            "properties": {"type_uuid": "type_stale"},
-        },
-    ]
-    hcg = FakeHCG(tds, members=members, is_a=is_a_edges)
-    handler = _handler(hcg, FakeMilvus({}))
-    handler._load_type_layer()
-    handler._protected_root_uuids = frozenset(
-        handler._root_uuid_by_name.get(n, "")
-        for n in ("root", "node", "entity", "concept", "process", "cognition")
-    )
-
-    result = handler._type_uuid_map(["member_dog"])
-
-    assert (
-        result["member_dog"] == "type_animal"
-    ), "_type_uuid_map used type_uuid property instead of IS_A edge target"
-
-
-def test_type_uuid_map_returns_empty_for_node_with_no_is_a_edge():
-    """A node with no IS_A edge should not appear in the result dict."""
-    tds = [
-        {"uuid": "type_animal", "name": "animal", "properties": {}},
-        {"uuid": "type_plant", "name": "plant", "properties": {}},
-    ]
-    members = [{"uuid": "member_orphan", "name": "orphan", "properties": {}}]
-    hcg = FakeHCG(tds, members=members, is_a=[])
-    handler = _handler(hcg, FakeMilvus({}))
-    handler._load_type_layer()
-    handler._protected_root_uuids = frozenset()
-
-    result = handler._type_uuid_map(["member_orphan"])
-
-    assert (
-        "member_orphan" not in result
-    ), "Orphan node (no IS_A edge) should not appear in _type_uuid_map result"
-
-
-def test_type_uuid_map_prefers_non_root_target_on_multiple_is_a():
-    """When a node has multiple IS_A edges, the non-protected-root target is
-    preferred so that realm-root membership doesn't mask the node's type identity.
-    """
-    tds = [
-        {"uuid": "type_animal", "name": "animal", "properties": {}},
-        {"uuid": "type_plant", "name": "plant", "properties": {}},
-    ]
-    members = [{"uuid": "member_dog", "name": "dog", "properties": {}}]
-    # Two IS_A edges: one to `entity` (a protected root), one to `type_animal`.
-    is_a_edges = [
-        {
-            "id": "e1",
-            "source": "member_dog",
-            "target": "type_entity",
-            "relation": "IS_A",
-        },
-        {
-            "id": "e2",
-            "source": "member_dog",
-            "target": "type_animal",
-            "relation": "IS_A",
-        },
-    ]
-    hcg = FakeHCG(tds, members=members, is_a=is_a_edges)
-    handler = _handler(hcg, FakeMilvus({}))
-    handler._load_type_layer()
-    # Mark type_entity as a protected root (it was auto-injected by FakeHCG).
-    handler._protected_root_uuids = frozenset({"type_entity"})
-
-    result = handler._type_uuid_map(["member_dog"])
-
-    assert (
-        result["member_dog"] == "type_animal"
-    ), "Should prefer non-root IS_A target over protected realm root"
+def test_rollup_uses_every_membership_and_ignores_stale_type_cache():
+    hcg, milvus = _flat_math(_td("other", "science", []))
+    hcg.nodes["a"]["properties"]["type_uuid"] = "type_entity"
+    hcg.add_edge("a", "other", "IS_A")
+    hcg.writes.clear()
+    _handler(hcg, milvus).run()
+    assert not hcg.writes
+    assert set(hcg.get_is_a_edges(["a"])["a"]) == {"type_entity", "other"}
+    assert "a" not in milvus.reads

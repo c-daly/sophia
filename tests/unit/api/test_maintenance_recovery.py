@@ -12,6 +12,23 @@ from sophia.maintenance.job_queue import MaintenanceJob, MaintenanceQueue
 from sophia.maintenance.scheduler import MaintenanceScheduler
 
 
+def test_default_rollup_runs_without_vector_store_or_hermes():
+    graph = Mock()
+    graph._execute_read.return_value = []
+    connect = Mock(side_effect=AssertionError("vector store unavailable"))
+    handlers = _build_maintenance_handlers(
+        MaintenanceConfig(), graph, connect, None, "http://hermes"
+    )
+    handlers["type_rollup"]()
+    connect.assert_not_called()
+    # No continuing owner exists. Keep deferred proposal reports pending.
+    handlers["relationship_discovery"]()
+    graph._execute_read.assert_not_called()
+    graph.get_all_type_definitions.assert_not_called()
+    graph.list_all_edges.assert_not_called()
+    graph.add_edge.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_maintenance_recovers_after_vector_startup_failure(monkeypatch):
     # Proposals and vector maintenance use the same connection resolver.
@@ -34,7 +51,8 @@ async def test_maintenance_recovers_after_vector_startup_failure(monkeypatch):
     )
 
     graph = Mock()
-    config = MaintenanceConfig(enabled=False)
+    graph._execute_read.return_value = []
+    config = MaintenanceConfig(enabled=False, rollup_sim_threshold=0.7)
     queue = Mock(spec=MaintenanceQueue)
     handlers = _build_maintenance_handlers(
         config, graph, connect, None, "http://hermes"
@@ -90,14 +108,16 @@ async def test_only_vector_work_waits_for_the_shared_graph(monkeypatch):
         "sophia.maintenance.type_rollup_handler.build_type_rollup_handler",
         Mock(return_value=rollup),
     )
-    config = MaintenanceConfig(enabled=False)
+    config = MaintenanceConfig(enabled=False, rollup_sim_threshold=0.7)
     queue = Mock(spec=MaintenanceQueue)
+    graph = Mock()
+    graph._execute_read.return_value = []
     inspection = Mock()
     scheduler = MaintenanceScheduler(
         queue,
         Mock(),
         config,
-        _build_maintenance_handlers(config, Mock(), resolve, None, "http://hermes"),
+        _build_maintenance_handlers(config, graph, resolve, None, "http://hermes"),
         inspection=inspection,
     )
     waiting = [

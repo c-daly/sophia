@@ -66,11 +66,11 @@ def test_reliability_report_replays_judgments_across_restart(isolated_life):
         assert report(store, life) == during
 
 
-def test_graph_correction_is_recalled_after_restart(isolated_life):
+def test_graph_challenge_is_recalled_after_restart(isolated_life):
     from sophia.api.app import _build_maintenance_handlers
     from sophia.cognition.experience_content import text_cues
     from sophia.cognition.experience_service import ExperienceCoordinator
-    from sophia.cognition.maintenance import MembershipReview
+    from sophia.cognition.maintenance import RelationshipReview
     from sophia.hcg_client import HCGClient
     from sophia.maintenance.config import MaintenanceConfig
 
@@ -100,12 +100,12 @@ def test_graph_correction_is_recalled_after_restart(isolated_life):
                 lambda: pytest.fail("Milvus"),
                 None,
                 "",
-                review=MembershipReview(hcg, service),
+                review=RelationshipReview(hcg, service),
             )["type_correction"]
             handler()
             handler()
             assert hcg.get_unique_is_a_parents([part, animal]) == {
-                part: root,
+                part: parent,
                 animal: parent,
             }
             assert memory.sequence == 1
@@ -117,9 +117,10 @@ def test_graph_correction_is_recalled_after_restart(isolated_life):
                 memory, ExperienceEncoder(), ExperienceDecoder()
             )
             (result,) = service.recall(text_cues("tusk", 2048))
-            assert result.experience.kind == ExperienceKind.CORRECTION
+            assert result.experience.kind == ExperienceKind.PROCESSING_RESULT
+            assert result.experience.content["operation"] == "challenge"
             assert result.experience.content["trigger"]["object"]["name"] == "narwhal"
-            assert result.experience.content["after"]["node_uuid"] == root
+            assert result.experience.content["object"]["node_uuid"] == parent
             assert not service.recall(text_cues("orchid", 2048))
         finally:
             memory.close()
@@ -200,6 +201,49 @@ def test_conversation_and_pending_action_pages_use_completion_watermark(isolated
         "followup-output:action-one"
     ]
     store.release(life, "owner")
+
+
+def test_conversation_batches_mixed_receipts_and_rejects_extra_chunks(isolated_life):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "owner")
+    meta = JournalMetadata(
+        "chat",
+        "request",
+        "observation",
+        "hermes",
+        "user",
+        datetime.now(timezone.utc).isoformat(),
+        None,
+        (),
+    )
+    receipts = [
+        b"first",
+        b"x" * (experience_store._CHUNK_BYTES + 3),
+        b"legacy",
+        b"",
+        b"last",
+    ]
+    try:
+        for i, receipt in enumerate(receipts):
+            record = store.append(
+                life, "owner", str(i), b"payload", None if i == 2 else meta
+            )
+            store.complete(life, "owner", record.sequence, receipt)
+        page = store.inspect_conversation_messages(life, "chat")
+        assert [r.receipt for r in page.records] == receipts
+        assert [r.payload for r in page.records] == [None, None, b"payload", None, None]
+        with driver.session(database="neo4j") as session:
+            session.run(
+                "CREATE (:SophiaMemoryChunk {life_id:$life,record_key:'journal:5',"
+                "kind:'receipt',position:1,data:$data})",
+                life=life,
+                data=bytearray(b"extra"),
+            ).consume()
+        with pytest.raises(CorruptExperienceStore):
+            store.inspect_conversation_messages(life, "chat")
+    finally:
+        store.release(life, "owner")
 
 
 def test_journal_checkpoint_suffix_and_retry(isolated_life):
@@ -696,6 +740,35 @@ def test_inspection_pagination_and_verified_readback_preserve_live_life(isolated
         memory.close()
 
 
+@pytest.mark.parametrize(
+    ("damage", "failure"),
+    [
+        ({"lease_until": 1}, OwnershipError),
+        ({"lease_until": "invalid"}, OwnershipError),
+        ({"completed_sequence": 1}, CorruptExperienceStore),
+    ],
+)
+def test_failed_renewal_preserves_previous_lease_and_lock(
+    isolated_life, damage, failure
+):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "writer")
+    with driver.session(database="neo4j") as session:
+        query = "MATCH (l:SophiaMemoryLife {life_id:$life}) "
+        before = session.run(
+            query + "SET l += $damage RETURN properties(l) AS state",
+            life=life,
+            damage=damage,
+        ).single(strict=True)["state"]
+        with pytest.raises(failure):
+            store.renew(life, "writer")
+        after = session.run(query + "RETURN properties(l) AS state", life=life).single(
+            strict=True
+        )["state"]
+        assert after == before
+
+
 def test_one_writer_and_database_clock_fencing(isolated_life):
     driver, life = isolated_life
     store = Neo4jExperienceStore(driver, lease_seconds=10)
@@ -734,6 +807,9 @@ def test_one_writer_and_database_clock_fencing(isolated_life):
             sleep(0.1)
     for operation in (
         lambda: short_lease.append(life, "old", "late", b"data"),
+        lambda: short_lease.run_owned(
+            life, "old", lambda tx: pytest.fail("stale transaction ran")
+        ),
         lambda: short_lease.load(life, "old"),
         lambda: short_lease.renew(life, "old"),
         lambda: short_lease.complete(life, "old", 1, b"receipt"),
@@ -771,6 +847,8 @@ def test_expired_generation_cannot_write_after_same_writer_token_reclaimed(
         sleep(0.1)
     successor = Neo4jExperienceStore(driver)
     successor.claim(life, "same-token")
+    with pytest.raises(OwnershipError):
+        old.renew(life, "same-token")
     with pytest.raises(OwnershipError):
         old.append(life, "same-token", "stale-event", b"data")
     old.release(life, "same-token")
@@ -1398,14 +1476,22 @@ async def test_fastapi_lifespan_restores_before_consumers_and_checkpoints_before
     order = []
     active = None
 
-    class BorrowedHCG:
+    class BorrowedHCG(api.HCGClient):
         database = "neo4j"
 
         def __init__(self, **kwargs):
             self.driver = driver
+            with driver.session(database=self.database) as session:
+                session.run("CREATE (:Node {uuid:$id})", id=life).consume()
 
         def close(self):
             with driver.session(database=self.database) as session:
+                repaired = session.run(
+                    "MATCH (n:Node {uuid:$id}) WITH n, n.confidence AS score "
+                    "DELETE n RETURN score",
+                    id=life,
+                ).single(strict=True)
+                assert repaired["score"] == 0.5
                 state = session.run(
                     "MATCH (l:SophiaMemoryLife {life_id:$life}) "
                     "MATCH (c:SophiaMemoryCheckpoint {life_id:$life,generation:l.checkpoint_generation}) "

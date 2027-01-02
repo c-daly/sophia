@@ -43,6 +43,7 @@ from sophia.cognition.experience_store import (
     JournalConflictError,
 )
 from sophia.cognition.language_decisions import DecisionJournalReader
+from sophia.hcg_client.confidence import QUALIFIERS, REPORTS
 
 Direction = Literal["outgoing", "incoming"]
 _MAX_RECORDS = 16
@@ -59,21 +60,9 @@ _PROVENANCE_FIELDS = (
     "experience_occurred_at",
     "experience_related_event_ids",
 )
-_QUALIFIER_FIELDS = frozenset(
-    {
-        "polarity",
-        "negation",
-        "negated",
-        "negative",
-        "certainty",
-        "valid_from",
-        "valid_until",
-        "valid_to",
-        "qualifiers",
-        "modality",
-        "temporal_scope",
-    }
-)
+Disposition = Literal[
+    "eligible", "current_request", "imagined", "unasserted", "unverified"
+]
 
 
 class _InvalidGraph(ValueError):
@@ -88,7 +77,7 @@ class _SnapshotRecord(BaseModel):
     object: EntityTerm
     relation: str
     properties: dict[str, JsonValue]
-    disposition: Literal["eligible", "current_request", "imagined", "unverified"]
+    disposition: Disposition
     origins: tuple[str, ...] = ()
 
 
@@ -182,9 +171,17 @@ class DirectedRelationSelector:
         )
         query = f"""
         MATCH (anchor:Node {{uuid: $anchor}})
-        OPTIONAL MATCH (edge:Node {{relation: $relation}})
+        OPTIONAL MATCH (edge:Node&!WithdrawnRelationship {{relation: $relation}})
         WHERE edge.{side} = $anchor OR EXISTS {{ MATCH (edge)-[:{linkage}]->(anchor) }}
         RETURN anchor.uuid AS anchor, properties(edge) AS properties,
+               EXISTS {{
+                   MATCH (r:SophiaRelationshipReport {{
+                       life_id:edge.proposal_processing_life_id, processing_id:edge.proposal_processing_id,
+                       step:edge.proposal_processing_step, edge:edge.uuid, source:edge.source,
+                       relation:edge.relation, target:edge.target,
+                       supports:true, pending:false, disposition:'asserted'
+                   }})
+               }} AS confirmed_report,
                [(edge)-[:FROM]->(s) | {{uuid: s.uuid, name: s.name, labels: labels(s)}}] AS sources,
                [(edge)-[:TO]->(t) | {{uuid: t.uuid, name: t.name, labels: labels(t)}}] AS targets
         ORDER BY edge.uuid LIMIT $limit
@@ -217,8 +214,10 @@ class DirectedRelationSelector:
         request_id: str,
         basis: AdmissionReceipt,
         now: datetime,
+        *,
+        confirmed_report: bool = False,
     ) -> tuple[
-        Literal["eligible", "current_request", "imagined", "unverified"],
+        Disposition,
         tuple[str, ...],
     ]:
         if (
@@ -230,7 +229,14 @@ class DirectedRelationSelector:
             "experience_role"
         ) in ("assistant", "reply", "assistant_reply", "output"):
             return "imagined", ()
-        if _QUALIFIER_FIELDS.intersection(properties):
+        if properties.get("assertion") in ("unasserted", "denied"):
+            # A question or denial supplies no positive answer. Other
+            # independently supported records can still answer the query.
+            return "unasserted", ()
+        if (
+            QUALIFIERS.intersection(properties)
+            or properties.get("assertion", "affirmed") != "affirmed"
+        ):
             # This first renderer expresses an unqualified record relationship.
             # Decline records whose additional semantic qualifiers need interpretation.
             return "unverified", ()
@@ -330,7 +336,9 @@ class DirectedRelationSelector:
                 or index >= len(proposed_edges)
                 or not isinstance(mentions, list)
                 or not isinstance(stored_edges, list)
-                or record.record_id not in stored_edges
+                # A deferred teaching is confirmed by the completed maintenance
+                # receipt. The original proposal result stays immutable.
+                or (record.record_id not in stored_edges and not confirmed_report)
             ):
                 raise _InvalidGraph("graph result does not confirm this record")
             edge = proposed_edges[index]
@@ -352,8 +360,9 @@ class DirectedRelationSelector:
                         "proposal endpoint differs from recorded identity"
                     )
             qualifiers = edge.get("properties")
-            if isinstance(qualifiers, dict) and _QUALIFIER_FIELDS.intersection(
-                qualifiers
+            if isinstance(qualifiers, dict) and (
+                QUALIFIERS.intersection(qualifiers)
+                or qualifiers.get("assertion", "affirmed") != "affirmed"
             ):
                 raise _InvalidGraph("proposal carries unsupported semantic qualifiers")
         except _InvalidGraph:
@@ -401,6 +410,9 @@ class DirectedRelationSelector:
                 properties = TypeAdapter(dict[str, JsonValue]).validate_python(
                     raw, strict=True
                 )
+                properties.pop(REPORTS, None)
+                properties.pop("__sophia_revision", None)
+                properties.pop("confidence_source_for", None)
                 sources, targets = row["sources"], row["targets"]
                 if len(sources) != 1 or len(targets) != 1:
                     raise _InvalidGraph("record has ambiguous structural endpoints")
@@ -439,7 +451,13 @@ class DirectedRelationSelector:
                 ):
                     raise _InvalidGraph("duplicate or invalid reified edge identity")
                 disposition, origins = self._provenance(
-                    properties, record, conversation_id, request_id, basis, now
+                    properties,
+                    record,
+                    conversation_id,
+                    request_id,
+                    basis,
+                    now,
+                    confirmed_report=row.get("confirmed_report") is True,
                 )
                 records.append(
                     record.model_copy(

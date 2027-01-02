@@ -9,7 +9,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Node type collections to search (excludes TypeCentroid and Edge).
+# Search graph content, excluding the edge index.
 _SEARCHABLE_TYPES = ("Entity", "Concept", "State", "Process")
 
 
@@ -30,10 +30,6 @@ class RelationshipDiscoverer:
 
         Searches all type collections except *own_type* and returns the
         closest hits as relationship candidates, sorted by distance.
-
-        Note: A future refinement could filter hits by comparing each hit's
-        distance to its own centroid vs. the query, but that requires
-        fetching hit embeddings from Milvus (not returned by search).
 
         Args:
             embedding: The query node's embedding vector.

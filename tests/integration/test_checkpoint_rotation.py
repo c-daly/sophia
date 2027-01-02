@@ -165,9 +165,42 @@ def test_verification_and_restore_bound_the_server_result_not_only_bolt_fetch_si
     assert max(sizes) <= 2
 
 
+def test_file_and_bytes_checkpoints_share_format_and_generation(rotation, tmp_path):
+    driver, life, store = rotation
+    path = tmp_path / "snapshot.pt"
+    path.write_bytes(_snapshot(3).payload)
+    store.checkpoint_file(life, "owner", 3, path)
+    before = _frame(driver, life)
+    path.unlink()
+    assert store.load(life, "owner").checkpoint == _snapshot(3)
+    store.checkpoint(life, "owner", _snapshot(3))
+    assert _frame(driver, life) == before
+
+
+def test_changed_file_fails_verification_before_publication(
+    rotation, tmp_path, monkeypatch
+):
+    driver, life, store = rotation
+    before = _frame(driver, life)
+    path = tmp_path / "snapshot.pt"
+    path.write_bytes(_snapshot(3).payload)
+    original = experience_store._CheckpointRotation._stage
+
+    def mutate(self, generation, payload):
+        path.write_bytes(_snapshot(3).payload[::-1])
+        original(self, generation, payload)
+
+    monkeypatch.setattr(experience_store._CheckpointRotation, "_stage", mutate)
+    with pytest.raises(CorruptExperienceStore):
+        store.checkpoint_file(life, "owner", 3, path)
+    assert _frame(driver, life).active == before.active
+    assert store.load(life, "owner").checkpoint == _snapshot(2)
+
+
+@pytest.mark.parametrize("from_file", [False, True])
 @pytest.mark.parametrize("retiring", [False, True], ids=["staging", "retirement"])
 def test_reopening_after_interrupted_batch_preserves_snapshot_suffix_and_retry(
-    rotation, monkeypatch, retiring
+    rotation, monkeypatch, retiring, from_file, tmp_path
 ):
     driver, life, store = rotation
     before = _frame(driver, life)
@@ -179,7 +212,12 @@ def test_reopening_after_interrupted_batch_preserves_snapshot_suffix_and_retry(
     with monkeypatch.context() as patch:
         _after_commits(patch, driver, store, interrupt)
         with pytest.raises(ConnectionError, match="committed batch"):
-            store.checkpoint(life, "owner", _snapshot(3))
+            if from_file:
+                path = tmp_path / "snapshot.pt"
+                path.write_bytes(_snapshot(3).payload)
+                store.checkpoint_file(life, "owner", 3, path)
+            else:
+                store.checkpoint(life, "owner", _snapshot(3))
     partial = _frame(driver, life)
     assert partial.work is not None
     assert (partial.active != before.active) == retiring

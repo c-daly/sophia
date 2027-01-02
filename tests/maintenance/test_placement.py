@@ -14,7 +14,13 @@ import pytest
 from sophia.maintenance import placement
 
 
-class FakeHCG:
+from tests.maintenance.relationship_double import (
+    RecordingRelationships,
+    WithRelationships,
+)
+
+
+class FakeHCG(WithRelationships):
     """Minimal in-memory reified-edge graph that records every write.
 
     Mirrors the real ``HCGClient`` surface the placement module touches:
@@ -24,6 +30,7 @@ class FakeHCG:
     """
 
     def __init__(self, nodes, edges=None):
+        self.relationships = RecordingRelationships(self)
         # nodes: list of {uuid, name, properties{...}}
         self.nodes = {n["uuid"]: n for n in nodes}
         # edges: list of {id, source, target, relation, properties}
@@ -364,7 +371,7 @@ def test_realm_of_none_when_chain_misses_realm():
 # --------------------------------------------------------------------------- #
 # reparent                                                                    #
 # --------------------------------------------------------------------------- #
-def test_reparent_swings_edge_and_tags_placed_by():
+def test_refinement_retires_only_explicit_parking_and_tags_placed_by():
     nodes, edges, _ = _seed_skeleton()
     nodes = nodes + [_node("u_car", "car")]
     edges = edges + [
@@ -373,7 +380,7 @@ def test_reparent_swings_edge_and_tags_placed_by():
             "source": "u_car",
             "target": "u_entity",
             "relation": "IS_A",
-            "properties": {},
+            "properties": {"placed_by": "root_fallback"},
         }
     ]
     hcg = FakeHCG(nodes, edges)
@@ -385,6 +392,7 @@ def test_reparent_swings_edge_and_tags_placed_by():
         hcg=hcg,
         children_of=children_of,
         placed_by="parent_resolution",
+        parking_root="u_entity",
     )
 
     # old IS_A removed, exactly one new IS_A car -> vehicle carrying placed_by
@@ -398,39 +406,60 @@ def test_reparent_swings_edge_and_tags_placed_by():
     assert "u_car" in children_of["u_vehicle"]
 
 
-def test_reparent_aborts_when_stale_delete_fails():
-    """If deleting the stale IS_A edge fails, reparent must NOT add the new edge
-    -- that would leave two upward IS_A edges. Fail safe: keep the old parent."""
+@pytest.mark.parametrize(
+    "properties",
+    [
+        {},
+        {"placed_by": "name_reuse"},
+        {"placed_by": "root_fallback", "confidence_prior": 0.5},
+    ],
+)
+def test_new_link_keeps_supported_or_unmarked_memberships(properties):
     nodes, edges, _ = _seed_skeleton()
-    nodes = nodes + [_node("u_car", "car")]
-    edges = edges + [
-        {
-            "id": "e_car",
-            "source": "u_car",
-            "target": "u_entity",
-            "relation": "IS_A",
-            "properties": {},
-        }
-    ]
-    hcg = FakeHCG(nodes, edges)
-
-    def boom(_edge_id):
-        raise RuntimeError("db glitch")
-
-    hcg.delete_edge = boom  # stale-edge deletion fails
-
-    children_of = {"u_entity": ["u_car"]}
+    nodes.append(_node("u_car", "car"))
+    previous = {
+        "id": "e_car",
+        "source": "u_car",
+        "target": "u_entity",
+        "relation": "IS_A",
+        "properties": properties,
+    }
+    hcg = FakeHCG(nodes, [*edges, previous])
+    adjacency = {"u_entity": ["u_car"]}
     placement.reparent(
         "u_car",
         "u_vehicle",
         hcg=hcg,
-        children_of=children_of,
+        children_of=adjacency,
         placed_by="parent_resolution",
+        parking_root="u_entity",
     )
+    assert previous in hcg.edges
+    assert {e["target"] for e in hcg.is_a_edges_from("u_car")} == {
+        "u_entity",
+        "u_vehicle",
+    }
+    assert adjacency["u_entity"] == ["u_car"]
 
-    car_edges = hcg.is_a_edges_from("u_car")
-    assert len(car_edges) == 1  # still exactly one upward edge
-    assert car_edges[0]["target"] == "u_entity"  # old parent unchanged (no fork)
+
+def test_failed_replacement_cannot_change_caller_adjacency(monkeypatch):
+    nodes, edges, _ = _seed_skeleton()
+    hcg = FakeHCG(nodes, edges)
+    adjacency = {"u_entity": ["car"]}
+
+    def fail(*args, **kw):
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(hcg.relationships, "apply", fail)
+    with pytest.raises(RuntimeError, match="write failed"):
+        placement.reparent(
+            "car",
+            "u_vehicle",
+            hcg=hcg,
+            children_of=adjacency,
+            placed_by="parent_resolution",
+        )
+    assert adjacency == {"u_entity": ["car"]}
 
 
 def test_reparent_writes_no_ancestors_property():
@@ -622,11 +651,11 @@ def test_repark_points_to_realm_root_with_root_fallback():
     placement.repark("u_outlier", "u_entity", hcg=hcg, children_of=children_of)
 
     outlier_edges = hcg.is_a_edges_from("u_outlier")
-    assert len(outlier_edges) == 1
-    assert outlier_edges[0]["target"] == "u_entity"
-    assert outlier_edges[0]["properties"]["placed_by"] == "root_fallback"
-    assert hcg.delete_edge("e_outlier") is False  # the stale edge is gone
-    assert "u_outlier" not in children_of.get("u_vehicle", [])
+    assert len(outlier_edges) == 2
+    assert outlier_edges[0]["target"] == "u_vehicle"
+    assert outlier_edges[1]["target"] == "u_entity"
+    assert outlier_edges[1]["properties"]["placed_by"] == "root_fallback"
+    assert "u_outlier" in children_of["u_vehicle"]
     assert "u_outlier" in children_of["u_entity"]
 
 
@@ -637,3 +666,22 @@ def test_placed_by_vocabulary_is_pinned():
     assert placement.PLACED_BY_REASONS == frozenset(
         {"parent_resolution", "name_reuse", "root_fallback"}
     )
+
+
+@pytest.mark.parametrize(
+    "second, expected",
+    [("entity", "entity"), ("concept", None), ("a", None), ("missing", None)],
+)
+def test_realm_requires_consensus_across_every_branch(second, expected):
+    nodes = [_node(key, key) for key in ("a", "b", "leaf", "entity", "concept")]
+    hcg = FakeHCG(nodes)
+    for source, target in (
+        ("leaf", "a"),
+        ("leaf", "b"),
+        ("a", "entity"),
+        ("b", second),
+    ):
+        hcg.add_edge(source, target, "IS_A")
+    if second == "a":
+        hcg.add_edge("a", "b", "IS_A")
+    assert placement.realm_of("leaf", hcg=hcg) == expected

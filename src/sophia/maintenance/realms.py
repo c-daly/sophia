@@ -15,3 +15,17 @@ from __future__ import annotations
 
 GRAFTABLE_REALMS = frozenset({"entity", "concept", "process"})
 STRUCTURAL_ROOTS = frozenset({"node", "root"})
+
+
+def is_domain_name(name: object) -> bool:
+    """A content type may be indexed and grouped. System names stay structural."""
+    if not isinstance(name, str):
+        return False
+    key = name.strip().lower()
+    return bool(
+        key
+        and key not in STRUCTURAL_ROOTS
+        and key not in GRAFTABLE_REALMS
+        and key != "cognition"
+        and not key.startswith(("_", "reserved_"))
+    )

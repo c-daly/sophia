@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 from collections import Counter
+from unittest.mock import Mock
+
+import pytest
 
 from sophia.maintenance.emergence_types import EmergentCluster, Member, NameResult
 from sophia.maintenance.type_minting import mint_type
 from sophia.maintenance.changes import after_changes
 
 
-class FakeHCG:
+from tests.maintenance.relationship_double import (
+    RecordingRelationships,
+    WithRelationships,
+)
+
+
+class FakeHCG(WithRelationships):
     def __init__(self, existing_edges=None):
+        self.relationships = RecordingRelationships(self)
         self.added_nodes = []
         self.updated = []
         self.edges = []
@@ -51,10 +61,27 @@ class FakeHCG:
 
 class FakeMilvus:
     def __init__(self):
-        self.centroids = {}
+        self.content = {}
 
-    def update_centroid(self, type_uuid, centroid, model):
-        self.centroids[type_uuid] = (centroid, model)
+    def get_embedding(self, node_type, uuid):
+        assert node_type == "Entity"
+        return self.content.get(uuid)
+
+    def upsert_embedding(self, node_type, uuid, embedding, model):
+        assert node_type == "Entity"
+        self.content[uuid] = (embedding, model)
+
+
+@pytest.fixture(autouse=True)
+def content_space(monkeypatch):
+    monkeypatch.setattr(
+        "sophia.maintenance.type_minting.missing_content_space",
+        lambda _, uuid: (2, "provider"),
+    )
+
+
+def embed(name):
+    return [float(len(name)), 0.25], "provider"
 
 
 def _cluster() -> EmergentCluster:
@@ -86,7 +113,7 @@ def _cluster() -> EmergentCluster:
 
 def test_mint_reports_the_type_placement_after_the_job():
     hcg, milvus = FakeHCG(), FakeMilvus()
-    changes = []
+    review = Mock(life_id="simulation")
 
     def job():
         mint_type(
@@ -94,32 +121,35 @@ def test_mint_reports_the_type_placement_after_the_job():
             NameResult(label="tool", description="tools", confidence=0.8),
             hcg=hcg,
             milvus=milvus,
+            embed=embed,
             source_cluster_id="cl1",
             parent_type_uuid="root",
             realm="entity",
         )
-        assert not changes
+        review.deliver.assert_not_called()
 
-    after_changes(job, changes.extend)()
-    (change,) = changes
-    assert change.child == hcg.added_nodes[0]["uuid"]
-    assert change.previous is None and change.parent == "root"
-    assert change.edge == "edge" and change.trigger is None
+    after_changes(job, review)()
+    review.deliver.assert_called_once()
+    [(claim, evidence, life)] = hcg.relationships.operations
+    assert claim.source == hcg.added_nodes[0]["uuid"]
+    assert claim.relation == "IS_A" and claim.target == "root"
+    assert evidence.origin == "cl1" and life == "simulation"
 
 
-def test_mint_creates_type_node_and_centroid_without_touching_members():
-    """mint_type creates the type-definition node + centroid + its own IS_A edge
+def test_mint_indexes_its_own_name_without_touching_members():
+    """mint_type creates the type-definition node + name vector + its own IS_A edge
     to the parent, but does NOT touch the members -- membership is the
     instance->type IS_A edge, re-pointed by the draining caller via
     placement.reparent (B2/B3, DESIGN §3)."""
     hcg, milvus = FakeHCG(), FakeMilvus()
-    name = NameResult(label="concept", description="ideas", confidence=0.8)
+    name = NameResult(label="calculus", description="ideas", confidence=0.8)
 
     type_uuid = mint_type(
         _cluster(),
         name,
         hcg=hcg,
         milvus=milvus,
+        embed=embed,
         source_cluster_id="cl1",
         parent_type_uuid="entity-uuid",
         realm="entity",
@@ -128,23 +158,22 @@ def test_mint_creates_type_node_and_centroid_without_touching_members():
     # Opaque uuid -- type identity is positional (incoming IS_A), never encoded
     # in the uuid; the name lives on the node, not the id.
     assert not type_uuid.startswith("type_")
-    assert "concept" not in type_uuid
+    assert "calculus" not in type_uuid
 
     tdef = [n for n in hcg.added_nodes if n["node_type"] == "entity"]
     assert len(tdef) == 1
     props = tdef[0]["properties"]
     assert "is_type_definition" not in props
     assert "ancestors" not in props
-    assert props["name_history"][0]["name"] == "concept"
+    assert props["name_history"][0]["name"] == "calculus"
     assert props["name_history"][0]["hermes_confidence"] == 0.8
 
-    # centroid = mean([0,2], [2,0]) = [1, 1]
-    centroid, model = milvus.centroids[type_uuid]
-    assert centroid == [1.0, 1.0]
-    assert model == "all-MiniLM-L6-v2"
+    # The provider's embedding of the label differs from both examples,
+    # their mean [1, 1], and the embedding of the description.
+    assert milvus.content[type_uuid] == ([8.0, 0.25], "provider")
 
     # Members are NOT touched: no `type_uuid`/`type` stamp and no member->type
-    # IS_A edge (mint owns only the type node, its centroid and its parent edge).
+    # IS_A edge (mint owns only the type node, its name vector and its parent edge).
     assert hcg.updated == []
     assert not any(src in {"u1", "u2"} for src, _tgt, _rel in hcg.edges)
 
@@ -165,6 +194,7 @@ def test_mint_under_explicit_parent_creates_is_a_edge():
         name,
         hcg=hcg,
         milvus=milvus,
+        embed=embed,
         source_cluster_id="cl1",
         parent_type_uuid="type_animal",
         realm="entity",
@@ -176,15 +206,16 @@ def test_mint_under_explicit_parent_creates_is_a_edge():
 
 
 def test_same_label_mints_are_distinct_no_overwrite():
-    """Two clusters Hermes names identically must not collide on uuid/centroid."""
+    """Two clusters Hermes names identically must not collide on UUID."""
     hcg, milvus = FakeHCG(), FakeMilvus()
-    name = NameResult(label="concept", description="", confidence=0.8)
+    name = NameResult(label="calculus", description="", confidence=0.8)
 
     uuid_a = mint_type(
         _cluster(),
         name,
         hcg=hcg,
         milvus=milvus,
+        embed=embed,
         source_cluster_id="a",
         parent_type_uuid="entity-uuid",
         realm="entity",
@@ -194,6 +225,7 @@ def test_same_label_mints_are_distinct_no_overwrite():
         name,
         hcg=hcg,
         milvus=milvus,
+        embed=embed,
         source_cluster_id="b",
         parent_type_uuid="entity-uuid",
         realm="entity",
@@ -201,7 +233,7 @@ def test_same_label_mints_are_distinct_no_overwrite():
 
     assert uuid_a != uuid_b
     assert not uuid_a.startswith("type_") and not uuid_b.startswith("type_")
-    assert uuid_a in milvus.centroids and uuid_b in milvus.centroids
+    assert uuid_a in milvus.content and uuid_b in milvus.content
     # Distinct taxonomy IS_A edges (minted type -> parent); the members are never
     # touched by mint -- membership is the instance->type IS_A edge, owned by the
     # draining caller (B2/B3).
@@ -224,6 +256,7 @@ def test_messy_label_is_not_encoded_in_the_opaque_uuid():
         name,
         hcg=hcg,
         milvus=milvus,
+        embed=embed,
         source_cluster_id="cl1",
         parent_type_uuid="entity-uuid",
         realm="entity",
@@ -261,6 +294,7 @@ def test_mint_does_not_touch_member_is_a_edges():
         name,
         hcg=hcg,
         milvus=FakeMilvus(),
+        embed=embed,
         source_cluster_id="cl",
         parent_type_uuid=parent,
         realm="entity",
@@ -283,13 +317,14 @@ def test_mint_writes_no_ancestors_property():
     naming-driven-typing B1 T3). The parent IS_A edge, which IS that structural
     fact, must still be created."""
     hcg, milvus = FakeHCG(), FakeMilvus()
-    name = NameResult(label="concept", description="ideas", confidence=0.8)
+    name = NameResult(label="calculus", description="ideas", confidence=0.8)
 
     type_uuid = mint_type(
         _cluster(),
         name,
         hcg=hcg,
         milvus=milvus,
+        embed=embed,
         source_cluster_id="cl1",
         parent_type_uuid="type_animal",
         realm="entity",
@@ -301,7 +336,7 @@ def test_mint_writes_no_ancestors_property():
     props = tdef[0]["properties"]
     assert "ancestors" not in props
     # The genuine non-structural property (name_history) is still written.
-    assert props["name_history"][0]["name"] == "concept"
+    assert props["name_history"][0]["name"] == "calculus"
     # The parent IS_A edge IS the structure and is still created.
     assert (type_uuid, "type_animal", "IS_A") in hcg.edges
 
@@ -317,6 +352,7 @@ def test_mint_carries_placed_by_on_parent_is_a_edge():
         name,
         hcg=hcg,
         milvus=milvus,
+        embed=embed,
         source_cluster_id="cl1",
         parent_type_uuid="type_vehicle",
         realm="entity",
@@ -329,7 +365,7 @@ def test_mint_carries_placed_by_on_parent_is_a_edge():
 
 
 def test_mint_omits_placed_by_property_when_absent():
-    """The gated-off rollup caller omits placed_by; the IS_A edge then carries no
+    """The rollup caller omits placed_by; the IS_A edge then carries no
     placement property (non-breaking)."""
     hcg, milvus = FakeHCG(), FakeMilvus()
     name = NameResult(label="boat", description="", confidence=0.8)
@@ -339,6 +375,7 @@ def test_mint_omits_placed_by_property_when_absent():
         name,
         hcg=hcg,
         milvus=milvus,
+        embed=embed,
         source_cluster_id="cl1",
         parent_type_uuid="entity-uuid",
         realm="entity",

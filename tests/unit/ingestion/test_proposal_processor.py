@@ -11,9 +11,6 @@ class TestProposalProcessor:
         mock_hcg.add_node.return_value = "new-uuid"
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
         result = processor.process(
@@ -110,9 +107,6 @@ class TestProposalProcessor:
             if query["query_embedding"] == [0.1] * 384
             else []
         )
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_location", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
         result = processor.process(
@@ -175,9 +169,6 @@ class TestProposalProcessor:
         # yet when the second mention is processed, so the search misses it. The
         # in-process embedding dedup must catch it instead.
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
         node = {
@@ -236,9 +227,6 @@ class TestProposalProcessor:
 
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
         # No "embedding" key: these mentions have no meaning signal.
@@ -319,9 +307,6 @@ class TestProposalProcessor:
         }
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_location", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
         result = processor.process(
@@ -382,9 +367,6 @@ class TestProposalProcessor:
         }
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_location", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
         result = processor.process(
@@ -457,7 +439,6 @@ class TestProposalProcessor:
         }
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = []
 
         processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
         result = processor.process(
@@ -529,9 +510,6 @@ class TestProposalProcessor:
         mock_hcg.find_nodes_by_names.side_effect = Exception("Neo4j connection failed")
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_location", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
         result = processor.process(
@@ -578,9 +556,6 @@ class TestProposalProcessor:
         mock_hcg.add_edge.return_value = "edge-uuid"
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
         result = processor.process(
@@ -642,9 +617,6 @@ class TestProposalProcessor:
         mock_hcg.add_edge.return_value = "edge-uuid"
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(hcg_client=mock_hcg, milvus_sync=mock_milvus)
         result = processor.process(
@@ -722,9 +694,6 @@ class TestBatchEmbeddings:
         if mock_milvus is None:
             mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
         from sophia.ingestion.proposal_processor import ProposalProcessor
 
         return (
@@ -779,9 +748,6 @@ class TestBatchEmbeddings:
         mock_hcg.add_edge.return_value = "edge-uuid-1"
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
 
         from sophia.ingestion.proposal_processor import ProposalProcessor
 
@@ -835,9 +801,6 @@ class TestBatchEmbeddings:
         mock_hcg.add_node.return_value = "uuid-1"
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
         mock_milvus.batch_upsert_embeddings.side_effect = RuntimeError(
             "Milvus connection lost"
         )
@@ -878,9 +841,6 @@ class TestBatchEmbeddings:
         mock_hcg.find_nodes_by_names.return_value = {"France": {"uuid": "france-uuid"}}
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_location", "score": 0.1},
-        ]
         mock_milvus.batch_upsert_embeddings.side_effect = RuntimeError("Milvus down")
 
         from sophia.ingestion.proposal_processor import (
@@ -950,9 +910,6 @@ class TestBatchEmbeddings:
         mock_hcg.add_node.side_effect = ["uuid-X", "type-def-X"]
         mock_milvus = MagicMock()
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
 
         from sophia.ingestion.proposal_processor import ProposalProcessor
 
@@ -1191,14 +1148,11 @@ class TestProposalProcessorEventBus:
         mock_hcg.get_node.return_value = {
             "uuid": "type_entity",
             "name": "entity",
-            "properties": {"member_count": 1, "centroid": [0.1] * 384},
+            "properties": {"member_count": 1},
         }
         mock_hcg.get_nodes_batch.return_value = []
         mock_hcg.find_nodes_by_names.return_value = {}
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
         mock_milvus.batch_upsert_embeddings.return_value = None
 
         processor = ProposalProcessor(mock_hcg, mock_milvus, event_bus=mock_event_bus)
@@ -1253,9 +1207,6 @@ class TestProposalProcessorEventBus:
         mock_hcg.add_node.return_value = "node-uuid-1"
         mock_hcg.get_nodes_batch.return_value = []
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(mock_hcg, mock_milvus)
 
@@ -1293,9 +1244,6 @@ class TestProposalProcessorEventBus:
         mock_hcg.add_node.return_value = "node-uuid-1"
         mock_hcg.get_nodes_batch.return_value = []
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(mock_hcg, mock_milvus, event_bus=mock_event_bus)
 
@@ -1345,14 +1293,11 @@ class TestProposalProcessorRedisSnapshot:
         mock_hcg.get_node.return_value = {
             "uuid": "type_entity",
             "name": "entity",
-            "properties": {"member_count": 1, "centroid": [0.1] * 384},
+            "properties": {"member_count": 1},
         }
         mock_hcg.get_nodes_batch.return_value = []
         mock_hcg.find_nodes_by_names.return_value = {}
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
         mock_milvus.batch_upsert_embeddings.return_value = None
 
         processor = ProposalProcessor(
@@ -1454,9 +1399,6 @@ class TestProposalProcessorRedisSnapshot:
         mock_hcg.add_node.return_value = "new-uuid"
         mock_hcg.get_nodes_batch.return_value = []
         mock_milvus.search_similar.return_value = []
-        mock_milvus.find_nearest_types.return_value = [
-            {"uuid": "type_entity", "score": 0.1},
-        ]
 
         processor = ProposalProcessor(mock_hcg, mock_milvus)
 

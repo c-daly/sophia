@@ -38,8 +38,7 @@ class MaintenanceConfig(BaseSettings):
     variance_threshold: float = Field(
         default=0.6,
         gt=0,
-        description="Mean squared distance from centroid above which a type is a "
-        "junk-drawer candidate (cheap pre-filter for emergence).",
+        description="Minimum within-pool embedding variance for type discovery.",
     )
     min_cluster_size: int = Field(
         default=3, ge=2, description="Smallest cluster that may be minted into a type."
@@ -57,21 +56,12 @@ class MaintenanceConfig(BaseSettings):
         description="Discard Hermes cluster names below this confidence.",
     )
     rollup_enabled: bool = Field(
-        # The rollup is now fully edge-based (#209):
-        #   (a) realm roots are resolved by uuid positionally via _root_uuid_by_name
-        #       (landed in commit 5e8825b; no `type_<name>` slugs remain), and
-        #   (b) membership is derived from the IS_A edge target in _type_uuid_map,
-        #       not from the `type_uuid` / `type` property (which doesn't exist on
-        #       a reseeded graph).
-        # Both blockers are gone; the rollup can run on positional/reseeded graphs.
         default=True,
-        description="Run the periodic type-level rollup that groups the flat "
-        "layer of emergent types into super-types (#160). Enabled after "
-        "edge-based realm-root resolution and IS_A-edge read-path (#209).",
+        description="Reconcile explicit reports and optionally group flat types.",
     )
     rollup_interval_seconds: int = Field(
         default=600,
-        description="How often the type_rollup pass trolls the type layer.",
+        description="Seconds between type rollup passes.",
     )
     rollup_min_cluster_size: int = Field(
         default=2, ge=2, description="Min types in a leaf group during rollup."
@@ -79,18 +69,10 @@ class MaintenanceConfig(BaseSettings):
     rollup_min_supercluster_size: int = Field(
         default=2, ge=2, description="Min child groups needed to mint a super-type."
     )
-    rollup_sim_threshold: float = Field(
-        default=0.70,
+    rollup_sim_threshold: float | None = Field(
+        default=None,
         ge=0,
         le=1.0,
-        description="Cosine-similarity threshold for tier-2 super-clustering "
-        "(#220): type-centroids at/above it group into one super-type.",
-    )
-    type_match_threshold: float = Field(
-        default=0.9,
-        ge=0,
-        le=1.0,
-        description="Cosine similarity above which an emergent cluster is "
-        "reconciled into an existing type (its members are retyped to that type) "
-        "instead of minting a new duplicate type (#504 match-before-mint).",
+        description="Optional cosine threshold for proposing groups of flat types "
+        "from name embeddings. Explicit reports use relationship discovery.",
     )

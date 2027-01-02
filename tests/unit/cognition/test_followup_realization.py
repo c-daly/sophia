@@ -319,6 +319,60 @@ async def test_verified_prefix_resumes_before_a_followup(selected):
     assert not transcript.page(CONVERSATION, after_sequence=after).messages
 
 
+@pytest.mark.parametrize("prior_speech", [True, False])
+async def test_handoff_after_new_speech_cannot_end_at_an_old_snapshot(
+    prior_speech, monkeypatch
+):
+    journal = DeliveryJournal()
+    memory = ContinuingMemory(journal, LIFE)
+    service = coordinator(memory)
+    transcript = ConversationTranscript(service, journal)
+    reads = TranscriptReads(transcript)
+    ready, release = Event(), Event()
+    page = transcript.page
+    cursors = []
+
+    def hold_first(*args, **kwargs):
+        result = page(*args, **kwargs)
+        cursors.append(kwargs["after_sequence"])
+        if len(cursors) == 1:
+            ready.set()
+            assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(transcript, "page", hold_first)
+    monkeypatch.setattr("sophia.api.conversations._POLL_BUDGET", 4)
+    try:
+        if prior_speech:
+            service.admit(observation("old", "one", "First.", OBSERVED_AT))
+        initial = asyncio.create_task(reads.poll(CONVERSATION, 0, 100))
+        assert await asyncio.to_thread(ready.wait, 3)
+        initial.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await initial
+        release.set()
+        async with asyncio.timeout(2):
+            while not reads._expirations:
+                await asyncio.sleep(0.005)
+        latest = service.admit(observation("new", "two", "Correction.", OBSERVED_AT))
+        result = await reads.poll(CONVERSATION, 0, 100)
+        assert result.through_sequence == latest.sequence
+        messages = list(result.messages)
+        if prior_speech:
+            assert result.has_more and result.next_sequence == 1
+            result = await reads.poll(CONVERSATION, result.next_sequence, 100)
+            messages.extend(result.messages)
+        assert not result.has_more and result.next_sequence == latest.sequence
+        assert [m.event_id for m in messages] == (
+            ["old", "new"] if prior_speech else ["new"]
+        )
+        assert cursors == [0, int(prior_speech)]
+    finally:
+        release.set()
+        await reads.close()
+        memory.close()
+
+
 async def test_verified_page_survives_an_overlapping_admission(selected, monkeypatch):
     journal, _, service, *_ = selected
     transcript = ConversationTranscript(service, journal)

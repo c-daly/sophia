@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, TypeVar
 
 import torch
@@ -18,6 +19,7 @@ from sophia.cognition.experience import (
     CODEC_VERSION,
     AdmissionReceipt,
     DecodedExperience,
+    EncodedExperience,
     Experience,
     ExperienceDecoder,
     ExperienceEncoder,
@@ -57,11 +59,27 @@ class ExperienceCoordinator:
     def available(self) -> bool:
         return self._memory.available
 
-    def check_readable(self) -> None:
-        self._memory.check_readable()
+    def check_readable(self, *, transcript: str | None = None) -> int:
+        return self._memory.check_readable(transcript=transcript)
 
     def ensure_ready(self) -> None:
         self._memory.ensure_ready()
+
+    def intake_busy(self, busy: bool) -> None:
+        self._memory.intake_busy(busy)
+
+    def has_admitted(self, event_id: str) -> bool:
+        return self._memory.has_admitted(event_id)
+
+    def admitted_receipt(self, experience: Experience) -> AdmissionReceipt:
+        """Verify an exact admitted envelope without appending a second time."""
+        receipt = self._memory.admitted_receipt(experience.event_id)
+        self.verify_admission(experience, receipt)
+        return receipt
+
+    def prepare(self, experience: Experience) -> EncodedExperience:
+        """Prepare immutable rows without touching the owner, clock or journal."""
+        return self._encoder.encode(experience)
 
     def run_owned_transaction(
         self, operation: Callable[[ManagedTransaction], _T]
@@ -71,6 +89,10 @@ class ExperienceCoordinator:
     def admit(
         self, experience: Experience, cues: torch.Tensor | None = None
     ) -> AdmissionReceipt:
+        return self.admit_prepared(self._encoder.encode(experience, cues))
+
+    def admit_prepared(self, encoded: EncodedExperience) -> AdmissionReceipt:
+        experience = encoded.experience
         with tracer.start_as_current_span(
             "sophia.memory.admit",
             record_exception=False,
@@ -79,7 +101,7 @@ class ExperienceCoordinator:
             span.set_attribute("logos.event_id", experience.event_id)
             span.set_attribute("logos.request_id", experience.request_id[:128])
             try:
-                return self._memory.admit(self._encoder.encode(experience, cues))
+                return self._memory.admit(encoded)
             except Exception as error:
                 span.set_status(StatusCode.ERROR, type(error).__name__)
                 raise
@@ -152,6 +174,33 @@ class ExperienceCoordinator:
     def readback(self, receipt: AdmissionReceipt) -> DecodedExperience:
         """Decode the actual retained occurrence addressed by a durable receipt."""
         return self._decoder.decode(self._memory.readback(receipt))
+
+    def readback_for_recollection(
+        self,
+        receipts: tuple[AdmissionReceipt, ...],
+        cached: Collection[int],
+        pool: ThreadPoolExecutor | None,
+    ) -> dict[int, Experience]:
+        """Verify every receipt in order, then decode only detached cache misses."""
+        missing = []
+        for receipt in receipts:
+            # A cached quote never vouches for live ownership or intact vectors.
+            retained = self._memory.readback(receipt)
+            if receipt.sequence not in cached:
+                missing.append(retained)
+        if pool is None or len(missing) < 2:
+            return {
+                item.receipt.sequence: self._decoder.decode(item).experience
+                for item in missing
+            }
+        pending = {}
+        try:
+            for item in missing:
+                pending[item.receipt.sequence] = pool.submit(self._decoder.decode, item)
+            return {seq: work.result().experience for seq, work in pending.items()}
+        finally:
+            # A failed decode must not leave work behind for the next delivery.
+            wait(pending.values())
 
     def verify_admission(
         self,

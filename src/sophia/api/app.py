@@ -47,7 +47,7 @@ from logos_test_utils import setup_logging
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
-from sophia.maintenance.changes import Review, after_changes
+from sophia.maintenance.changes import Review, after_changes, recovery
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.job_queue import MaintenanceQueue
 from sophia.maintenance.scheduler import MaintenanceScheduler
@@ -97,6 +97,8 @@ from sophia.planner.tabletop import Placement
 from sophia.executor import Executor
 from sophia.knowledge_graph import KnowledgeGraph, Node, Edge
 from sophia.hcg_client import HCGClient
+from sophia.hcg_client.confidence import FIELDS as CONFIDENCE_FIELDS
+from sophia.hcg_client.confidence import prior
 from sophia.cwm_g import ContinuousWorkingMemoryGenerative
 from sophia.cwm_a import ContinuousWorkingMemoryAssociative, CWMAStateService
 from sophia.jepa import JEPARunner
@@ -177,9 +179,11 @@ def _build_maintenance_handlers(
     event_bus: EventBus | None,
     hermes_url: str,
     review: "Review | None" = None,
+    redis_client: Any | None = None,
 ) -> dict[str, Callable[..., None]]:
     """Keep dispatch available while proposal intake and maintenance reconnect."""
     from sophia.maintenance.emergence_handler import build_emergence_handler
+    from sophia.maintenance.relationship_discovery import RelationshipDiscovery
     from sophia.maintenance.type_correction_handler import build_type_correction_handler
     from sophia.maintenance.type_rollup_handler import build_type_rollup_handler
 
@@ -205,6 +209,11 @@ def _build_maintenance_handlers(
             run_one(type_uuid)
 
     def handle_type_rollup() -> None:
+        # Reconcile explicit reports (including type-to-type memberships)
+        # even when optional vector proposals are disabled or unavailable.
+        handle_relationship_discovery()
+        if config.rollup_sim_threshold is None:
+            return
         run_rollup = build_type_rollup_handler(
             config=config,
             hcg=hcg,
@@ -215,26 +224,31 @@ def _build_maintenance_handlers(
         )
         run_rollup()
 
-    def handle_relationship_discovery(
-        node_uuids: list | None = None, **kwargs: object
-    ) -> None:
-        """Adapter: scheduler params -> RelationshipDiscoverer.find_candidates.
-
-        The underlying ``find_candidates`` requires per-node embedding
-        and type info. Embedding lookup infrastructure (e.g.
-        ``HCGMilvusSync.get_node_embedding``) does not exist yet, so
-        this adapter logs and skips until that API is available.
-        """
-        if not node_uuids:
-            logger.warning("relationship_discovery job missing node_uuids")
-            return
-        # TODO: Implement when HCGMilvusSync exposes a
-        # get_node_embedding(uuid) -> {embedding, node_type} method.
-        logger.info(
-            "relationship_discovery: skipping %d node(s) — "
-            "per-node embedding lookup not yet available",
-            len(node_uuids),
+    life = (
+        review.life_id
+        if review
+        else get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia")
+    )
+    # Leave deferred proposal receipts pending until this life has an owner.
+    discovery = (
+        RelationshipDiscovery(
+            hcg, review.life_id, owned_transaction=review.owned_transaction
         )
+        if review is not None
+        else None
+    )
+
+    def handle_relationship_discovery(
+        node_uuids: list[str] | None = None, **kwargs: object
+    ) -> None:
+        if discovery is not None and discovery.run(node_uuids):
+            from sophia.maintenance.type_snapshot import (
+                publish_type_snapshot,
+                publish_relation_snapshot,
+            )
+
+            publish_type_snapshot(hcg, redis_client)
+            publish_relation_snapshot(hcg, redis_client)
 
     # Structural correction needs only the graph. Register all adapters before
     # subscriptions start so an unavailable vector store can never lose a job
@@ -247,9 +261,12 @@ def _build_maintenance_handlers(
         ),
         "type_rollup": handle_type_rollup,
     }
-    if review is None:
-        return handlers
-    return {name: after_changes(handler, review) for name, handler in handlers.items()}
+    # Keep committed events for the configured life even when AM could not
+    # open at startup. Ordinary graph-only jobs need no ML imports.
+    return {
+        name: after_changes(handler, review, life=life or "sophia")
+        for name, handler in handlers.items()
+    }
 
 
 def _run_full_type_emergence_scan(
@@ -462,6 +479,15 @@ async def _stop_feedback_delivery(
         pass
     except Exception:
         logger.exception("Feedback worker stopped with an error")
+
+
+async def _initialize_confidence(client: HCGClient) -> None:
+    """Repair old graphs independently of Milvus, Redis and request handling."""
+    try:
+        count = await asyncio.to_thread(client.repair_confidence)
+        logger.info("Initialized confidence on %d HCG records", count)
+    except Exception:
+        logger.exception("Could not initialize legacy HCG confidence")
 
 
 @asynccontextmanager
@@ -725,12 +751,16 @@ async def _service_lifespan(
         resources.push_async_callback(graph.close)
 
     if experience_service is not None and _hcg_client is not None:
+        from concurrent.futures import ThreadPoolExecutor
+
         from sophia.api.conversations import TranscriptReads
         from sophia.cognition.conversation_transcript import ConversationTranscript
         from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
+        from sophia.cognition.transcript_cache import TranscriptCache
         from sophia.ingestion.association_delivery import AssociationDelivery
         from sophia.ingestion.association_store import Neo4jAssociationPlanStore
         from sophia.ingestion.conversation_delivery import (
+            MAX_RECOLLECTIONS,
             ConversationDeliveryCoordinator,
         )
 
@@ -751,9 +781,23 @@ async def _service_lifespan(
             max_connection_pool_size=4,
         )
         resources.callback(replay_driver.close)
+        from redis import Redis
+        from redis.backoff import NoBackoff
+        from redis.retry import Retry
+
+        transcript_redis = Redis.from_url(
+            feedback_config.redis.url,
+            socket_connect_timeout=0.05,
+            socket_timeout=0.05,
+            retry=Retry(NoBackoff(), 0),
+        )
+        resources.callback(transcript_redis.close)
+        transcript_cache = TranscriptCache(transcript_redis)
         app.state.conversation_transcript = TranscriptReads(
             ConversationTranscript(
-                experiences, Neo4jExperienceStore(replay_driver, _hcg_client.database)
+                experiences,
+                Neo4jExperienceStore(replay_driver, _hcg_client.database),
+                transcript_cache,
             )
         )
         resources.push_async_callback(app.state.conversation_transcript.close)
@@ -768,44 +812,45 @@ async def _service_lifespan(
             _hcg_client.database,
             owned_transaction=experiences.run_owned_transaction,
         )
-        language_selection = None
-        followup_selector = None
-        if (
+        from sophia.cognition.directed_relation_selection import (
+            DirectedRelationSelector,
+        )
+        from sophia.cognition.language_decisions import LanguageDecisionPublisher
+        from sophia.ingestion.language_selection import LanguageSelection
+
+        # A proposal's own query is sufficient. Keep caller-authored intent
+        # and follow-up communication under their existing opt-in.
+        caller_intents = (
             get_env_value("SOPHIA_LANGUAGE_DECISIONS_ENABLED", default="false")
             or "false"
-        ).strip().lower() in {"1", "true", "yes", "on"}:
-            from redis import Redis
-
-            from sophia.cognition.directed_relation_selection import (
-                DirectedRelationSelector,
-            )
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        decision_cache = Redis.from_url(
+            feedback_config.redis.url,
+            socket_connect_timeout=0.5,
+            socket_timeout=0.5,
+        )
+        resources.callback(decision_cache.close)
+        relation_selector = DirectedRelationSelector(
+            _hcg_client.driver, _hcg_client.database, experiences, decision_journal
+        )
+        decision_publisher = LanguageDecisionPublisher(
+            experiences,
+            decision_journal,
+            decision_cache,
+            graph_verifier=relation_selector.verify_graph_evidence,
+        )
+        language_selection = LanguageSelection(
+            decision_publisher, relation_selector, caller_intents=caller_intents
+        )
+        followup_selector = None
+        if caller_intents:
             from sophia.cognition.followup_communication import (
                 FollowupCommunicationSelector,
             )
             from sophia.cognition.followup_realization import (
                 FollowupCommunicationWorker,
             )
-            from sophia.cognition.language_decisions import LanguageDecisionPublisher
-            from sophia.ingestion.language_selection import LanguageSelection
 
-            decision_cache = Redis.from_url(
-                feedback_config.redis.url,
-                socket_connect_timeout=0.5,
-                socket_timeout=0.5,
-            )
-            resources.callback(decision_cache.close)
-            relation_selector = DirectedRelationSelector(
-                _hcg_client.driver, _hcg_client.database, experiences, decision_journal
-            )
-            decision_publisher = LanguageDecisionPublisher(
-                experiences,
-                decision_journal,
-                decision_cache,
-                graph_verifier=relation_selector.verify_graph_evidence,
-            )
-            language_selection = LanguageSelection(
-                decision_publisher, relation_selector
-            )
             followup_selector = FollowupCommunicationSelector(
                 experiences, decision_publisher
             )
@@ -835,6 +880,11 @@ async def _service_lifespan(
                 logger.info(
                     "Follow-up actions remain retained until Hermes authorization is configured"
                 )
+        recollection_pool = resources.enter_context(
+            ThreadPoolExecutor(
+                max_workers=MAX_RECOLLECTIONS, thread_name_prefix="sophia-recollection"
+            )
+        )
         app.state.delivery_coordinator = ConversationDeliveryCoordinator(
             experiences,
             None,
@@ -842,6 +892,8 @@ async def _service_lifespan(
             language_selection,
             followup_selector,
             processor_factory=lambda: graph.require().processor,
+            recollection_pool=recollection_pool,
+            quote_cache=transcript_cache,
         )
 
     # Raw experience admission remains possible when graph processing is unavailable.
@@ -856,6 +908,11 @@ async def _service_lifespan(
             _proposal_worker = ProposalWorker(
                 queue=proposal_queue,
                 graph_queue=GraphProposalQueue(proposal_queue),
+                preparation_pool=resources.enter_context(
+                    ThreadPoolExecutor(
+                        max_workers=2, thread_name_prefix="sophia-prepare"
+                    )
+                ),
                 coordinator=app.state.delivery_coordinator,
                 inspection=operational_recorder,
             )
@@ -866,6 +923,13 @@ async def _service_lifespan(
             logger.info("Proposal processing worker initialized")
         except Exception as e:
             logger.warning(f"Proposal worker unavailable: {e}")
+
+    # Delivery of previously committed changes must survive a missing broker.
+    review = None
+    if experience_service is not None and _hcg_client is not None:
+        from sophia.cognition.maintenance import RelationshipReview
+
+        review = RelationshipReview(_hcg_client, experience_service.coordinator)
 
     # Initialize Maintenance Scheduler
     _maintenance_scheduler = None
@@ -886,13 +950,6 @@ async def _service_lifespan(
 
             _handlers = {}
             if _hcg_client is not None:
-                review = None
-                if experience_service is not None:
-                    from sophia.cognition.maintenance import MembershipReview
-
-                    review = MembershipReview(
-                        _hcg_client, experience_service.coordinator
-                    )
                 _handlers = _build_maintenance_handlers(
                     _maintenance_config,
                     _hcg_client,
@@ -900,6 +957,7 @@ async def _service_lifespan(
                     _event_bus,
                     feedback_config.hermes_url,
                     review=review,
+                    redis_client=_maint_redis,
                 )
             else:
                 logger.warning("HCG unavailable. Maintenance jobs have no handlers.")
@@ -920,7 +978,17 @@ async def _service_lifespan(
 
     logger.info("Sophia API service started successfully")
 
-    yield
+    repair = (
+        asyncio.create_task(_initialize_confidence(_hcg_client))
+        if _hcg_client is not None
+        else None
+    )
+    try:
+        async with recovery(review):
+            yield
+    finally:
+        if repair is not None:
+            await repair
 
     # Shutdown
     logger.info("Shutting down Sophia API service...")
@@ -1151,7 +1219,11 @@ def create_app() -> FastAPI:
                 )
 
             # Extract state from node properties
-            state_data = state_node.get("properties", {})
+            state_data = {
+                k: v
+                for k, v in state_node.get("properties", {}).items()
+                if k not in CONFIDENCE_FIELDS
+            }
 
             return StateResponse(
                 state=state_data,
@@ -1510,7 +1582,11 @@ def create_app() -> FastAPI:
 
             # Read current state from Neo4j HCG
             state_node = _hcg_client.get_node("current_state")
-            current_state = state_node.get("properties", {}) if state_node else {}
+            current_state = {
+                k: v
+                for k, v in (state_node or {}).get("properties", {}).items()
+                if k not in CONFIDENCE_FIELDS
+            }
             proposal = await asyncio.to_thread(
                 _planner.propose, goal_payload, current_state
             )
@@ -2365,11 +2441,8 @@ def create_app() -> FastAPI:
             nodes = _hcg_client.list_all_nodes(node_type=entity_type, limit=limit)
 
             # Optionally attach stored content vectors so Apollo's explorer can
-            # lay nodes out by embedding (semantic layout). All content node
-            # types share ONE Milvus collection keyed by uuid (#505, Chris:
-            # "one collection is how it's supposed to be"); the realm
-            # (Entity/Concept/State/Process) does NOT select a collection, so
-            # every uuid is looked up in that single content collection. The
+            # lay nodes out by embedding (semantic layout). Learned types and
+            # instances share the same content index across realms (#505). The
             # `uuid in [...]` filter is batched: a single list of up to 10k
             # 36-char uuids is ~400 KB and exceeds Milvus's expression cap,
             # which would throw and (via the except) null *everything*. uuid is
@@ -2381,11 +2454,9 @@ def create_app() -> FastAPI:
                     from pymilvus import Collection
 
                     from logos_hcg.sync import COLLECTION_NAMES
-                    from sophia.ingestion.proposal_processor import (
-                        _CONTENT_COLLECTION,
-                    )
+                    from sophia.hcg_client.embeddings import CONTENT_COLLECTION
 
-                    _cname = COLLECTION_NAMES[_CONTENT_COLLECTION]
+                    _cname = COLLECTION_NAMES[CONTENT_COLLECTION]
                     _uuids = [str(_n["uuid"]) for _n in nodes]
                     _col = Collection(_cname)
                     _col.load()
@@ -3169,7 +3240,7 @@ def create_app() -> FastAPI:
                     },
                     "source": "persona_api",
                     "derivation": "observed",
-                    "confidence": request.confidence or 1.0,
+                    "confidence": prior(estimate=request.confidence),
                     "tags": [f"entry_type:{request.entry_type}"],
                     "links": {},
                 },
@@ -3368,7 +3439,7 @@ def create_app() -> FastAPI:
                     },
                     "source": "persona_api",
                     "derivation": "observed",
-                    "confidence": updated_entry.confidence or 1.0,
+                    "confidence": prior(estimate=updated_entry.confidence),
                     "tags": [f"entry_type:{updated_entry.entry_type}"],
                     "links": {},
                 },

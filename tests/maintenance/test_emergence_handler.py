@@ -18,6 +18,10 @@ from sophia.maintenance.emergence_types import (
     Member,
     TypeClusterResult,
 )
+from tests.maintenance.relationship_double import (
+    RecordingRelationships,
+    WithRelationships,
+)
 
 
 def _m(uuid: str) -> Member:
@@ -47,15 +51,16 @@ class _RecordingMilvus:
         return None
 
     def update_centroid(self, *a, **k):
-        return None
+        raise AssertionError("Placing a member must leave type embeddings alone")
 
 
-class _FakeHCG:
+class _FakeHCG(WithRelationships):
     """Minimal HCG: a type catalog (list_all_nodes), node lookup, IS_A edges for
     realm walks, and the edge ops placement.reparent needs (B2/B3: membership is
     the instance->type IS_A edge, written via add_edge / delete_edge)."""
 
     def __init__(self, type_defs, nodes=None, edges=None):
+        self.relationships = RecordingRelationships(self)
         self._type_defs = list(type_defs)
         self._nodes = dict(nodes or {})
         self._edges = dict(edges or {})
@@ -92,16 +97,21 @@ class _FakeHCG:
 
     def add_edge(self, source_uuid, target_uuid, relation, properties=None, **kw):
         self.added_edges.append((source_uuid, target_uuid, relation, properties))
-        if relation == "IS_A":
-            # Keep the single-upward-pointer invariant in the fake adjacency.
-            self._edges[source_uuid] = [
-                {
-                    "relation": "IS_A",
-                    "target": target_uuid,
-                    "id": f"e_{source_uuid}_{target_uuid}",
-                }
-            ]
-        return "edge"
+        key = f"e_{source_uuid}_{target_uuid}"
+        self._edges.setdefault(source_uuid, []).append(
+            {
+                "relation": relation,
+                "target": target_uuid,
+                "id": key,
+                "properties": properties,
+            }
+        )
+        return key
+
+    def retire(self, edge):
+        self.deleted_edges.append(edge["id"])
+        key = edge["source"]
+        self._edges[key] = [e for e in self._edges[key] if e.get("id") != edge["id"]]
 
     def delete_edge(self, edge_id):
         self.deleted_edges.append(edge_id)
@@ -148,7 +158,14 @@ def _park(hcg, *uuids, parent="entity_root"):
     """Park members directly under a realm root (their pre-drainage state) so
     placement.reparent has a stale realm-root IS_A edge to drop."""
     for u in uuids:
-        hcg._edges[u] = [{"relation": "IS_A", "target": parent, "id": f"e_{u}"}]
+        hcg._edges[u] = [
+            {
+                "relation": "IS_A",
+                "target": parent,
+                "id": f"e_{u}",
+                "properties": {"placed_by": "root_fallback"},
+            }
+        ]
     return hcg
 
 

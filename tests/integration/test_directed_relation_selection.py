@@ -250,6 +250,16 @@ def test_actual_graph_selection_roles_conflicts_and_immutable_readback(graph):
             observed.event_id,
         }
 
+        # Asking whether a different endpoint is involved supplies no
+        # competing answer and leaves the supported route available.
+        edge("asked-only", "C", "E", "ROUTE_TO", assertion="unasserted", confidence=0.5)
+        after_question, _ = query("after-question", "C", "outgoing", "ROUTE_TO")
+        assert after_question.act.kind == "inform"
+        assert after_question.act.claims[0].object.ref == ids["D"]
+        edge("denied", "B", "E", "ROUTE_TO", assertion="denied", confidence=0.4)
+        after_denial, _ = query("after-denial", "B", "outgoing", "ROUTE_TO")
+        assert after_denial.act.kind == "abstain"
+
         # Remove malformed old question record, add a second eligible answer.
         # The original request's retained exact snapshot remains authoritative.
         with driver.session(database="neo4j") as session:

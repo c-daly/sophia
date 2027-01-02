@@ -9,7 +9,11 @@ from unittest.mock import MagicMock
 import json
 
 import pytest
-from logos_events.language import assistant_output_id, user_observation_id
+from logos_events.language import (
+    assistant_output_id,
+    user_observation_id,
+    user_proposal_id,
+)
 
 from sophia.api.models import HermesProposalRequest, ProposedEdge
 from sophia.cognition.experience import AdmissionReceipt, ExperienceKind
@@ -19,6 +23,7 @@ from sophia.cognition.followup_communication import FollowupSelectionResult
 from sophia.cognition.language_decisions import InvalidLanguageDecision
 from sophia.feedback.proposal_queue import Claim, ProposalQueue
 from sophia.feedback.proposal_worker import ProposalWorker
+from sophia.ingestion.association_delivery import AssociationDelivery
 from sophia.ingestion.conversation_delivery import (
     ConversationDelivery,
     ConversationDeliveryCoordinator,
@@ -120,6 +125,77 @@ def test_state_uses_the_verified_origin_without_duplicate_conversation_metadata(
     graph.get_node.reset_mock()
     assert processor._reply_state(message["payload"]) == []
     graph.get_node.assert_not_called()
+
+
+def query_message():
+    message = proposal_message()
+    payload = message["payload"]
+    origin = payload["metadata"]["experience_delivery"]
+    cid, rid = message["conversation_id"], message["request_id"]
+    origin["event_id"] = message["event_id"] = payload["proposal_id"] = (
+        user_proposal_id(cid, rid)
+    )
+    origin["related_event_ids"] = message["related_event_ids"] = [
+        user_observation_id(cid, rid)
+    ]
+    payload["query"] = {
+        "kind": "relation_lookup",
+        "anchor_name": "Owl",
+        "relation": "FOLLOWS",
+        "direction": "incoming",
+    }
+    return message
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_typed_query_survives_redis_and_direct_delivery(shared):
+    message = query_message()
+    payload = message["payload"]
+    if shared:
+        payload["query"] = {"kind": "shared_mention", "cue_names": ["Owl"]}
+    queued = ConversationDelivery.from_message(json.loads(json.dumps(message)))
+    direct = ConversationDelivery.from_proposal(
+        HermesProposalRequest.model_validate(payload)
+    )
+    assert queued.payload["query"] == direct.payload["query"] == payload["query"]
+    assert "language_intent" not in queued.payload["metadata"]
+    original = proposal_message()
+    original["payload"]["query"] = None
+    assert "query" not in ConversationDelivery.from_message(original).payload
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "cypher",
+        "missing_direction",
+        "answer",
+        "two_sources",
+        "role",
+        "edge",
+        "wrong_origin",
+    ],
+)
+def test_proposal_query_rejected_before_admission(issue):
+    message = query_message()
+    payload = message["payload"]
+    origin = payload["metadata"]["experience_delivery"]
+    if issue == "cypher":
+        payload["query"] = "MATCH (n) RETURN n"
+    elif issue == "missing_direction":
+        del payload["query"]["direction"]
+    elif issue == "answer":
+        payload["query"]["answer"] = "Wren"
+    elif issue == "two_sources":
+        payload["metadata"]["language_intent"] = {"query": payload["query"]}
+    elif issue == "role":
+        origin["role"] = message["role"] = "assistant"
+    elif issue == "edge":
+        payload["proposed_edges"] = [{"source_name": "Owl", "target_name": "Wren"}]
+    elif issue == "wrong_origin":
+        origin["related_event_ids"] = message["related_event_ids"] = ["wrong"]
+    with pytest.raises(InvalidDelivery):
+        ConversationDelivery.from_message(message)
 
 
 def test_explicit_user_query_cannot_propose_assertion_edges():
@@ -421,6 +497,46 @@ def test_stalled_graph_preserves_admission_order_and_claim_identity(intake):
         processor.process.call_args.kwargs["processing_id"]
         == admitted.delivery.event_id
     )
+
+
+def test_association_preparation_does_not_hold_up_new_speech(admission, intake):
+    experiences, retained = admission
+    _, _, processor = intake
+    associations = MagicMock(spec=AssociationDelivery)
+    associations.commit.return_value = []
+    coordinator = ConversationDeliveryCoordinator(experiences, processor, associations)
+    proposal = proposal_message()
+    admitted = coordinator.process_message(proposal, defer_graph=True)
+    entered, release = Event(), Event()
+    plan = object()
+
+    def prepare(receipt, annotation, material, result):
+        assert receipt == admitted.receipt
+        entered.set()
+        assert release.wait(8)
+        return plan
+
+    associations.prepare.side_effect = prepare
+    later = envelope("later", "observation", {"text": "A newer observation."})
+    later["request_id"] = "later-request"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        graph = pool.submit(coordinator.process_message, proposal)
+        try:
+            assert entered.wait(5)
+            speech = pool.submit(coordinator.process_message, later, defer_graph=True)
+            assert (
+                speech.result(timeout=2).receipt.sequence
+                == admitted.receipt.sequence + 1
+            )
+            assert list(retained) == ["proposal-a", "later"]
+            assert not graph.done()
+            associations.commit.assert_not_called()
+        finally:
+            release.set()
+        assert graph.result(timeout=5).receipt == admitted.receipt
+    annotation = associations.prepare.call_args.args[1]
+    associations.commit.assert_called_once_with(plan, annotation)
+    assert list(retained) == ["proposal-a", "later", annotation.event_id]
 
 
 def test_admits_raw_input_context_and_output_independently(intake):

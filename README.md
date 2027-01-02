@@ -65,6 +65,22 @@ The proposal worker records delivery event and request identifiers, processing
 duration, context publication, and associative-memory admission, recall and
 decoding spans.
 
+### Optional retrieval queries
+
+Hermes can include a top-level `query` on a user proposal. The two forms are
+`{"kind":"relation_lookup","anchor_name":"Noah","relation":"CALLED","direction":"incoming"}`
+and `{"kind":"shared_mention","cue_names":["Noah","Iris"]}`. These requests
+identify what to retrieve. Sophia resolves the mentions and selects evidence
+from the directed graph lookup or the shared-mention result. A proposal with
+a query cannot also assert edges or carry `metadata.language_intent`.
+
+The proposal and its original observation must agree on text, event identity,
+turn and conversation. If the observation arrives late, Sophia can resume
+from the retained proposal and graph result. The decision is retained and
+projected to Redis for that turn. Ordinary proposals keep the existing
+processing path. `SOPHIA_LANGUAGE_DECISIONS_ENABLED` continues to govern
+caller-supplied intent and follow-up communication.
+
 ### Conversation recovery
 
 The Sophia writer admits conversation events in queue order. For graph

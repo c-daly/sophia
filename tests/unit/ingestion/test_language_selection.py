@@ -138,6 +138,138 @@ def setup():
     )
 
 
+def generated_pair(setup):
+    _, publisher, relations, delivery, annotation = setup
+    observed, entry = publisher.read_occurrence.return_value
+    content = observed.content
+    content["payload"]["request"]["metadata"] = {"conversation_id": CONVERSATION}
+    publisher.read_occurrence.return_value = (
+        observed.model_copy(update={"content_json": canonical_json(content)}),
+        entry,
+    )
+    proposal = delivery.model_copy(
+        update={
+            "event_id": user_proposal_id(CONVERSATION, REQUEST),
+            "payload": {
+                "raw_text": delivery.payload["raw_text"],
+                "query": INTENT.query.model_dump(mode="json"),
+            },
+        }
+    )
+    return (
+        LanguageSelection(publisher, relations, caller_intents=False),
+        publisher,
+        relations,
+        proposal,
+        annotation,
+    )
+
+
+@pytest.mark.parametrize(
+    "literal, normalized", [("the Eiffel Tower", "eiffel tower"), ("robots", "robot")]
+)
+@pytest.mark.parametrize("defect", [None, "offset", "identity", "index"])
+def test_generated_query_binds_normalized_node_by_exact_span(
+    setup, literal, normalized, defect
+):
+    service, publisher, relations, proposal, annotation = generated_pair(setup)
+    observed, entry = publisher.read_occurrence.return_value
+    content = observed.content
+    text = f"Whom does {literal} follow?"
+    content["payload"]["text"] = proposal.payload["raw_text"] = text
+    publisher.read_occurrence.return_value = (
+        observed.model_copy(update={"content_json": canonical_json(content)}),
+        entry,
+    )
+    proposal.payload["query"]["anchor_name"] = literal
+    proposal.payload["proposed_nodes"] = [
+        {
+            "name": normalized if defect != "identity" else "unrelated",
+            "properties": {
+                "start": 11 if defect == "offset" else 10,
+                "end": 10 + len(literal),
+            },
+        }
+    ]
+    resolved = graph(
+        ResolvedMention(
+            index=int(defect == "index"), name=normalized, node_uuid="bound"
+        )
+    )
+    service.process(proposal, resolved, annotation, None, False)
+    if defect is None:
+        assert relations.select.call_args.kwargs["anchor_uuid"] == "bound"
+    else:
+        relations.select.assert_not_called()
+
+
+def test_proposal_alone_requests_grounded_lookup_and_retry_uses_prior_decision(setup):
+    service, publisher, relations, proposal, annotation = generated_pair(setup)
+    resolved = graph(ResolvedMention(index=0, name="meret", node_uuid="bound-id"))
+    assert service.process(proposal, resolved, annotation, None, False) is not None
+    assert relations.select.call_args.kwargs["anchor_uuid"] == "bound-id"
+    assert relations.select.call_args.kwargs["relation"] == "FOLLOWS"
+    assert relations.select.call_args.kwargs["direction"] == "outgoing"
+    publisher.read_decision.return_value = publisher.publish.call_args.args[0]
+    assert service.process(proposal, resolved, annotation, None, False) is not None
+    relations.select.assert_called_once()
+
+
+def test_shared_mention_proposal_uses_association_path(setup):
+    service, publisher, relations, proposal, annotation = generated_pair(setup)
+    proposal.payload["query"] = {"kind": "shared_mention", "cue_names": ["Meret"]}
+    resolved = graph(ResolvedMention(index=0, name="Meret", node_uuid="bound-id"))
+    assert service.process(proposal, resolved, annotation, None, False) is not None
+    assert publisher.publish.call_args.args[0].act == DeferAct(
+        reason="the current associative result is unavailable"
+    )
+    relations.select.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "issue",
+    ["absent", "forged", "different_request", "intent", "text", "unobserved", "role"],
+)
+def test_proposal_query_preserves_authorship_and_scope(setup, issue):
+    service, publisher, relations, proposal, annotation = generated_pair(setup)
+    if issue == "absent":
+        del proposal.payload["query"]
+    elif issue == "forged":
+        proposal.payload["metadata"] = {
+            "language_intent": INTENT.model_dump(mode="json")
+        }
+    elif issue == "different_request":
+        proposal = proposal.model_copy(update={"request_id": "other"})
+    elif issue == "intent":
+        observed, entry = publisher.read_occurrence.return_value
+        content = observed.content
+        content["payload"]["request"]["metadata"]["language_intent"] = (
+            INTENT.model_dump(mode="json")
+        )
+        publisher.read_occurrence.return_value = (
+            observed.model_copy(update={"content_json": canonical_json(content)}),
+            entry,
+        )
+    elif issue == "text":
+        proposal.payload["raw_text"] = "Who follows Meret?"
+    elif issue == "unobserved":
+        publisher.read_occurrence.return_value = None
+    else:
+        proposal = proposal.model_copy(update={"role": "assistant"})
+    assert service.process(proposal, graph(), annotation, None, False) is None
+    if issue == "absent":
+        publisher.read_occurrence.assert_not_called()
+    publisher.publish.assert_not_called()
+    relations.select.assert_not_called()
+
+
+def test_disabling_caller_route_preserves_previous_behavior(setup):
+    _, publisher, relations, proposal, annotation = setup
+    service = LanguageSelection(publisher, relations, caller_intents=False)
+    assert service.process(proposal, graph(), annotation, None, False) is None
+    publisher.read_occurrence.assert_not_called()
+
+
 def test_selects_grounded_identity_and_uses_actual_snapshot_basis(setup):
     service, publisher, relations, delivery, annotation = setup
     assert (
@@ -293,6 +425,26 @@ def late_pair(setup):
         receipt(decision.decision_id, 5, decision.decided_at), "published"
     )
     return service, publisher, relations, raw, entries, proposal_id, graph_id
+
+
+def test_late_plain_observation_recovers_retained_proposal_query(late_pair):
+    _, publisher, relations, raw, entries, proposal_id, _ = late_pair
+    service = LanguageSelection(publisher, relations, caller_intents=False)
+    for key in (ORIGIN, proposal_id):
+        event, entry = entries[key]
+        content = event.content
+        if key == ORIGIN:
+            content["payload"]["request"]["metadata"] = {}
+            raw = raw.model_copy(update={"payload": content["payload"]})
+        else:
+            content["payload"]["metadata"] = {}
+            content["payload"]["query"] = INTENT.query.model_dump(mode="json")
+        entries[key] = (
+            event.model_copy(update={"content_json": canonical_json(content)}),
+            entry,
+        )
+    assert service.recover_observation(raw, None) is not None
+    assert relations.select.call_args.kwargs["anchor_uuid"] == "actual-node"
 
 
 def test_late_observation_recovers_exact_proposal_and_grounding(late_pair):

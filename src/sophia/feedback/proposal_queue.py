@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 import re
 import uuid
+import zlib
 from datetime import datetime, timezone
 from typing import Any
 
@@ -206,18 +207,32 @@ class ProposalQueue:
             )
         return _parse_claim(raw) if raw is not None else None
 
+    def peek(self, count: int) -> list[Claim]:
+        """Read the oldest pending envelopes without claiming or acknowledging any."""
+        if count <= 0:
+            return []
+        values = self.redis.lrange(self.QUEUE_KEY, -count, -1)
+        return [_parse_claim(raw) for raw in reversed(values)]
+
     def recover_abandoned(self) -> int:
         """Recover earlier processing claims ahead of pending work after ownership."""
         return int(self.redis.eval(_RECOVER, 2, self.PROCESSING_KEY, self.QUEUE_KEY))
 
     def handoff(self, claim: Claim) -> bool:
         """Transfer the admitted proposal, keeping the full original vector payload."""
+        return self._transfer(claim, GraphProposalQueue.QUEUE_KEY)
+
+    def handoff_speech(self, claim: Claim, conversation_id: str) -> bool:
+        """Keep the original claim durable until ordered speech work finishes."""
+        return self._transfer(claim, SpeechQueue.pending_key(conversation_id))
+
+    def _transfer(self, claim: Claim, destination: str) -> bool:
         return bool(
             self.redis.eval(
                 _HANDOFF,
                 2,
                 self.PROCESSING_KEY,
-                GraphProposalQueue.QUEUE_KEY,
+                destination,
                 claim.raw,
             )
         )
@@ -344,3 +359,23 @@ class GraphProposalQueue(ProposalQueue):
 
     def __init__(self, intake: ProposalQueue) -> None:
         self.redis = intake.redis
+
+
+class SpeechQueue(ProposalQueue):
+    """Stable FIFO assignment across restarts. Each partition has one consumer."""
+
+    # This is a persistent routing contract. Drain both lists before changing it.
+    PARTITIONS = 2
+    PREFIX = "sophia:proposals:speech:v1:"
+
+    @classmethod
+    def pending_key(cls, conversation_id: str) -> str:
+        lane = zlib.crc32(conversation_id.encode()) % cls.PARTITIONS
+        return f"{cls.PREFIX}{lane}:pending"
+
+    def __init__(self, intake: ProposalQueue, lane: int) -> None:
+        if not 0 <= lane < self.PARTITIONS:
+            raise ValueError("invalid speech queue")
+        self.redis = intake.redis
+        self.QUEUE_KEY = f"{self.PREFIX}{lane}:pending"
+        self.PROCESSING_KEY = f"{self.PREFIX}{lane}:processing"

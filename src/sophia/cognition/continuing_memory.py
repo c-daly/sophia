@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, RLock, Thread
@@ -36,6 +37,7 @@ from sophia.cognition.experience_store import (
     Checkpoint,
     CorruptExperienceStore,
     ExperienceStore,
+    FileCheckpointStore,
     JournalConflictError,
     JournalEntry,
     JournalMetadata,
@@ -110,6 +112,7 @@ class ContinuingMemory:
         self._life_id = life_id
         self._writer_id = str(uuid4())
         self._checkpoint_interval = checkpoint_interval
+        self._intake_busy = False
         self._inspection = inspection
         self._lock = RLock()
         self._heartbeat_stop = Event()
@@ -118,6 +121,7 @@ class ContinuingMemory:
         self._last_renewed = 0.0
         self._closed = False
         self._dirty = True
+        self._admitting: Experience | None = None
         self._sequence = 0
         self._checkpoint_sequence = 0
         self._memory: Memory
@@ -157,11 +161,28 @@ class ContinuingMemory:
             and monotonic() - self._last_renewed < self._store.lease_seconds
         )
 
-    def check_readable(self) -> None:
-        """Check a read without blocking on the writer or renewing its lease."""
+    def check_readable(self, *, transcript: str | None = None) -> int:
+        """Return the completed sequence without waiting or renewing the lease."""
         if self.available:
-            return
+            return self._sequence
         if self._has_live_lease():
+            # Only a live append can overlap replay of the completed prefix.
+            # A pending utterance in this chat must not look like end of history.
+            active = self._admitting
+            if (
+                transcript is not None
+                and active is not None
+                and not (
+                    active.conversation_id == transcript
+                    and active.source == "hermes"
+                    and (active.kind, active.role)
+                    in {
+                        (ExperienceKind.OBSERVATION, "user"),
+                        (ExperienceKind.OUTPUT, "assistant"),
+                    }
+                )
+            ):
+                return self._sequence
             # Admission holds this lock from before marking memory dirty
             # through publication of the receipt. A failed write can leave
             # it dirty after releasing the lock and needs actual recovery.
@@ -169,7 +190,7 @@ class ContinuingMemory:
                 raise AdmissionInProgress("experience admission in progress")
             try:
                 if self.available:
-                    return
+                    return self._sequence
             finally:
                 self._lock.release()
         raise OwnershipError("active memory unavailable for readback")
@@ -424,12 +445,49 @@ class ContinuingMemory:
         with self._lock:
             self._ensure_ready()
 
+    def intake_busy(self, busy: bool) -> None:
+        """Coalesce periodic checkpoints through a burst, with a hard replay bound."""
+        with self._lock:
+            self._intake_busy = busy
+            if (
+                not busy
+                and self._sequence - self._checkpoint_sequence
+                >= self._checkpoint_interval
+            ):
+                self._ensure_ready()
+                self._checkpoint()
+
+    def has_admitted(self, event_id: str) -> bool:
+        """Test membership in the active owner's committed journal prefix."""
+        with self._lock:
+            if not self.available:
+                raise OwnershipError("active memory unavailable for admission lookup")
+            return event_id in self._by_event
+
+    def admitted_receipt(self, event_id: str) -> AdmissionReceipt:
+        """Resolve a deferred job against this owner's completed journal prefix."""
+        with self._lock:
+            if not self.available:
+                raise OwnershipError("active memory unavailable for deferred work")
+            receipt = self._by_event.get(event_id)
+            if receipt is None:
+                raise JournalConflictError("deferred event has no admission receipt")
+            return receipt
+
     def run_owned_transaction(
         self, operation: Callable[[ManagedTransaction], _T]
     ) -> _T:
         """Authorize a related Neo4j transaction with the continuing life's fence."""
-        self.ensure_ready()
-        return self._store.run_owned(self._life_id, self._writer_id, operation)
+        with self._lock:
+            # Recover first if necessary. The transaction itself fences its
+            # callback and renews the writer while holding the database lock.
+            if not self.available:
+                self._ensure_ready()
+        try:
+            return self._store.run_owned(self._life_id, self._writer_id, operation)
+        except OwnershipError:
+            self._lease_healthy = False
+            raise
 
     def admit_goal(self, wanted: Experience, need: torch.Tensor) -> AdmissionReceipt:
         """Form the goal on this life's clock, under the same fence as admission."""
@@ -457,6 +515,25 @@ class ContinuingMemory:
             cues = torch.stack((self._memory.future(2), need))
             return self.admit(ExperienceEncoder().encode(wanted, cues))
 
+    @contextmanager
+    def _admission(self, experience: Experience) -> Iterator[None]:
+        with self._lock:
+            # A new event reaches the store's fenced append before changing
+            # live memory. Replays can return without a write. Keep their
+            # explicit check, and always recover unhealthy or dirty owners.
+            if not self.available or experience.event_id in self._by_event:
+                self._ensure_ready()
+            # Recovery runs before this scope. Even if a failed write leaves
+            # the owner dirty, it cannot leave a readable prefix behind.
+            self._admitting = experience
+            try:
+                yield
+            except OwnershipError:
+                self._lease_healthy = False
+                raise
+            finally:
+                self._admitting = None
+
     def admit(self, encoded: EncodedExperience) -> AdmissionReceipt:
         """Commit an event exactly once, resolving ambiguous failures on the next call."""
         if encoded.experience.life_id != self._life_id:
@@ -464,8 +541,7 @@ class ContinuingMemory:
         if encoded.codec_version != CODEC_VERSION:
             raise ValueError("legacy experiences are only valid for replay")
         encoded.validate()
-        with self._lock:
-            self._ensure_ready()
+        with self._admission(encoded.experience):
             prior = self._by_event.get(encoded.experience.event_id)
             if prior is not None and prior.codec_version != CODEC_VERSION:
                 retained = ExperienceDecoder().decode(self.readback(prior))
@@ -525,7 +601,11 @@ class ContinuingMemory:
             self._by_event[receipt.event_id] = receipt
             self._sequence = entry.sequence
             self._dirty = False
-            if self._sequence - self._checkpoint_sequence >= self._checkpoint_interval:
+            # Redis intake reports idle after its first empty blocking claim.
+            # Sustained traffic must still checkpoint. Never relax the store's
+            # requirement that a checkpoint covers the exact completed tip.
+            interval = self._checkpoint_interval * (2 if self._intake_busy else 1)
+            if self._sequence - self._checkpoint_sequence >= interval:
                 self._checkpoint()
             return receipt
 
@@ -611,16 +691,21 @@ class ContinuingMemory:
         strengths = scores.index_select(1, positions).mean(dim=0)
         order = positions[strengths.argsort(descending=True, stable=True)].tolist()
 
+        # Hash the detached prefix before taking the final ownership fence.
+        # No live state is touched during this potentially lengthy scan.
+        matches = [
+            (index, content_digest(view.whole_at(2 * index + 1))) for index in order
+        ]
         with self._lock:
             self._ensure_ready()
+            if self._receipts.get(receipt.whole_digest) != receipt:
+                raise ValueError("association cutoff changed during scoring")
             earlier = []
-            for index in order:
-                previous = view.whole_at(2 * index + 1)
-                prior = self._receipts[content_digest(previous)]
+            for index, digest in matches:
+                prior = self._receipts[digest]
                 if prior.sequence != index + 1:
                     raise ValueError("association disagrees with the retained sequence")
                 earlier.append(prior)
-            self._renew_lease()
             return tuple(earlier)
 
     def recall(
@@ -691,11 +776,15 @@ class ContinuingMemory:
             with TemporaryDirectory(prefix="sophia-memory-") as directory:
                 path = Path(directory) / "memory.pt"
                 self._memory.save(path)
-                checkpoint = Checkpoint(
-                    sequence=self._sequence, payload=path.read_bytes()
-                )
-            size_bytes = len(checkpoint.payload)
-            self._store.checkpoint(self._life_id, self._writer_id, checkpoint)
+                if isinstance(self._store, FileCheckpointStore):
+                    size_bytes = path.stat().st_size
+                    self._store.checkpoint_file(
+                        self._life_id, self._writer_id, self._sequence, path
+                    )
+                else:
+                    checkpoint = Checkpoint(self._sequence, path.read_bytes())
+                    size_bytes = len(checkpoint.payload)
+                    self._store.checkpoint(self._life_id, self._writer_id, checkpoint)
         except Exception as error:
             self._observe_checkpoint(
                 "write",

@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 import hashlib
-from io import BytesIO
+from io import BufferedReader, BytesIO
 import logging
-from typing import Any, Literal, Protocol, TypeVar, cast
+from pathlib import Path
+from typing import Any, BinaryIO, Literal, Protocol, TypeVar, cast, runtime_checkable
 from uuid import uuid4
 
 from neo4j import Driver, ManagedTransaction
@@ -106,6 +107,15 @@ class Checkpoint:
     payload: bytes
 
 
+@runtime_checkable
+class FileCheckpointStore(Protocol):
+    """Optional synchronous upload of a private, completed checkpoint file."""
+
+    def checkpoint_file(
+        self, life_id: str, writer_id: str, sequence: int, path: Path
+    ) -> None: ...
+
+
 @dataclass(frozen=True)
 class StoreState:
     checkpoint: Checkpoint | None
@@ -115,7 +125,11 @@ class StoreState:
 
 
 class ExperienceStore(Protocol):
-    """One durable journal per life, with a unique writer identity per owner."""
+    """One durable journal per life, with a unique writer identity per owner.
+
+    Every write and run_owned callback must check the live writer and fence
+    under the store lock and renew the lease within the same transaction.
+    """
 
     lease_seconds: int
 
@@ -253,10 +267,14 @@ def _validate_bytes(payload: bytes) -> None:
 
 def chunk_manifest(payload: bytes, kind: str) -> dict[str, int | str]:
     """Describe an immutable payload for the shared life-scoped chunk store."""
+    return _manifest(len(payload), hashlib.sha256(payload).hexdigest(), kind)
+
+
+def _manifest(size: int, digest: str, kind: str) -> dict[str, int | str]:
     return {
-        f"{kind}_size": len(payload),
-        f"{kind}_digest": hashlib.sha256(payload).hexdigest(),
-        f"{kind}_parts": (len(payload) + _CHUNK_BYTES - 1) // _CHUNK_BYTES,
+        f"{kind}_size": size,
+        f"{kind}_digest": digest,
+        f"{kind}_parts": (size + _CHUNK_BYTES - 1) // _CHUNK_BYTES,
     }
 
 
@@ -325,20 +343,29 @@ class _RunTransaction(Protocol):
     def __call__(self, operation: Callable[[ManagedTransaction], _T], /) -> _T: ...
 
 
-def _write_batches(
-    run: _RunTransaction, life: str, key: str, kind: str, data: bytes
-) -> None:
-    """Commit one bounded batch per transaction, not just per Bolt request."""
+def _batches(data: bytes | BinaryIO) -> Iterator[bytes]:
     batch_bytes = _CHUNK_BYTES * _CHUNK_BATCH
-    for offset in range(0, len(data), batch_bytes):
+    if isinstance(data, bytes):
+        for offset in range(0, len(data), batch_bytes):
+            yield data[offset : offset + batch_bytes]
+    else:
+        while block := data.read(batch_bytes):
+            yield block
+
+
+def _write_batches(
+    run: _RunTransaction, life: str, key: str, kind: str, data: bytes | BinaryIO
+) -> None:
+    """Keep the same immutable batch for every retry of a transaction."""
+    for index, batch in enumerate(_batches(data)):
         run(
             lambda tx: write_chunks(
                 tx,
                 life,
                 key,
                 kind,
-                data[offset : offset + batch_bytes],
-                first_position=offset // _CHUNK_BYTES,
+                batch,
+                first_position=index * _CHUNK_BATCH,
             )
         )
 
@@ -407,11 +434,17 @@ def _chunk_stream(
         for start in range(0, max(count, 1), _CHUNK_BATCH):
             yield from run(lambda tx: page(tx, start))
 
+    yield from _verify_chunk_rows(rows(), kind, size, digest, count)
+
+
+def _verify_chunk_rows(
+    rows: Iterator[Mapping[str, Any]], kind: str, size: int, digest: str, count: int
+) -> Iterator[bytes | bytearray]:
     # Hash once per successful page, outside any retryable page transaction.
     checksum = hashlib.sha256()
     length = 0
     observed = 0
-    for chunk in rows():
+    for chunk in rows:
         data = chunk["data"]
         if (
             type(chunk["position"]) is not int
@@ -481,8 +514,12 @@ class Neo4jExperienceStore:
 
     @staticmethod
     def _lock_life(
-        tx: ManagedTransaction, life_id: str, *, create: bool = False
-    ) -> dict[str, Any] | None:
+        tx: ManagedTransaction,
+        life_id: str,
+        *,
+        create: bool = False,
+        renew_ms: int | None = None,
+    ) -> tuple[dict[str, Any] | None, int]:
         match = (
             "MERGE (l:SophiaMemoryLife {life_id:$life_id}) "
             "ON CREATE SET l.admitted_sequence=0, l.completed_sequence=0, l.fence=0, l.lock=0 "
@@ -491,18 +528,21 @@ class Neo4jExperienceStore:
         )
         # The dependent property update acquires a Neo4j node write lock before
         # reading ownership. It remains held until this managed transaction ends.
-        record = tx.run(
-            match + "SET l.lock=coalesce(l.lock,0)+1 RETURN properties(l) AS state",
-            life_id=life_id,
-        ).single()
-        return cast(dict[str, Any], record["state"]) if record is not None else None
-
-    @staticmethod
-    def _now(tx: ManagedTransaction) -> int:
-        record = tx.run("RETURN datetime.realtime().epochMillis AS now").single(
-            strict=True
+        # Sample the database clock after the lock, including any wait for it.
+        # For a standalone renewal, keep the PREVIOUS lease in the snapshot.
+        # A failed ownership or watermark check rolls back both updates.
+        statement = (
+            match + "SET l.lock=coalesce(l.lock,0)+1 "
+            "WITH l, properties(l) AS state, datetime.realtime().epochMillis AS now "
         )
-        return cast(int, record["now"])
+        if renew_ms is not None:
+            statement += "SET l.lease_until=now+$renew_ms "
+        record = tx.run(
+            statement + "RETURN state, now", life_id=life_id, renew_ms=renew_ms
+        ).single()
+        if record is None:
+            return None, 0
+        return record["state"], record["now"]
 
     @staticmethod
     def _watermarks(state: Mapping[str, Any]) -> tuple[int, int]:
@@ -518,9 +558,10 @@ class Neo4jExperienceStore:
 
     def _renew_locked(self, tx: ManagedTransaction, life_id: str) -> None:
         tx.run(
-            "MATCH (l:SophiaMemoryLife {life_id:$life_id}) SET l.lease_until=$until",
+            "MATCH (l:SophiaMemoryLife {life_id:$life_id}) "
+            "SET l.lease_until=datetime.realtime().epochMillis+$duration",
             life_id=life_id,
-            until=self._now(tx) + self.lease_seconds * 1000,
+            duration=self.lease_seconds * 1000,
         ).consume()
 
     def claim(self, life_id: str, writer_id: str) -> None:
@@ -529,11 +570,10 @@ class Neo4jExperienceStore:
         self._schema()
 
         def run(tx: ManagedTransaction) -> int:
-            state = self._lock_life(tx, life_id, create=True)
+            state, now = self._lock_life(tx, life_id, create=True)
             if state is None:
                 raise CorruptExperienceStore("life creation failed")
             self._watermarks(state)
-            now = self._now(tx)
             owner = state.get("writer_id")
             expires = state.get("lease_until", 0)
             if (
@@ -568,30 +608,48 @@ class Neo4jExperienceStore:
         with self._driver.session(database=self._database) as session:
             self._claims[(life_id, writer_id)] = session.execute_write(run)
 
+    def _claimed_fence(self, life_id: str, writer_id: str) -> int:
+        # Pin the generation across all retries of a managed transaction.
+        _validate_id(life_id, "life ID")
+        _validate_id(writer_id, "writer ID")
+        fence = self._claims.get((life_id, writer_id))
+        if fence is None:
+            raise OwnershipError(f"writer has no claim on life {life_id!r}")
+        return fence
+
+    def _checked_owner(
+        self,
+        tx: ManagedTransaction,
+        life_id: str,
+        writer_id: str,
+        fence: int,
+        *,
+        renew: bool = False,
+    ) -> dict[str, Any]:
+        state, now = self._lock_life(
+            tx, life_id, renew_ms=self.lease_seconds * 1000 if renew else None
+        )
+        if (
+            state is None
+            or state.get("writer_id") != writer_id
+            or state.get("fence") != fence
+            or type(state.get("lease_until")) is not int
+            or state["lease_until"] <= now
+        ):
+            raise OwnershipError(f"writer no longer owns life {life_id!r}")
+        self._watermarks(state)
+        return state
+
     def _owned(
         self,
         life_id: str,
         writer_id: str,
         operation: Callable[[ManagedTransaction, dict[str, Any]], _T],
     ) -> _T:
-        _validate_id(life_id, "life ID")
-        _validate_id(writer_id, "writer ID")
-        fence = self._claims.get((life_id, writer_id))
-        if fence is None:
-            raise OwnershipError(f"writer has no claim on life {life_id!r}")
+        fence = self._claimed_fence(life_id, writer_id)
 
         def run(tx: ManagedTransaction) -> _T:
-            state = self._lock_life(tx, life_id)
-            now = self._now(tx)
-            if (
-                state is None
-                or state.get("writer_id") != writer_id
-                or state.get("fence") != fence
-                or type(state.get("lease_until")) is not int
-                or state["lease_until"] <= now
-            ):
-                raise OwnershipError(f"writer no longer owns life {life_id!r}")
-            self._watermarks(state)
+            state = self._checked_owner(tx, life_id, writer_id, fence)
             result = operation(tx, state)
             self._renew_locked(tx, life_id)
             return result
@@ -603,7 +661,11 @@ class Neo4jExperienceStore:
             return session.execute_write(run)
 
     def renew(self, life_id: str, writer_id: str) -> None:
-        self._owned(life_id, writer_id, lambda _tx, _state: None)
+        fence = self._claimed_fence(life_id, writer_id)
+        with self._driver.session(database=self._database) as session:
+            session.execute_write(
+                self._checked_owner, life_id, writer_id, fence, renew=True
+            )
 
     def run_owned(
         self,
@@ -623,7 +685,7 @@ class Neo4jExperienceStore:
             return
 
         def run(tx: ManagedTransaction) -> None:
-            state = self._lock_life(tx, life_id)
+            state, _ = self._lock_life(tx, life_id)
             if (
                 state is None
                 or state.get("writer_id") != writer_id
@@ -880,6 +942,64 @@ class Neo4jExperienceStore:
         with self._driver.session(database=self._database) as session:
             return session.execute_read(read)
 
+    def _conversation_records(
+        self,
+        tx: ManagedTransaction,
+        life_id: str,
+        records: list[dict[str, Any]],
+        admitted: int,
+        completed: int,
+    ) -> Iterator[JournalReadRecord]:
+        """Batch common single-chunk receipts while keeping each manifest authoritative."""
+        # Reserve one extra row to detect duplicate or unexpected chunks. The
+        # result stays within the same binary bound as a normal chunk read.
+        width = _CHUNK_BATCH - 1
+        for offset in range(0, len(records), width):
+            batch = records[offset : offset + width]
+            keys = []
+            for record in batch:
+                sequence, _ = self._validate_record(record, admitted)
+                if sequence > completed:
+                    raise CorruptExperienceStore(
+                        "conversation exceeds completed history"
+                    )
+                if record.get("receipt_parts") == 1 and "conversation_id" in record:
+                    keys.append(_journal_key(sequence))
+            chunks: dict[str, Mapping[str, Any]] = {}
+            if keys:
+                for row in tx.run(
+                    "UNWIND $keys AS key "
+                    "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:key,kind:'receipt'}) "
+                    "RETURN key, c.position AS position, c.data AS data LIMIT $limit",
+                    life=life_id,
+                    keys=keys,
+                    limit=len(keys) + 1,
+                ):
+                    if row["key"] in chunks:
+                        raise CorruptExperienceStore("duplicate receipt chunk")
+                    chunks[row["key"]] = row
+                if chunks.keys() != set(keys):
+                    raise CorruptExperienceStore("missing receipt chunk")
+            for record in batch:
+                key = _journal_key(record["sequence"])
+                if key not in chunks:
+                    # Legacy records require payload readback. Multipart and
+                    # empty receipts keep the existing bounded streaming path.
+                    yield self._inspection_record(
+                        tx, life_id, record, admitted, completed, include_payload=False
+                    )
+                    continue
+                receipt = b"".join(
+                    _verify_chunk_rows(
+                        iter((chunks[key],)),
+                        "receipt",
+                        *_checked_manifest(record, "receipt"),
+                    )
+                )
+                yield JournalReadRecord(
+                    record["sequence"], record["event_id"], record, receipt
+                )
+
     def inspect_conversation_messages(
         self,
         life_id: str,
@@ -925,10 +1045,9 @@ class Neo4jExperienceStore:
             ]
             return JournalReadPage(
                 tuple(
-                    self._inspection_record(
-                        tx, life_id, record, admitted, completed, include_payload=False
+                    self._conversation_records(
+                        tx, life_id, records[:limit], admitted, completed
                     )
-                    for record in records[:limit]
                 ),
                 completed,
                 records[limit - 1]["sequence"] if len(records) > limit else None,
@@ -1599,8 +1718,17 @@ class Neo4jExperienceStore:
         _validate_bytes(checkpoint.payload)
 
         _CheckpointRotation(self, life_id, writer_id, checkpoint.sequence).save(
-            checkpoint
+            checkpoint.payload
         )
+
+    def checkpoint_file(
+        self, life_id: str, writer_id: str, sequence: int, path: Path
+    ) -> None:
+        """Hash and stage one open file, then verify the stored bytes before publication."""
+        if type(sequence) is not int or sequence < 0:
+            raise ValueError("invalid checkpoint sequence")
+        with path.open("rb") as stream:
+            _CheckpointRotation(self, life_id, writer_id, sequence).save(stream)
 
 
 @dataclass(frozen=True)
@@ -1864,7 +1992,7 @@ class _CheckpointRotation:
             self.tip["retiring_checkpoint_generation"] = generation
             self._discard_work()
 
-    def _stage(self, generation: str, payload: bytes) -> None:
+    def _stage(self, generation: str, payload: bytes | BinaryIO) -> None:
         self._step(
             lambda tx: tx.run(
                 "MATCH (l:SophiaMemoryLife {life_id:$life}) "
@@ -1904,9 +2032,15 @@ class _CheckpointRotation:
 
         self.tip = self._step(switch)
 
-    def save(self, checkpoint: Checkpoint) -> None:
+    def save(self, payload: bytes | BufferedReader) -> None:
         self._discard_work()
-        manifest = chunk_manifest(checkpoint.payload, "payload")
+        if isinstance(payload, bytes):
+            manifest = chunk_manifest(payload, "payload")
+        else:
+            digest = hashlib.file_digest(payload, "sha256").hexdigest()
+            size = payload.seek(0, 2)
+            payload.seek(0)
+            manifest = _manifest(size, digest, "payload")
         active = self.tip.get("checkpoint_generation")
         prior = self.tip.get("previous_checkpoint_generation")
         recovery = self.tip.get("recovery_writer") == self.writer
@@ -1918,7 +2052,7 @@ class _CheckpointRotation:
             not recovery
             and active is not None
             and current is not None
-            and current["sequence"] == checkpoint.sequence
+            and current["sequence"] == self.completed
             and current["payload_digest"] == manifest["payload_digest"]
         ):
             if prior == active or (
@@ -1943,10 +2077,8 @@ class _CheckpointRotation:
                 )
                 base = None
             # Physical copies are unique, including exact-byte repairs.
-            generation = (
-                f"{checkpoint.sequence}:{manifest['payload_digest']}:{uuid4().hex}"
-            )
-            self._stage(generation, checkpoint.payload)
+            generation = f"{self.completed}:{manifest['payload_digest']}:{uuid4().hex}"
+            self._stage(generation, payload)
             self._verify(generation, manifest)
             self._publish(generation, base, manifest)
         self._prune()

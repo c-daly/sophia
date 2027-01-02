@@ -9,6 +9,7 @@ prior encounters before attaching any proposed edges.
 """
 
 import logging
+import math
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -18,10 +19,21 @@ from uuid import uuid4
 
 from neo4j import ManagedTransaction
 
+from sophia.hcg_client.confidence import FIELDS, probability
+from sophia.hcg_client.relationships import Relationship
+from sophia.hcg_client.report_store import ReportStore
+
+from sophia.hcg_client.embeddings import CONTENT_COLLECTION
 from sophia.ingestion.proposal_processing_store import (
     ProcessingState,
     ProposalProcessingError,
     ProposalProcessingStore,
+)
+from sophia.ingestion.relationship_reports import (
+    report_origin,
+    reported_claim,
+    resolve,
+    resolved_names,
 )
 from sophia.maintenance import placement
 from sophia.maintenance.type_snapshot import (
@@ -35,10 +47,8 @@ logger = logging.getLogger(__name__)
 class EmbeddingPersistenceError(RuntimeError):
     """Raised when flushing pending embeddings to Milvus fails.
 
-    Ingestion must not silently swallow a failed embedding write: an empty
-    ``hcg_*_embeddings`` collection starves the type classifier and emergent
-    type discovery. This error surfaces the failure to the caller so a
-    partially-ingested batch is reported instead of being reported as success.
+    Retrieval and type discovery both depend on the content index. Surface
+    failed writes so the caller can retry a partially ingested batch.
     """
 
     def __init__(
@@ -112,10 +122,8 @@ ALL_MILVUS_COLLECTIONS: Tuple[NodeType, ...] = (
 # Milvus collection types to search for context.
 SEARCHABLE_COLLECTIONS = ("Entity", "Concept", "State", "Process")
 
-# Naming-driven typing (#505, DESIGN s3/s5): a content node's `node_type` is its
-# REALM (entity/concept/process) -- an infrastructure label for Milvus collection
-# routing, NOT a membership assertion. Membership is the instance->type IS_A edge,
-# parked at the realm root at ingest and refined by drainage.
+# A node's realm (entity, concept or process) selects its initial parent.
+# IS_A records membership. Every realm shares the same content index (#505).
 #
 # Realm triage collapses the hermes NER ontology type (`ONTOLOGY_TYPES`) to one of
 # the 3 realms, LLM-free (the NER already ran). It is a tunable heuristic over the
@@ -140,12 +148,6 @@ _ONTOLOGY_TYPE_TO_REALM = {
     "capability": "concept",
 }
 
-# Single content embedding collection, keyed by uuid: every content node type shares
-# ONE collection (Chris: "one collection is how it's supposed to be"). The realm
-# `node_type` does not select a collection. The separate TypeCentroid and
-# media/visual (CLIP/JEPA) collections are unaffected.
-_CONTENT_COLLECTION = "Entity"
-
 # Keys that must not be overwritten by untrusted proposal properties.
 _BINDING_PROPERTIES = frozenset({"cliste_bindings", "__sophia_binding_lock"})
 
@@ -160,9 +162,16 @@ _RESERVED_EDGE_KEYS = (
             "bidirectional",
             "created_at",
             "updated_at",
+            "confidence_source_for",
+            "extraction_confidence",
+            "placed_by",
+            "derivation",
+            "source_service",
+            "raw_text",
         }
     )
     | _BINDING_PROPERTIES
+    | FIELDS
 )
 
 # #217: specific typing (instance -> type IS_A) is NOT created at ingest. The
@@ -171,6 +180,11 @@ _RESERVED_EDGE_KEYS = (
 # would mint a positional type at ingest (bypassing emergence) and leave the node
 # with two upward IS_A edges. Such edges are dropped; non-IS_A relations are kept.
 _DEFERRED_TYPING_RELATION = "IS_A"
+_PRIVATE_CONTEXT_FIELDS = (FIELDS - {"confidence"}) | {
+    "reply_state",
+    "confidence_source_for",
+    "extraction_confidence",
+}
 
 
 def _realm_for(ontology_type: object) -> str:
@@ -191,7 +205,7 @@ def _collection_for(node_type: str) -> str:
     Content embeds into one collection keyed by uuid; ``node_type`` (the realm) is
     not a collection selector (#505).
     """
-    return _CONTENT_COLLECTION
+    return CONTENT_COLLECTION
 
 
 def _squared_l2_distance(a: list[float], b: list[float]) -> float:
@@ -261,8 +275,9 @@ def _step(
 
 
 def _claim_provenance(proposal: dict) -> tuple[str, dict]:
-    delivery = (proposal.get("metadata") or {}).get("experience_delivery") or {}
-    role = delivery.get("role")
+    metadata = proposal.get("metadata") or {}
+    delivery = metadata.get("experience_delivery") or {}
+    role = delivery.get("role", metadata.get("extraction_source", metadata.get("role")))
     generated = isinstance(role, str) and role.lower() in {
         "assistant",
         "reply",
@@ -285,6 +300,17 @@ def _claim_provenance(proposal: dict) -> tuple[str, dict]:
         if delivery.get(key) is not None
     }
     return ("imagined" if generated else "observed"), provenance
+
+
+def _claim_properties(record: dict) -> dict:
+    """Keep arbitrary material separate from Sophia's identity and evidence."""
+    return {
+        k: v
+        for k, v in (record.get("properties") or {}).items()
+        if k not in _RESERVED_EDGE_KEYS
+        and k != "name"
+        and not k.startswith(("proposal_processing_", "experience_", "__sophia_"))
+    }
 
 
 class ProposalProcessor:
@@ -356,14 +382,30 @@ class ProposalProcessor:
             logger.exception("Failed to publish proposal_processed event")
 
     def _notify_completed(
-        self, store: ProposalProcessingStore, processing_id: str, result: dict
+        self,
+        store: ProposalProcessingStore,
+        processing_id: str,
+        result: dict,
+        proposal: dict,
     ) -> None:
         nodes, edges = result["stored_node_ids"], result["stored_edge_ids"]
-        if not nodes and not edges:
+        affected = list(nodes)
+        # Reused mentions need a discovery job only for a direct report.
+        # A question, echo or arbitrary mention alone schedules no extra work.
+        if report_origin(proposal, processing_id):
+            names = resolved_names(result.get("resolved_mentions", []))
+            for edge in proposal.get("proposed_edges") or []:
+                if reported_claim(edge) is None or edge.get("bidirectional"):
+                    continue
+                claim = resolve(edge, names)
+                if claim:
+                    affected.extend((claim.source, claim.target))
+            affected = list(dict.fromkeys(affected))
+        if not affected and not edges:
             return
         if self._event_bus is None and not self._require_notification:
             if self._redis is not None:
-                self._publish_batch_event(nodes, edges, [], [], nodes)
+                self._publish_batch_event(nodes, edges, [], [], affected)
             return
 
         def publish() -> None:
@@ -371,7 +413,7 @@ class ProposalProcessor:
                 raise ProposalProcessingError(
                     "proposal processing notification transport unavailable"
                 )
-            self._publish_batch_event(nodes, edges, [], [], nodes, strict=True)
+            self._publish_batch_event(nodes, edges, [], [], affected, strict=True)
 
         # Check the durable notification receipt before requiring a live bus:
         # a completed, already-notified proposal is safe to retry during an outage.
@@ -408,7 +450,7 @@ class ProposalProcessor:
             state = self._processing_store.begin(processing_id, proposal)
             if state.result is not None:
                 self._notify_completed(
-                    self._processing_store, processing_id, state.result
+                    self._processing_store, processing_id, state.result, proposal
                 )
                 return state.result
             attempt = _ProcessingAttempt(
@@ -489,7 +531,7 @@ class ProposalProcessor:
         # A retried proposal must not acquire a newer view of the world.
         state = self._reply_state(proposal)
         relevant_context: list[dict] = []
-        names: dict[str, str] = {}
+        names: dict[str, str | None] = {}
         doc_emb = proposal.get("document_embedding")
         if not doc_emb or not doc_emb.get("embedding"):
             return {
@@ -539,11 +581,11 @@ class ProposalProcessor:
                 if node:
                     relevant_context.append(self._context_entry(node, match))
                     if node.get("name"):
-                        if node["name"] in names:
-                            logger.warning(
-                                "Name collision in proposal context; using latest match"
-                            )
-                        names[node["name"]] = match["uuid"]
+                        # A shared label can describe several graph nodes. Keep
+                        # the context, but never bind an edge by arrival order.
+                        key = node["name"]
+                        if names.setdefault(key, match["uuid"]) != match["uuid"]:
+                            names[key] = None
             relevant_context.sort(key=lambda item: item.get("score", float("inf")))
         return {
             "relevant_context": relevant_context[:10],
@@ -567,7 +609,7 @@ class ProposalProcessor:
             "properties": {
                 key: value
                 for key, value in (node.get("properties") or {}).items()
-                if key != "reply_state"
+                if key not in _PRIVATE_CONTEXT_FIELDS
             },
             "score": match["score"],
         }
@@ -603,7 +645,7 @@ class ProposalProcessor:
             if name and proposed.get("embedding"):
                 try:
                     matches = self._milvus.search_similar(
-                        node_type=_CONTENT_COLLECTION,
+                        node_type=CONTENT_COLLECTION,
                         query_embedding=proposed["embedding"],
                         top_k=ENTITY_CANDIDATES,
                     )
@@ -669,6 +711,15 @@ class ProposalProcessor:
                 inspection.update(
                     nearest_uuid=nearest["uuid"], distance=nearest["score"]
                 )
+            if reason == "ambiguous":
+                # A learned type and an instance can share a name vector.
+                # Only live, compatible candidates count, after grounded recall.
+                compatible_scores = sorted(
+                    n["score"] for n in group if n["name"].strip() == name
+                )
+                inspection["tied_candidates"] = math.isclose(
+                    compatible_scores[0], compatible_scores[1], abs_tol=1e-7
+                )
             context = None
             if selected is not None:
                 inspection.update(
@@ -709,6 +760,8 @@ class ProposalProcessor:
             )
             selected = inspection.get("selected_uuid")
             context = plan["context"]
+            if inspection.get("tied_candidates"):
+                return {"action": "ambiguous", "name": name, "inspection": inspection}
             if selected is None:
                 # Same-proposal repeats are not visible in Milvus yet.
                 compatible: dict[str, float] = {}
@@ -765,22 +818,15 @@ class ProposalProcessor:
     ) -> dict:
         node_props = {
             "raw_text": proposal.get("raw_text", ""),
-            **(proposed.get("properties") or {}),
+            **_claim_properties(proposed),
             "hermes_type_hint": proposed.get("type"),
+            "extraction_confidence": probability(proposal.get("confidence")),
         }
-        for property_name in _BINDING_PROPERTIES:
-            node_props.pop(property_name, None)
-        derivation = "observed"
+        derivation, provenance = _claim_provenance(proposal)
+        node_props.update(provenance)
         allocated = decision["uuid"]
         extra: dict[str, Any] = {}
         if attempt is not None:
-            # HCG stores custom properties alongside structural node fields.
-            # Keep an untrusted claim from replacing the allocated identity or
-            # turning an intended content node into a reified edge.
-            for property_name in _RESERVED_EDGE_KEYS | {"name"}:
-                node_props.pop(property_name, None)
-            derivation, provenance = _claim_provenance(proposal)
-            node_props.update(provenance)
             node_props.update(attempt.marker(step))
             extra["uuid"] = allocated
             # If the graph commit landed but the receipt did not, leave its
@@ -798,7 +844,7 @@ class ProposalProcessor:
                 node_type=decision["type"],
                 source=proposal.get("source_service", "hermes"),
                 derivation=derivation,
-                confidence=proposal.get("confidence", 0.7),
+                confidence=0.5,
                 properties=node_props,
                 **extra,
             )
@@ -840,6 +886,9 @@ class ProposalProcessor:
             **extra,
         )
         if strict and not edge_uuid:
+            retained = self._hcg.get_is_a_edges([node_uuid]).get(node_uuid, {})
+            if len(retained) > 1 and all(retained.values()):
+                return {"edge_uuids": sorted(retained.values())}
             raise ProposalProcessingError(
                 "proposal node realm placement was not verified"
             )
@@ -888,7 +937,9 @@ class ProposalProcessor:
             # identity before mutation, or retain the existing identity.
             matches = [
                 candidate
-                for candidate in self._hcg.query_edges_from(source)
+                for candidate in self._hcg.query_edges_from(
+                    source, include_withdrawn=True
+                )
                 if candidate.get("target") == target
                 and candidate.get("relation") == relation
             ]
@@ -897,6 +948,8 @@ class ProposalProcessor:
                     "ambiguous existing proposal edge identity"
                 )
             if matches:
+                if matches[0].get("withdrawn"):
+                    return {"action": "deferred_typing"}
                 edge_uuid = matches[0].get("id")
                 if not edge_uuid:
                     raise ProposalProcessingError(
@@ -912,6 +965,73 @@ class ProposalProcessor:
             "uuid": edge_uuid,
         }
 
+    def _apply_reports(
+        self,
+        origin: str,
+        mentions: list[dict[str, Any]],
+        created: list[str],
+        reports: list[tuple[dict, str | None, bool, str]],
+        *,
+        proposal: dict | None = None,
+        attempt: _ProcessingAttempt | None = None,
+    ) -> dict:
+        """Credit exact directed claims once in the original receipt.
+
+        A missing membership is a proposal for discovery. A direct membership
+        with several peers can already receive its own evidence immediately.
+        """
+        names = resolved_names(mentions)
+        resolved = [
+            (claim, edge, key, supports, step)
+            for edge, key, supports, step in reports
+            if (claim := resolve(edge, names)) is not None
+        ]
+        children = {
+            c.source
+            for c, _, key, _, _ in resolved
+            if key is None and c.relation == "IS_A"
+        }
+        children.difference_update(created)
+        parents = self._hcg.get_is_a_edges(sorted(children)) if children else {}
+        votes: dict[str, set[bool]] = {}
+        pending: dict[Relationship, dict[bool, tuple[dict, str | None, str]]] = {}
+        for claim, edge, key, supports, step in resolved:
+            if key is None:
+                if claim.source == claim.target or edge.get("bidirectional"):
+                    continue
+                if claim.relation == "IS_A":
+                    key = parents.get(claim.source, {}).get(claim.target)
+                pending.setdefault(claim, {}).setdefault(supports, (edge, key, step))
+            if key:
+                votes.setdefault(key, set()).add(supports)
+            # Resolved identities already exist even if discovery must
+            # establish the relationship. Only the edge vote is deferred.
+            for endpoint in (claim.source, claim.target):
+                votes.setdefault(endpoint, set()).add(True)
+
+        if pending and proposal is not None and attempt is not None:
+            _, provenance = _claim_provenance(proposal)
+            for claim, positions in pending.items():
+                if len(positions) != 1:
+                    continue
+                support, (edge, credited, step) = next(iter(positions.items()))
+                ReportStore(self._hcg).stage(
+                    claim,
+                    supports=support,
+                    credited=credited,
+                    conversation=origin,
+                    properties={
+                        **_claim_properties(edge),
+                        **provenance,
+                        **attempt.marker(step),
+                        "source_service": "hermes",
+                        "extraction_confidence": probability(edge.get("confidence")),
+                        "derivation": "observed",
+                    },
+                )
+        claims = {key: next(iter(v)) for key, v in votes.items() if len(v) == 1}
+        return self._hcg.apply_reports(claims, conversation_id=origin) if claims else {}
+
     def _write_edge(
         self,
         proposal: dict,
@@ -920,22 +1040,16 @@ class ProposalProcessor:
         attempt: _ProcessingAttempt | None,
         step: str,
     ) -> dict:
-        properties = dict(edge.get("properties") or {})
-        properties["confidence"] = edge.get("confidence", 0.5)
-        for key in _RESERVED_EDGE_KEYS:
-            properties.pop(key, None)
+        properties = _claim_properties(edge)
+        properties["extraction_confidence"] = probability(edge.get("confidence"))
+        derivation, provenance = _claim_provenance(proposal)
+        properties.update(provenance)
+        properties["derivation"] = derivation
+        properties["source_service"] = proposal.get("source_service", "hermes")
         allocated = decision["uuid"]
         extra: dict[str, Any] = {}
         if attempt is not None:
-            derivation, provenance = _claim_provenance(proposal)
-            properties.update(provenance)
-            properties.update(
-                {
-                    **attempt.marker(step),
-                    "source_service": proposal.get("source_service", "hermes"),
-                    "derivation": derivation,
-                }
-            )
+            properties.update(attempt.marker(step))
             extra["edge_uuid"] = allocated
             existing = self._hcg.get_edge(allocated)
             if existing is not None:
@@ -943,8 +1057,26 @@ class ProposalProcessor:
                     raise ProposalProcessingError(
                         "allocated proposal edge identity is occupied"
                     )
+                if existing.get("withdrawn"):
+                    return {"uuid": None}
                 if attempt.verifies(existing, step):
                     return {"uuid": allocated}
+                # The journal records this occurrence. An echo or a query
+                # cannot replace an earlier report's provenance on the claim.
+                if (
+                    derivation == "imagined"
+                    or properties.get("assertion") == "unasserted"
+                    or (
+                        (existing.get("properties") or {}).get("assertion")
+                        in ("affirmed", "denied")
+                        and reported_claim(edge) is None
+                    )
+                ):
+                    return {"uuid": allocated}
+        else:
+            # Without an occurrence receipt, a replay or generated reply must
+            # never replace provenance on a previously established claim.
+            extra["preserve_existing"] = True
         try:
             edge_uuid = self._hcg.add_edge(
                 source_uuid=decision["source"],
@@ -998,8 +1130,11 @@ class ProposalProcessor:
         stored_ids: list[str] = []
         stored_edge_ids: list[str] = []
         resolved_mentions: list[dict[str, Any]] = []
+        unresolved_names: set[str] = set()
         pending: dict[str, list[dict]] = {}
         strict = attempt is not None
+        origin = report_origin(proposal, attempt.processing_id if attempt else None)
+        reports: list[tuple[dict, str | None, bool, str]] = []
 
         with tracer.start_as_current_span(
             "proposal_processor.process",
@@ -1039,6 +1174,10 @@ class ProposalProcessor:
                     if decision["action"] == "skip":
                         continue
                     name = decision["name"]
+                    if decision["action"] == "ambiguous":
+                        # Suppress the name-only edge fallback as well.
+                        unresolved_names.add(name)
+                        continue
                     if decision["action"] == "reuse":
                         resolved_mentions.append(
                             {
@@ -1098,6 +1237,8 @@ class ProposalProcessor:
                     names[name] = (
                         next(iter(identities)) if len(identities) == 1 else None
                     )
+                for name in unresolved_names:
+                    names[name] = None
                 names.update(
                     _step(
                         attempt,
@@ -1105,7 +1246,7 @@ class ProposalProcessor:
                         lambda: self._edge_names(proposed_edges, names, strict=strict),
                     )
                 )
-                dropped_unresolved = dropped_typing = 0
+                dropped_unresolved = deferred_relationships = 0
                 for index, edge in enumerate(proposed_edges):
                     key = f"edge:{index}"
                     decision = _step(
@@ -1113,8 +1254,11 @@ class ProposalProcessor:
                         key,
                         lambda: self._resolve_edge(edge, names, strict=strict),
                     )
+                    position = reported_claim(edge) if origin else None
                     if decision["action"] == "deferred_typing":
-                        dropped_typing += 1
+                        deferred_relationships += 1
+                        if position is not None:
+                            reports.append((edge, None, position, key))
                         continue
                     if decision["action"] == "unresolved":
                         dropped_unresolved += 1
@@ -1130,6 +1274,8 @@ class ProposalProcessor:
                     if edge_uuid is None:
                         continue
                     stored_edge_ids.append(edge_uuid)
+                    if position is not None:
+                        reports.append((edge, edge_uuid, position, key))
                     embedding = edge.get("embedding")
                     if embedding:
                         pending.setdefault("Edge", []).append(
@@ -1139,18 +1285,18 @@ class ProposalProcessor:
                                 "model": edge.get("model", "unknown"),
                             }
                         )
-                if dropped_unresolved or dropped_typing:
+                if dropped_unresolved or deferred_relationships:
                     logger.info(
                         "Edge ingestion for proposal %s: received=%d created=%d "
-                        "dropped_unresolved=%d dropped_typing=%d errored=%d",
+                        "dropped_unresolved=%d deferred_relationships=%d errored=%d",
                         proposal.get("proposal_id", ""),
                         len(proposed_edges),
                         len(stored_edge_ids),
                         dropped_unresolved,
-                        dropped_typing,
+                        deferred_relationships,
                         len(proposed_edges)
                         - dropped_unresolved
-                        - dropped_typing
+                        - deferred_relationships
                         - len(stored_edge_ids),
                     )
 
@@ -1181,6 +1327,20 @@ class ProposalProcessor:
                     failures=failures,
                 )
 
+            if origin and reports:
+                # The receipt and all posterior changes share one transaction.
+                self._graph_step(
+                    attempt,
+                    "confidence",
+                    lambda: self._apply_reports(
+                        origin,
+                        resolved_mentions,
+                        stored_ids,
+                        reports,
+                        proposal=proposal,
+                        attempt=attempt,
+                    ),
+                )
             result = {
                 "stored_node_ids": stored_ids,
                 "stored_edge_ids": stored_edge_ids,
@@ -1194,7 +1354,9 @@ class ProposalProcessor:
                 if attempt.check is not None:
                     attempt.check()
                 result = attempt.store.complete(attempt.processing_id, result)
-                self._notify_completed(attempt.store, attempt.processing_id, result)
+                self._notify_completed(
+                    attempt.store, attempt.processing_id, result, proposal
+                )
             elif stored_ids or stored_edge_ids:
                 self._publish_batch_event(
                     stored_ids, stored_edge_ids, [], [], stored_ids

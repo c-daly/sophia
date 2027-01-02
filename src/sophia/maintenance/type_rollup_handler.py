@@ -1,26 +1,8 @@
-"""Type-level rollup: build hierarchy over the flat shelf of emergent types (#160).
+"""Group eligible flat types using the optional name proposal stage.
 
-A slow-cadence maintenance pass. Emergence mints a wide flat layer of leaf
-type-definitions under `entity` and never revisits it, so the ontology stays
-flat. This pass groups those *types* into super-types. It RE-PARENTS existing
-type-definitions (re-points the single `type->parent IS_A` edge via
-`placement.reparent`, the only membership-write path); it never retypes instance
-members.
-
-Two tiers, run in order:
-  1. **Explicit subsumption lift** -- member relations already cross type
-     boundaries with meaningful labels (`HAS_PART`/`INCLUDES`/`COMPOSED_OF` =>
-     parent->child, `PART_OF` => child->parent, `ALSO_KNOWN_AS` => synonym).
-     Aggregate them into a type-type graph and lift the directed ones into
-     type-level IS_A; alias synonyms under a canonical.
-  2. **Residual clustering** -- types with no explicit subsumption edge are
-     grouped into super-types by `find_emergent_hierarchy_threshold` (cosine
-     connected components over their centroids; silhouette-argmax was retired for
-     the type layer -- it collapsed the diffuse cloud to one blob, #220).
-
-Idempotent: `placement.reparent` is a no-op when the type already has the right
-parent; super-types reconcile (match-before-mint) so a re-run does not duplicate
-them. Safe to fire on a plain periodic trigger.
+An observed relation holds between its own endpoints. Even if both participants
+have known types, a part, alias or product does not establish subsumption
+between those types. Direct reports are resolved by relationship discovery.
 """
 
 from __future__ import annotations
@@ -29,65 +11,36 @@ import logging
 import uuid as uuid_lib
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
+from sophia.hcg_client.embeddings import CONTENT_COLLECTION
 from sophia.maintenance import placement
 from sophia.maintenance.config import MaintenanceConfig
 from sophia.maintenance.emergence_clustering import find_emergent_hierarchy_threshold
-from sophia.maintenance.emergence_handler import _cosine, _type_name
 from sophia.maintenance.emergence_types import EmergentCluster, Member
+from sophia.maintenance.realms import GRAFTABLE_REALMS, STRUCTURAL_ROOTS, is_domain_name
 
 logger = logging.getLogger(__name__)
 
 _BASE_TYPE = "entity"
-_ENTITY_ANCESTORS = ["root", "node"]
-_DEFAULT_MODEL = "all-MiniLM-L6-v2"
 # Domain realm roots a TOP-LEVEL super-type may be grafted under (besides the
 # `entity` junk-drawer). Sent as naming candidates so Hermes can name one as a
 # super-type's parent -- this is how the flat `entity` shelf reaches the other
 # roots. `cognition` is intentionally excluded: it is populated by metacognitive
 # schema induction, not by domain type rollup.
 _REALM_ROOTS = ("concept", "process")
-# Seeded roots a super-type MAY be grafted under as the *fallback* when no closer
-# domain type covers the cluster (siblings of `entity` under `node`). `cognition`
-# is excluded -- it is populated by metacognitive schema induction, not domain
-# rollup -- and the pure structural roots `root`/`node` are never domain parents.
-# A super normally roots under the closest covering domain type Hermes names; a
-# realm root is only the top-of-chain fallback.
-_GRAFTABLE_REALMS = frozenset({"entity", "concept", "process"})
-# Seeded structural roots that must NEVER be minted as a super, matched/reused as
-# a super, or reparented -- they are the fixed top of the ontology. Guards the
-# rollup against corrupting them (review blocker + duplicate-root path).
-_PROTECTED_ROOT_NAMES = frozenset(
-    {"root", "node", "entity", "concept", "cognition", "process"}
-)
+_PROTECTED_ROOT_NAMES = GRAFTABLE_REALMS | STRUCTURAL_ROOTS | {"cognition"}
 # Their real uuids are resolved POSITIONALLY at run() time (name -> uuid from the
 # type layer), never assumed to be a `type_<name>` slug -- the seeder mints roots
 # with uuid5 ids and emergence mints opaque uuid4s, so a `type_` prefix is gone.
 
-# Member-relation labels that imply a type-level relationship.
-_PARENT_REL = {"HAS_PART", "INCLUDES", "COMPOSED_OF"}  # source-type is the PARENT
-_CHILD_REL = {"PART_OF"}  # source-type is the CHILD (invert)
-_SYNONYM_REL = {"ALSO_KNOWN_AS"}  # undirected synonymy -> alias
-_ALL_RELS = _PARENT_REL | _CHILD_REL | _SYNONYM_REL
 _BIG = 100_000
 
 
 def _is_rollup_candidate(td: dict) -> bool:
     """A non-reserved entity-side type-def (seeded or minted) eligible for rollup."""
-    name = (td.get("name") or "").strip()
-    uuid = td.get("uuid") or ""
-    if not name or not uuid:
-        return False
-    if name in _PROTECTED_ROOT_NAMES or name.startswith("reserved_"):
-        return False
-    # Every record reaching here came from get_all_type_definitions(), i.e. it is
-    # already a type POSITIONALLY (a node with an incoming IS_A edge). Neither the
-    # `type_definition` label nor a `type_`-prefixed uuid is consulted -- the IS_A
-    # subgraph is the sole definition of "is a type". Non-reserved, non-protected
-    # types (whatever their uuid scheme: uuid5 seed roots, opaque uuid4 mints, or
-    # accreted content nodes like `engine`) are all eligible to roll up.
-    return True
+    return bool(td.get("uuid")) and is_domain_name(td.get("name"))
 
 
 class TypeRollupHandler:
@@ -128,6 +81,8 @@ class TypeRollupHandler:
 
     # ------------------------------------------------------------------ pass
     def run(self) -> None:
+        if self._config.rollup_sim_threshold is None:
+            return
         rows = self._load_type_layer()
         if len(rows) < 2:
             logger.info(
@@ -158,27 +113,17 @@ class TypeRollupHandler:
             return
         entity_root_uuid = self._entity_root_uuid
 
-        # Include the realm roots so Hermes can name one as a super-type's
-        # parent: the rollup is the single authority that roots types under
-        # concept/process (emergence stays flat-under-entity).
-        candidates = list({r["name"] for r in rows} | set(_REALM_ROOTS))
-        # Tier 1: explicit subsumption + synonyms.
-        explicit_children = self._tier1_explicit(rows)
-        # Tier 2: cluster only the *flat leaves* -- types still directly under
-        # `entity` (ancestor depth <= 3) that are not already a super-type (no
-        # IS_A children). Types already lifted into a hierarchy, and the
-        # super-types built by a prior pass, are left in place, so a re-run never
-        # re-clusters established structure. That is the idempotency anchor: no
-        # new layers and no duplicate super-types on repeated runs.
+        # Only flat type leaves need proposals. Preserve every independently
+        # established branch, including when the realm is also a direct parent.
+        parents = self._hcg.get_is_a_edges(list(self._name_of))
         residual = [
             r
             for r in rows
-            if r["uuid"] not in explicit_children
-            and r.get("centroid")
-            and len(r["ancestors"]) <= 3
+            if set(parents.get(r["uuid"], {})) == {entity_root_uuid}
             and not self._children_of.get(r["uuid"])
         ]
-        self._tier2_residual(residual, candidates, entity_root_uuid)
+        candidates = sorted({r["name"] for r in rows} | set(_REALM_ROOTS))
+        self._propose_groups(residual, candidates, entity_root_uuid)
 
     # ------------------------------------------------------------------ load
     def _load_type_layer(self) -> list[dict]:
@@ -223,188 +168,48 @@ class TypeRollupHandler:
         # Every node returned here is a type positionally; keep the uuid set so
         # `_build_is_a_adjacency` can keep to type-level IS_A edges.
         self._type_uuids = {td["uuid"] for td in (type_defs or []) if td.get("uuid")}
-        rows: list[dict] = []
-        for td in type_defs or []:
-            if not _is_rollup_candidate(td):
-                continue
-            uuid = td["uuid"]
-            props = td.get("properties") or {}
-            centroid = None
-            model = _DEFAULT_MODEL
-            try:
-                emb = self._milvus.get_embedding(node_type="TypeCentroid", uuid=uuid)
-                if emb and emb.get("embedding"):
-                    centroid = emb["embedding"]
-                    model = emb.get("embedding_model") or _DEFAULT_MODEL
-            except Exception:
-                logger.debug("type_rollup: no centroid for %s", uuid)
-            rows.append(
-                {
-                    "uuid": uuid,
-                    "name": td.get("name") or _type_name(uuid),
-                    "ancestors": list(props.get("ancestors") or _ENTITY_ANCESTORS),
-                    "centroid": centroid,
-                    "model": model,
-                }
-            )
-        return rows
+        return [td for td in type_defs or [] if _is_rollup_candidate(td)]
 
-    # ------------------------------------------------------------ tier 1
-    def _tier1_explicit(self, rows: list[dict]) -> set[str]:
-        """Lift explicit member subsumption into type-level IS_A. Returns the set
-        of child type uuids that received an explicit parent (excluded from tier 2)."""
-        type_uuids = {r["uuid"] for r in rows}
-        # weight[(src_type, rel, tgt_type)] = count of member edges
-        weights: Counter[tuple[str, str, str]] = Counter()
-        for rel in _ALL_RELS:
-            try:
-                edges = self._hcg.list_all_edges(relation_type=rel, limit=_BIG)
-            except Exception:
-                logger.exception("type_rollup: list_all_edges(%s) failed", rel)
-                continue
-            endpoints = {e["source"] for e in edges or []} | {
-                e["target"] for e in edges or []
-            }
-            type_of = self._type_uuid_map(list(endpoints))
-            for e in edges or []:
-                st, tt = type_of.get(e["source"]), type_of.get(e["target"])
-                if not st or not tt or st == tt:
-                    continue
-                if st not in type_uuids or tt not in type_uuids:
-                    continue
-                weights[(st, rel, tt)] += 1
-
-        # Resolve a single best parent per child type.
-        # parent candidates: (child, parent, weight)
-        votes: dict[str, Counter[str]] = defaultdict(Counter)
-        for (st, rel, tt), w in weights.items():
-            if rel in _PARENT_REL:
-                votes[tt][st] += w  # tt (child) <- st (parent)
-            elif rel in _CHILD_REL:
-                votes[st][tt] += w  # st (child) <- tt (parent)
-            elif rel in _SYNONYM_REL:
-                # Alias the lexicographically-later uuid under the earlier (stable canonical).
-                child, parent = (st, tt) if st > tt else (tt, st)
-                votes[child][parent] += w
-
-        explicit_children: set[str] = set()
-        for child, parent_counter in votes.items():
-            parent, _ = parent_counter.most_common(1)[0]
-            if parent == child:
-                continue
-            p_row = next((r for r in rows if r["uuid"] == parent), None)
-            if p_row is None:
-                continue
-            # Guard against a 2-cycle (A parent-of B and B parent-of A): keep the
-            # heavier direction. On an exact tie the strict `>` deliberately lets
-            # both through -- the second reparent then hits the structural cycle
-            # guard in _reparent_one and is recorded as AMBIGUOUS_SUBSUMPTION
-            # rather than silently dropped. Do NOT change to `>=`, which would lose
-            # that ambiguity signal (gemini #161).
-            if votes.get(parent, Counter()).get(child, 0) > parent_counter.get(
-                parent, 0
-            ):
-                continue
-            self._reparent_one(child, parent)
-            explicit_children.add(child)
-        if explicit_children:
-            logger.info(
-                "type_rollup: tier-1 lifted %d explicit subsumptions",
-                len(explicit_children),
-            )
-        return explicit_children
-
-    def _type_uuid_map(self, node_uuids: list[str]) -> dict[str, str]:
-        # Derive each node's type-uuid from the TARGET of its outgoing IS_A edge
-        # (#209). On a positional/reseeded graph there is no `type_uuid` property;
-        # the IS_A edge is the sole membership fact (placement.py L198). This aligns
-        # the rollup READ path with the placement WRITE path.
-        #
-        # Chunk the loop to stay within query-size/timeout limits on a large graph
-        # (same 500-chunk guard retained from the old get_nodes_batch path, gemini
-        # #161). Each uuid gets at most one IS_A edge under the single-upward-pointer
-        # invariant; if multiple edges exist we prefer a non-protected-root target
-        # (avoiding realm roots as the type identity of members), then take the first
-        # deterministically.
-        out: dict[str, str] = {}
-        chunk = 500
-        for i in range(0, len(node_uuids), chunk):
-            for uuid in node_uuids[i : i + chunk]:
-                try:
-                    edges = self._hcg.query_edges_from(uuid) or []
-                except Exception:
-                    logger.exception(
-                        "type_rollup: query_edges_from failed for %s", uuid
-                    )
-                    continue
-                is_a_targets = [
-                    e["target"]
-                    for e in edges
-                    if e.get("relation") == "IS_A" and e.get("target")
-                ]
-                if not is_a_targets:
-                    continue
-                # Prefer a non-realm-root target so realm-root membership doesn't
-                # mask the type identity of a leaf instance; fall back to first.
-                chosen = next(
-                    (t for t in is_a_targets if t not in self._protected_root_uuids),
-                    is_a_targets[0],
-                )
-                out[uuid] = chosen
-        return out
-
-    # ------------------------------------------------------------ tier 2
-    def _tier2_residual(
+    def _propose_groups(
         self, residual: list[dict], candidates: list[str], entity_root_uuid: str
     ) -> None:
-        logger.info(
-            "type_rollup: tier-2 over %d residual type-centroid(s) "
-            "(sim_threshold=%.2f, supercluster floor=%d)",
-            len(residual),
-            self._config.rollup_sim_threshold,
-            self._config.rollup_min_supercluster_size,
-        )
-        if len(residual) < self._config.rollup_min_supercluster_size:
-            logger.info(
-                "type_rollup: %d residual types, below supercluster floor",
-                len(residual),
-            )
+        threshold = self._config.rollup_sim_threshold
+        floor = self._config.rollup_min_supercluster_size
+        if threshold is None or len(residual) < floor:
             return
-        members = [
-            Member(
-                uuid=r["uuid"],
-                name=r["name"],
-                embedding=r["centroid"],
-                signature=Counter(),
-                # These synthetic members ARE types (positionally); the naming
-                # context just marks them as such, matching emergence_clustering's
-                # generic "type" marker (no `type_definition` label anywhere).
-                current_type="type",
-                hermes_type_hint=None,
-                neighbors=[],
-                model=r["model"],
+
+        # Compare only names encoded in the same space. Missing vectors will
+        # be retried by the regular per-type emergence job.
+        spaces: dict[tuple[str, int], list[Member]] = defaultdict(list)
+        for row in residual:
+            try:
+                record = self._milvus.get_embedding(
+                    node_type=CONTENT_COLLECTION, uuid=row["uuid"]
+                )
+            except Exception:
+                logger.warning("type_rollup: content embedding unavailable")
+                continue
+            vector = (record or {}).get("embedding")
+            model = (record or {}).get("embedding_model")
+            if not vector or not model or model == "unknown":
+                continue
+            spaces[(model, len(vector))].append(
+                Member(
+                    uuid=row["uuid"],
+                    name=row["name"],
+                    embedding=vector,
+                    signature=Counter(),
+                    current_type="type",
+                    hermes_type_hint=None,
+                    model=model,
+                )
             )
-            for r in residual
-        ]
-        # Neighborhood frame (#220): group the type-centroids by cosine-threshold
-        # connected components. (Silhouette-argmax over agglomeration collapsed the
-        # diffuse type-centroid cloud into one blob and found no families; retired.)
-        hierarchy = find_emergent_hierarchy_threshold(
-            members,
-            sim_threshold=self._config.rollup_sim_threshold,
-            min_supercluster_size=self._config.rollup_min_supercluster_size,
-        )
-        if not hierarchy:
-            logger.info(
-                "type_rollup: no super-structure in %d residual types", len(residual)
-            )
-            return
-        logger.info(
-            "type_rollup: tier-2 formed %d super-structure node(s); reparenting",
-            len(hierarchy),
-        )
-        for node in hierarchy:
-            self._reparent_subtree(node, entity_root_uuid, candidates)
+
+        for members in spaces.values():
+            for node in find_emergent_hierarchy_threshold(
+                members, sim_threshold=threshold, min_supercluster_size=floor
+            ):
+                self._reparent_subtree(node, entity_root_uuid, candidates)
 
     def _reparent_subtree(
         self,
@@ -412,11 +217,11 @@ class TypeRollupHandler:
         parent_type_uuid: str,
         candidates: list[str],
     ) -> None:
-        """Internal nodes => mint/reuse a super-type; leaves => re-parent the
+        """Mint or reuse a super-type and add memberships to the
         existing type-defs (a leaf Member's uuid IS a type_uuid)."""
         try:
             if not node.children:
-                # Leaf: each member is an existing type-def; re-parent it directly.
+                # Each member already exists. Add the proposed direct membership.
                 for m in node.members:
                     self._reparent_one(m.uuid, parent_type_uuid)
                 return
@@ -430,26 +235,14 @@ class TypeRollupHandler:
             if name is None or name.confidence < self._config.hermes_confidence_floor:
                 logger.info("type_rollup: skip super-type (no/low-confidence name)")
                 return
-            # A cluster member must never be selected as the super-type of its
-            # own peers (greptile #161): that yields peer-as-parent IS_A edges
-            # and cascaded ancestor chains. Exclude the members from BOTH the
-            # centroid match and the name reconcile below.
             member_uuids = {m.uuid for m in node.members}
-            # Hermes labels come from an LLM; normalize before any name/uuid
-            # comparison so a capitalized label (e.g. "Concept") cannot bypass the
-            # protected-root / self-graft guards below (review).
             clean_label = name.label.strip().lower()
-            # Never use a seeded structural root as a super-type *name*: minting
-            # would duplicate the root, and reusing it would reparent it. If
-            # Hermes labelled the cluster after a root, skip this super level and
-            # attach the children directly under the current parent.
-            if clean_label in _PROTECTED_ROOT_NAMES:
-                logger.info(
-                    "type_rollup: cluster named after root %r -- skipping super level",
-                    name.label,
-                )
-                for child in node.children:
-                    self._reparent_subtree(child, parent_type_uuid, candidates)
+            if not is_domain_name(clean_label):
+                return
+            # A member cannot become the parent of its peers. A name collision
+            # here also cannot justify minting another node with the same name.
+            super_uuid = self._uuid_by_name.get(clean_label)
+            if super_uuid in member_uuids or super_uuid in self._protected_root_uuids:
                 return
             logger.info(
                 "type_rollup: forming super-type %r over %d member type(s)",
@@ -464,8 +257,9 @@ class TypeRollupHandler:
             # under their tree parent. Guard the rebind: never graft under one of
             # the cluster's own members or the coined label itself. Degrades to
             # the default `entity` parent when nothing valid resolves.
+            parent_selected = parent_type_uuid != self._entity_root_uuid
             if (
-                parent_type_uuid == self._entity_root_uuid
+                not parent_selected
                 and name.parent
                 and name.parent.strip().lower() != name.label.strip().lower()
             ):
@@ -476,42 +270,15 @@ class TypeRollupHandler:
                     and rooted != self._uuid_by_name.get(clean_label)
                 ):
                     parent_type_uuid = rooted
+                    parent_selected = True
                     logger.info(
                         "type_rollup: rooting super-type %r under %s (%s)",
                         name.label,
                         self._name_of.get(parent_type_uuid, parent_type_uuid),
                         parent_type_uuid,
                     )
-            super_uuid = self._match_existing_type(
-                node.centroid, parent_type_uuid, exclude=member_uuids
-            )
-            # Never reuse a seeded structural root as a domain super-type: a root
-            # is not a cluster member, so exclude=members does not catch it, and
-            # the reuse branch's _reparent_one would then move the root into the
-            # domain tree (no cycle, so the cycle guard cannot stop it). Treat a
-            # realm-root hit as no-match -> mint a fresh super instead (blocker).
-            if super_uuid in self._protected_root_uuids:
-                super_uuid = None
-            if super_uuid is None:
-                # Name-based reconcile before minting: never create a second
-                # type-def with a name that already exists (the duplicate
-                # `name`_hex problem). The centroid match can miss two clusters
-                # Hermes named identically; an exact name is a strong reconcile
-                # signal. Skip if it is the parent or a member of this very
-                # cluster (reusing those would just re-introduce a cycle).
-                by_name = self._uuid_by_name.get(clean_label)
-                if (
-                    by_name
-                    and by_name != parent_type_uuid
-                    and by_name not in member_uuids
-                ):
-                    super_uuid = by_name
-                    logger.info(
-                        "type_rollup: reusing existing type '%s' (%s) by name "
-                        "instead of minting a duplicate",
-                        name.label,
-                        by_name,
-                    )
+            if super_uuid == parent_type_uuid:
+                return
             if super_uuid is None:
                 cid = uuid_lib.uuid4().hex[:8]
                 super_uuid = self._mint_fn(
@@ -552,12 +319,9 @@ class TypeRollupHandler:
                 self._children_of.setdefault(parent_type_uuid, [])
                 if super_uuid not in self._children_of[parent_type_uuid]:
                     self._children_of[parent_type_uuid].append(super_uuid)
-            else:
-                # The super was REUSED (centroid- or name-match), not minted, so
-                # nothing has placed it under this parent. mint_fn does that for
-                # fresh supers; the reuse paths must do it explicitly or the super
-                # keeps its old position (divergence). Idempotent no-op when
-                # already correct; cycle-guarded if it would loop.
+            elif parent_selected:
+                # The fallback root is for new nodes only. Reusing a name
+                # gives no reason to undo that node's existing placement.
                 self._reparent_one(super_uuid, parent_type_uuid)
             for child in node.children:
                 self._reparent_subtree(child, super_uuid, candidates)
@@ -566,16 +330,14 @@ class TypeRollupHandler:
 
     # --------------------------------------------------------------- reparent
     def _reparent_one(self, child_uuid: str, new_parent_uuid: str) -> None:
-        """Re-point one type-def's single upward IS_A edge onto a new parent via
-        the shared placement module (cycle-safe, idempotent). Membership/ancestry
-        is the edge, walked on demand -- nothing below the moved node changes and
-        no `ancestors` property is written (DESIGN sec 3)."""
+        """Add the proposed parent without changing another branch."""
         placement.reparent(
             child_uuid,
             new_parent_uuid,
             hcg=self._hcg,
             children_of=self._children_of,
             placed_by="parent_resolution",
+            parking_root=self._entity_root_uuid,
         )
 
     # ----------------------------------------------------------- helpers
@@ -618,7 +380,7 @@ class TypeRollupHandler:
             # process) are valid; `cognition` and the structural roots are not.
             # Resolve to the root's REAL uuid positionally by name (the run map
             # is lowercased, so a case-variant domain type-def cannot shadow it).
-            if target not in _GRAFTABLE_REALMS:
+            if target not in GRAFTABLE_REALMS:
                 return None
             uuid = self._root_uuid_by_name.get(target)
             if not uuid:
@@ -648,45 +410,6 @@ class TypeRollupHandler:
             return None
         return uuid
 
-    def _match_existing_type(
-        self,
-        centroid: list[float],
-        parent_type_uuid: str,
-        exclude: frozenset[str] | set[str] = frozenset(),
-    ) -> str | None:
-        """Nearest existing type within the match threshold (idempotency anchor),
-        excluding the parent AND the cluster's own members. A member must never be
-        selected as the super-type of its peers: a cluster centroid is the mean of
-        its members, so its nearest type is often a member -- reconciling to it
-        would persist a peer-as-parent IS_A edge + a wrong ancestor cascade
-        (greptile #161). We therefore scan beyond the top hit so a real super-type
-        past the excluded members can still match."""
-        if not centroid:
-            return None
-        try:
-            nearest = self._milvus.find_nearest_types(centroid, top_k=10)
-        except Exception:
-            logger.exception("type_rollup: find_nearest_types failed")
-            return None
-        for hit in nearest or []:
-            cand = hit.get("uuid")
-            if not cand or cand == parent_type_uuid or cand in exclude:
-                continue
-            try:
-                row = self._milvus.get_embedding(node_type="TypeCentroid", uuid=cand)
-            except Exception:
-                logger.exception("type_rollup: get_embedding failed for %s", cand)
-                continue
-            emb = (row or {}).get("embedding")
-            if not emb:
-                continue
-            try:
-                if _cosine(centroid, emb) >= self._config.type_match_threshold:
-                    return str(cand)
-            except ValueError:
-                continue
-        return None
-
 
 def build_type_rollup_handler(
     *,
@@ -698,7 +421,7 @@ def build_type_rollup_handler(
     token: str,
 ) -> Callable[[], None]:
     """Return the callable registered as handlers['type_rollup']."""
-    from sophia.maintenance.hermes_naming import name_cluster
+    from sophia.maintenance.hermes_naming import embed_name, name_cluster
     from sophia.maintenance.type_minting import mint_type
 
     handler = TypeRollupHandler(
@@ -715,6 +438,8 @@ def build_type_rollup_handler(
             token=tok,
             max_members=config.max_cluster_size,
         ),
-        mint_fn=mint_type,
+        mint_fn=partial(
+            mint_type, embed=partial(embed_name, hermes_url=hermes_url, token=token)
+        ),
     )
     return lambda: handler.run()

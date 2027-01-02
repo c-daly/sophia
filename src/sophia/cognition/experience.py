@@ -220,7 +220,7 @@ class EncodedExperience:
         encoded = cls(
             experience=experience,
             text_cue_codec=text_cue_codec,
-            material=vector_bytes(utf8_vectors(text, dim=WIDTH)),
+            material=vector_bytes(_encode_material(text)),
             cues=vector_bytes(cues, allow_empty=True) if cues is not None else b"",
         )
         # This init=False field cannot be supplied by a journal or carried over
@@ -398,6 +398,39 @@ def _byte_codebook() -> SequenceCodebook:
     return SequenceCodebook(alphabet, dim=WIDTH, seed=19018)
 
 
+@lru_cache(maxsize=1)
+def _byte_positions() -> torch.Tensor:
+    """Fixed positions for one Cliste 0.3.1 row, including its end pointer."""
+    keys: torch.Tensor = _byte_codebook().positions(torch.arange(WIDTH // 64))
+    return keys
+
+
+@torch.no_grad()
+def _encode_material(text: str) -> torch.Tensor:
+    """Reuse the same position keys across rows, keeping Cliste's reduction order."""
+    data = text.encode("utf-8")
+    capacity = WIDTH // 64 - 1
+    if len(data) <= capacity:
+        single: torch.Tensor = utf8_vectors(text, dim=WIDTH)
+        return single
+    codec = _byte_codebook()
+    positions = _byte_positions()
+    symbols = {ord(c): i for i, c in enumerate(codec.alphabet)}
+    rows = []
+    start = 0
+    while start < len(data):
+        end = min(start + capacity, len(data))
+        # A row must end on a complete Unicode scalar, even at a full boundary.
+        while end < len(data) and data[end] & 0xC0 == 0x80:
+            end -= 1
+        indices = [symbols[byte] for byte in data[start:end]]
+        indices.append(codec.end_id)
+        ids = torch.tensor(indices, device=codec.prototypes.device, dtype=torch.int64)
+        rows.append((codec.prototypes[ids] * positions[: len(indices)]).sum(0))
+        start = end
+    return torch.stack(rows)
+
+
 _DECODE_BATCH = 16
 
 
@@ -406,7 +439,7 @@ def _byte_tables() -> tuple[torch.Tensor, torch.Tensor]:
     """Cache only fixed position keys and character prototypes, never event data."""
     codec = _byte_codebook()
     # utf8_vectors at width 2048 holds up to 31 bytes plus an end pointer.
-    positions = codec.positions(torch.arange(WIDTH // 64)).conj_physical()
+    positions = _byte_positions().conj_physical()
     prototypes = torch.view_as_real(codec.prototypes).flatten(1).T
     return positions, prototypes
 

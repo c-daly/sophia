@@ -19,6 +19,7 @@ from logos_hcg.queries import HCGQueries
 
 # Import the canonical CWMState envelope from cwm_a
 from sophia.cwm_a.state_service import CWMState
+from sophia.hcg_client.confidence import prior
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,9 @@ class CWMPersistence:
             "type": "reserved_state",
             "timestamp": state.timestamp.isoformat(),
             "source": source,
-            "confidence": confidence if confidence is not None else 1.0,
+            "confidence": prior(
+                source=source, derivation=derivation, estimate=confidence
+            ),
             "status": derivation,  # status field stores derivation value
             "payload": data_json,
             "links": links_json,
