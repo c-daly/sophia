@@ -27,6 +27,7 @@ class Reader:
     def check_readable(self):
         if not self.available:
             raise OwnershipError("fixture")
+        return 0
 
     def page(self, conversation_id, *, after_sequence, limit, time_budget):
         self.calls.append((conversation_id, after_sequence, limit))

@@ -48,8 +48,8 @@ class ConversationTranscript:
     def life_id(self) -> str:
         return self._experiences.life_id
 
-    def check_readable(self) -> None:
-        self._experiences.check_readable()
+    def check_readable(self) -> int:
+        return self._experiences.check_readable()
 
     def _read_occurrence(self, event_id: str) -> tuple[Experience, AdmissionReceipt]:
         entry = self._journal.inspect_entry(self.life_id, event_id)
@@ -113,11 +113,12 @@ class ConversationTranscript:
         if "followup_action_id" in payload or receipt.event_id.startswith(
             "followup-output:"
         ):
-            action_id = payload.get("followup_action_id")
-            if role != "assistant" or not isinstance(action_id, str) or not action_id:
+            raw_id = payload.get("followup_action_id")
+            if role != "assistant" or not isinstance(raw_id, str) or not raw_id:
                 raise CorruptExperienceStore(
                     "follow-up utterance lacks action provenance"
                 )
+            action_id = raw_id
             occurrence, action_receipt = self._read_occurrence(action_id)
             action = FollowupCommunicationSelector.verify_action(
                 occurrence, action_receipt

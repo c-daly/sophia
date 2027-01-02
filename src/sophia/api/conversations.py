@@ -71,7 +71,30 @@ class TranscriptReads:
         key = (conversation_id, after_sequence, limit)
         if self._closing is not None:
             raise OwnershipError("conversation owner unavailable")
-        self._transcript.check_readable()
+        # A handoff can predate this request by several seconds. Use a fixed
+        # lower bound so that continuing writes cannot keep a poll open.
+        through = self._transcript.check_readable()
+        deadline = asyncio.get_running_loop().time() + _POLL_BUDGET
+        page = await self._read(key, deadline)
+        if page is None or page.has_more or page.through_sequence >= through:
+            return page
+        if page.next_sequence == after_sequence:
+            # A continuation must advance. Recheck a stale empty result once
+            # within the original budget instead of handing out a stuck cursor.
+            return await self._read(key, deadline)
+        # Preserve the verified prefix. The next page must inspect everything
+        # after its cursor, including any newly completed speech.
+        return page.model_copy(update={"through_sequence": through, "has_more": True})
+
+    async def _read(
+        self, key: _Cursor, deadline: float
+    ) -> ConversationMessagePage | None:
+        from sophia.cognition.experience_store import OwnershipError
+
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return None
+        conversation_id, after_sequence, limit = key
         task = self._reads.get(key)
         if task is None:
             if len(self._reads) >= _MAX_READS:
@@ -87,7 +110,7 @@ class TranscriptReads:
             )
             self._reads[key] = task
             task.add_done_callback(lambda read: self._finished(key, read))
-        done, _ = await asyncio.wait({task}, timeout=_POLL_BUDGET)
+        done, _ = await asyncio.wait({task}, timeout=remaining)
         if not done:
             return None
         if self._closing is not None:

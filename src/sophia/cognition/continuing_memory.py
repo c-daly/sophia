@@ -157,10 +157,10 @@ class ContinuingMemory:
             and monotonic() - self._last_renewed < self._store.lease_seconds
         )
 
-    def check_readable(self) -> None:
-        """Check a read without blocking on the writer or renewing its lease."""
+    def check_readable(self) -> int:
+        """Return the completed sequence without waiting or renewing the lease."""
         if self.available:
-            return
+            return self._sequence
         if self._has_live_lease():
             # Admission holds this lock from before marking memory dirty
             # through publication of the receipt. A failed write can leave
@@ -169,7 +169,7 @@ class ContinuingMemory:
                 raise AdmissionInProgress("experience admission in progress")
             try:
                 if self.available:
-                    return
+                    return self._sequence
             finally:
                 self._lock.release()
         raise OwnershipError("active memory unavailable for readback")
