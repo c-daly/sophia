@@ -805,42 +805,45 @@ async def _service_lifespan(
             _hcg_client.database,
             owned_transaction=experiences.run_owned_transaction,
         )
-        language_selection = None
-        followup_selector = None
-        if (
+        from sophia.cognition.directed_relation_selection import (
+            DirectedRelationSelector,
+        )
+        from sophia.cognition.language_decisions import LanguageDecisionPublisher
+        from sophia.ingestion.language_selection import LanguageSelection
+
+        # A proposal's own query is sufficient. Keep caller-authored intent
+        # and follow-up communication under their existing opt-in.
+        caller_intents = (
             get_env_value("SOPHIA_LANGUAGE_DECISIONS_ENABLED", default="false")
             or "false"
-        ).strip().lower() in {"1", "true", "yes", "on"}:
-            from sophia.cognition.directed_relation_selection import (
-                DirectedRelationSelector,
-            )
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        decision_cache = Redis.from_url(
+            feedback_config.redis.url,
+            socket_connect_timeout=0.5,
+            socket_timeout=0.5,
+        )
+        resources.callback(decision_cache.close)
+        relation_selector = DirectedRelationSelector(
+            _hcg_client.driver, _hcg_client.database, experiences, decision_journal
+        )
+        decision_publisher = LanguageDecisionPublisher(
+            experiences,
+            decision_journal,
+            decision_cache,
+            graph_verifier=relation_selector.verify_graph_evidence,
+        )
+        language_selection = LanguageSelection(
+            decision_publisher, relation_selector, caller_intents=caller_intents
+        )
+        followup_selector = None
+        if caller_intents:
             from sophia.cognition.followup_communication import (
                 FollowupCommunicationSelector,
             )
             from sophia.cognition.followup_realization import (
                 FollowupCommunicationWorker,
             )
-            from sophia.cognition.language_decisions import LanguageDecisionPublisher
-            from sophia.ingestion.language_selection import LanguageSelection
 
-            decision_cache = Redis.from_url(
-                feedback_config.redis.url,
-                socket_connect_timeout=0.5,
-                socket_timeout=0.5,
-            )
-            resources.callback(decision_cache.close)
-            relation_selector = DirectedRelationSelector(
-                _hcg_client.driver, _hcg_client.database, experiences, decision_journal
-            )
-            decision_publisher = LanguageDecisionPublisher(
-                experiences,
-                decision_journal,
-                decision_cache,
-                graph_verifier=relation_selector.verify_graph_evidence,
-            )
-            language_selection = LanguageSelection(
-                decision_publisher, relation_selector
-            )
             followup_selector = FollowupCommunicationSelector(
                 experiences, decision_publisher
             )

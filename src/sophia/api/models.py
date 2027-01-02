@@ -1,8 +1,15 @@
 """Pydantic models for API requests and responses."""
 
-from typing import Dict, Any, List, Literal, Optional
-from pydantic import BaseModel, Field
+import json
 from datetime import datetime, timezone
+from typing import Dict, Any, List, Literal, Optional
+
+from logos_events.language import (
+    CommunicativeIntent,
+    RelationIntent,
+    SharedMentionIntent,
+)
+from pydantic import BaseModel, Field, field_validator
 
 
 # =============================================================================
@@ -470,6 +477,28 @@ class ProposedEdge(BaseModel):
 
 class HermesProposalRequest(BaseModel):
     """Request model for Hermes LLM proposal ingestion."""
+
+    query: RelationIntent | SharedMentionIntent | None = Field(
+        default=None,
+        discriminator="kind",
+        description="Optional Hermes-authored retrieval query for this user turn.",
+    )
+
+    @field_validator("query", mode="before")
+    @classmethod
+    def _parse_query(cls, value: Any) -> Any:
+        # Redis and HTTP both supply dictionaries. Use the shared strict JSON
+        # decoder so the shared-mention array is accepted as a wire tuple.
+        if isinstance(value, dict):
+            value = CommunicativeIntent.model_validate_json(
+                json.dumps({"query": value}, allow_nan=False)
+            ).query
+        if (
+            isinstance(value, RelationIntent)
+            and "direction" not in value.model_fields_set
+        ):
+            raise ValueError("A proposal query must specify a direction")
+        return value
 
     proposal_id: str = Field(..., description="Unique identifier for this proposal")
     correlation_id: Optional[str] = Field(

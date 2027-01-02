@@ -457,6 +457,13 @@ class ContinuingMemory:
                 self._ensure_ready()
                 self._checkpoint()
 
+    def has_admitted(self, event_id: str) -> bool:
+        """Test membership in the active owner's committed journal prefix."""
+        with self._lock:
+            if not self.available:
+                raise OwnershipError("active memory unavailable for admission lookup")
+            return event_id in self._by_event
+
     def admitted_receipt(self, event_id: str) -> AdmissionReceipt:
         """Resolve a deferred job against this owner's completed journal prefix."""
         with self._lock:

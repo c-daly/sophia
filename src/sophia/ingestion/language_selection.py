@@ -64,7 +64,7 @@ class _ProposalView:
 
 
 class LanguageSelection:
-    """Select only for a verified, explicit originating user intent.
+    """Select for an attributed proposal query or verified caller intent.
 
     Graph processing establishes identities. Relation lookup and association
     supply separate evidence. A retained decision is authoritative on retry.
@@ -74,9 +74,12 @@ class LanguageSelection:
         self,
         publisher: LanguageDecisionPublisher,
         relations: DirectedRelationSelector,
+        *,
+        caller_intents: bool = True,
     ) -> None:
         self._publisher = publisher
         self._relations = relations
+        self._caller_intents = caller_intents
 
     def process(
         self,
@@ -107,8 +110,6 @@ class LanguageSelection:
         self, delivery: ConversationDelivery, associations: AssociationDelivery | None
     ) -> LanguageDecisionPublication | None:
         """Select after a raw user observation arrives behind its completed proposal."""
-        request = delivery.payload.get("request")
-        metadata = request.get("metadata") if isinstance(request, dict) else None
         if (
             delivery.kind != "experience"
             or delivery.source != "hermes"
@@ -116,8 +117,6 @@ class LanguageSelection:
             or delivery.experience_kind != ExperienceKind.OBSERVATION
             or delivery.event_id
             != user_observation_id(delivery.conversation_id, delivery.request_id)
-            or not isinstance(metadata, dict)
-            or "language_intent" not in metadata
         ):
             return None
 
@@ -144,6 +143,9 @@ class LanguageSelection:
             )
         ):
             logger.warning("Late observation's retained proposal disagrees")
+            return None
+
+        if not self.has_query(payload):
             return None
 
         retained = self._publisher.read_occurrence(
@@ -216,6 +218,15 @@ class LanguageSelection:
             ),
         )
 
+    def has_query(self, payload: dict[str, JsonValue]) -> bool:
+        """Skip decision preparation entirely for ordinary proposals."""
+        metadata = payload.get("metadata")
+        return payload.get("query") is not None or (
+            self._caller_intents
+            and isinstance(metadata, dict)
+            and "language_intent" in metadata
+        )
+
     def _select(
         self,
         delivery: _ProposalView,
@@ -235,8 +246,7 @@ class LanguageSelection:
             or delivery.generation is None
         ):
             return None
-        metadata = delivery.payload.get("metadata")
-        if not isinstance(metadata, dict) or "language_intent" not in metadata:
+        if not self.has_query(delivery.payload):
             return None
 
         event_id = user_observation_id(delivery.conversation_id, delivery.request_id)
@@ -278,24 +288,53 @@ class LanguageSelection:
         original_metadata = (
             request.get("metadata") if isinstance(request, dict) else None
         )
-        if (
-            not isinstance(original_metadata, dict)
-            or "language_intent" not in original_metadata
-        ):
-            logger.warning("Language intent is absent from the original user request")
-            return None
+        metadata = delivery.payload.get("metadata")
+        generated = delivery.payload.get("query")
         try:
-            intent = CommunicativeIntent.model_validate_json(
-                canonical_json(original_metadata["language_intent"])
-            )
-            proposed_intent = CommunicativeIntent.model_validate_json(
-                canonical_json(metadata["language_intent"])
-            )
+            if generated is not None:
+                # The proposal owns this interpretation. Only caller-authored
+                # intent must also be present on the original request.
+                if (
+                    delivery.event_id
+                    != user_proposal_id(delivery.conversation_id, delivery.request_id)
+                    or delivery.related_event_ids != (event_id,)
+                    or delivery.payload.get("proposed_edges")
+                    or (isinstance(metadata, dict) and "language_intent" in metadata)
+                    or (
+                        isinstance(original_metadata, dict)
+                        and "language_intent" in original_metadata
+                    )
+                ):
+                    return None
+                intent = CommunicativeIntent.model_validate_json(
+                    canonical_json({"query": generated})
+                )
+                if (
+                    isinstance(intent.query, RelationIntent)
+                    and "direction" not in intent.query.model_fields_set
+                ):
+                    return None
+            else:
+                if (
+                    not isinstance(original_metadata, dict)
+                    or "language_intent" not in original_metadata
+                    or not isinstance(metadata, dict)
+                ):
+                    logger.warning(
+                        "Language intent is absent from the original user request"
+                    )
+                    return None
+                intent = CommunicativeIntent.model_validate_json(
+                    canonical_json(original_metadata["language_intent"])
+                )
+                proposed_intent = CommunicativeIntent.model_validate_json(
+                    canonical_json(metadata["language_intent"])
+                )
+                if proposed_intent != intent:
+                    logger.warning("Language intent changed during proposal extraction")
+                    return None
         except ValueError:
             logger.warning("Language intent is invalid")
-            return None
-        if proposed_intent != intent:
-            logger.warning("Language intent changed during proposal extraction")
             return None
 
         life_id = annotation.life_id

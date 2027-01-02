@@ -9,7 +9,11 @@ from unittest.mock import MagicMock
 import json
 
 import pytest
-from logos_events.language import assistant_output_id, user_observation_id
+from logos_events.language import (
+    assistant_output_id,
+    user_observation_id,
+    user_proposal_id,
+)
 
 from sophia.api.models import HermesProposalRequest, ProposedEdge
 from sophia.cognition.experience import AdmissionReceipt, ExperienceKind
@@ -121,6 +125,77 @@ def test_state_uses_the_verified_origin_without_duplicate_conversation_metadata(
     graph.get_node.reset_mock()
     assert processor._reply_state(message["payload"]) == []
     graph.get_node.assert_not_called()
+
+
+def query_message():
+    message = proposal_message()
+    payload = message["payload"]
+    origin = payload["metadata"]["experience_delivery"]
+    cid, rid = message["conversation_id"], message["request_id"]
+    origin["event_id"] = message["event_id"] = payload["proposal_id"] = (
+        user_proposal_id(cid, rid)
+    )
+    origin["related_event_ids"] = message["related_event_ids"] = [
+        user_observation_id(cid, rid)
+    ]
+    payload["query"] = {
+        "kind": "relation_lookup",
+        "anchor_name": "Owl",
+        "relation": "FOLLOWS",
+        "direction": "incoming",
+    }
+    return message
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_typed_query_survives_redis_and_direct_delivery(shared):
+    message = query_message()
+    payload = message["payload"]
+    if shared:
+        payload["query"] = {"kind": "shared_mention", "cue_names": ["Owl"]}
+    queued = ConversationDelivery.from_message(json.loads(json.dumps(message)))
+    direct = ConversationDelivery.from_proposal(
+        HermesProposalRequest.model_validate(payload)
+    )
+    assert queued.payload["query"] == direct.payload["query"] == payload["query"]
+    assert "language_intent" not in queued.payload["metadata"]
+    original = proposal_message()
+    original["payload"]["query"] = None
+    assert "query" not in ConversationDelivery.from_message(original).payload
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "cypher",
+        "missing_direction",
+        "answer",
+        "two_sources",
+        "role",
+        "edge",
+        "wrong_origin",
+    ],
+)
+def test_proposal_query_rejected_before_admission(issue):
+    message = query_message()
+    payload = message["payload"]
+    origin = payload["metadata"]["experience_delivery"]
+    if issue == "cypher":
+        payload["query"] = "MATCH (n) RETURN n"
+    elif issue == "missing_direction":
+        del payload["query"]["direction"]
+    elif issue == "answer":
+        payload["query"]["answer"] = "Wren"
+    elif issue == "two_sources":
+        payload["metadata"]["language_intent"] = {"query": payload["query"]}
+    elif issue == "role":
+        origin["role"] = message["role"] = "assistant"
+    elif issue == "edge":
+        payload["proposed_edges"] = [{"source_name": "Owl", "target_name": "Wren"}]
+    elif issue == "wrong_origin":
+        origin["related_event_ids"] = message["related_event_ids"] = ["wrong"]
+    with pytest.raises(InvalidDelivery):
+        ConversationDelivery.from_message(message)
 
 
 def test_explicit_user_query_cannot_propose_assertion_edges():

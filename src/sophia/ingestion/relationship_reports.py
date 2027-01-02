@@ -23,7 +23,8 @@ def report_origin(proposal: dict, processing_id: str | None) -> str | None:
         return None
     conversation, request = delivery.get("conversation_id"), delivery.get("request_id")
     if (
-        "language_intent" in metadata
+        proposal.get("query") is not None
+        or "language_intent" in metadata
         or delivery.get("role") != "user"
         or delivery.get("kind") != "proposal"
         or not isinstance(conversation, str)

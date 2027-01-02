@@ -16,6 +16,7 @@ from logos_events.language import (
     assistant_output_id,
     user_generation,
     user_observation_id,
+    user_proposal_id,
 )
 from pydantic import (
     AwareDatetime,
@@ -265,7 +266,10 @@ class ConversationDelivery(BaseModel):
         try:
             payload = proposal.model_dump(mode="json", exclude_none=True)
             _validate_graph_payload(payload)
-            if "language_intent" in metadata and "experience_delivery" not in metadata:
+            if proposal.query is not None and "language_intent" in metadata:
+                raise InvalidDelivery("proposal has two query sources")
+            has_query = proposal.query is not None or "language_intent" in metadata
+            if has_query and "experience_delivery" not in metadata:
                 raise InvalidDelivery("explicit query proposal requires a typed origin")
             if "experience_delivery" in metadata:
                 origin = ProposalOrigin.model_validate(metadata["experience_delivery"])
@@ -283,7 +287,7 @@ class ConversationDelivery(BaseModel):
                     or origin.request_id != proposal.correlation_id
                 ):
                     raise InvalidDelivery("proposal identity disagrees with its origin")
-                if "language_intent" in metadata:
+                if has_query:
                     if proposal.source_service != "hermes" or origin.role != "user":
                         raise InvalidDelivery(
                             "explicit query proposal requires a Hermes user origin"
@@ -291,6 +295,20 @@ class ConversationDelivery(BaseModel):
                     if proposal.proposed_edges:
                         raise InvalidDelivery(
                             "explicit query proposal contains assertion edges"
+                        )
+                    if proposal.query is not None and (
+                        origin.event_id
+                        != user_proposal_id(origin.conversation_id, origin.request_id)
+                        or origin.related_event_ids
+                        != (
+                            user_observation_id(
+                                origin.conversation_id, origin.request_id
+                            ),
+                        )
+                        or not (proposal.raw_text or "").strip()
+                    ):
+                        raise InvalidDelivery(
+                            "query does not identify its originating observation"
                         )
                 return cls(
                     id=transport_id or f"direct-{proposal.proposal_id}",
@@ -632,7 +650,14 @@ class ConversationDeliveryCoordinator:
                 # supersedes the earlier generation without asserting absence of facts.
                 raw_origin = self._origin(delivery)
                 publication = None
-                if raw_origin and self._language_selection is not None:
+                # The normal observation-first path needs no extra journal read.
+                if (
+                    raw_origin
+                    and self._language_selection is not None
+                    and self._experiences.has_admitted(
+                        user_proposal_id(delivery.conversation_id, delivery.request_id)
+                    )
+                ):
                     try:
                         publication = self._language_selection.recover_observation(
                             delivery, self._associations
@@ -772,7 +797,11 @@ class ConversationDeliveryCoordinator:
             additional_context = self._associations.commit(plan, annotation)
             context.extend(additional_context)
         publication = None
-        if self._language_selection is not None and delivery.role == "user":
+        if (
+            self._language_selection is not None
+            and delivery.role == "user"
+            and self._language_selection.has_query(delivery.payload)
+        ):
             try:
                 publication = self._language_selection.process(
                     delivery,

@@ -68,6 +68,9 @@ class ExperienceCoordinator:
     def intake_busy(self, busy: bool) -> None:
         self._memory.intake_busy(busy)
 
+    def has_admitted(self, event_id: str) -> bool:
+        return self._memory.has_admitted(event_id)
+
     def admitted_receipt(self, experience: Experience) -> AdmissionReceipt:
         """Verify an exact admitted envelope without appending a second time."""
         receipt = self._memory.admitted_receipt(experience.event_id)
