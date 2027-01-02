@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
@@ -18,9 +19,10 @@ from logos_observability.cognition import (
 )
 from opentelemetry import metrics, trace
 from opentelemetry.trace import StatusCode
+from redis.exceptions import RedisError
 
 from sophia.operational_inspection import OperationalInspectionRecorder
-from sophia.feedback.proposal_queue import Claim, ProposalQueue
+from sophia.feedback.proposal_queue import Claim, ProposalQueue, SpeechQueue
 from sophia.ingestion.graph_startup import GraphNotReady
 from sophia.ingestion.delivery_errors import InvalidDelivery
 
@@ -28,6 +30,7 @@ if TYPE_CHECKING:
     from sophia.ingestion.conversation_delivery import (
         ConversationDeliveryCoordinator,
         DeliveryOutcome,
+        PreparedDelivery,
     )
 
 logger = logging.getLogger(__name__)
@@ -65,6 +68,7 @@ class ProposalWorker:
         *,
         inspection: OperationalInspectionRecorder | None = None,
         graph_queue: ProposalQueue | None = None,
+        preparation_pool: ThreadPoolExecutor | None = None,
     ) -> None:
         if error_backoff <= 0:
             raise ValueError("error backoff must be positive")
@@ -79,6 +83,10 @@ class ProposalWorker:
         self._active_event_id: str | None = None
         self._inspection = inspection
         self._graph_queue = graph_queue
+        if preparation_pool is not None and graph_queue is None:
+            raise ValueError("only the ordered intake worker prepares deliveries")
+        self._preparation_pool = preparation_pool
+        self._ahead: dict[bytes | str, Future[PreparedDelivery]] = {}
         self._observation: _DeliveryObservation | None = None
 
     def _observe_claim(self, claim: Claim) -> None:
@@ -285,7 +293,7 @@ class ProposalWorker:
             await self._consume()
             return
 
-        # Separate retry clocks and inspection state. Both consumers must drain
+        # Separate retry clocks and inspection state. All consumers must drain
         # in-flight calls before the lifespan releases the single memory owner.
         graph = ProposalWorker(
             self._graph_queue,
@@ -294,12 +302,27 @@ class ProposalWorker:
             self._error_backoff,
             inspection=self._inspection,
         )
+        consumers = [graph]
+        if self._preparation_pool is not None:
+            consumers.extend(
+                ProposalWorker(
+                    SpeechQueue(self.queue, lane),
+                    self.coordinator,
+                    self.context_ttl,
+                    self._error_backoff,
+                    inspection=self._inspection,
+                )
+                for lane in range(SpeechQueue.PARTITIONS)
+            )
         async with asyncio.TaskGroup() as workers:
-            workers.create_task(graph._consume())
+            for consumer in consumers:
+                workers.create_task(consumer._consume())
             try:
                 await self._consume()
             finally:
-                graph.stop()
+                for consumer in consumers:
+                    consumer.stop()
+                self._clear_prepared()
 
     async def _consume(self) -> None:
         if self._stopping.is_set():
@@ -375,6 +398,9 @@ class ProposalWorker:
             self._recovered = True
         claim = self.queue.claim(timeout=1)
         if claim is None:
+            if self._preparation_pool is not None:
+                self._clear_prepared()
+                self.coordinator.intake_busy(False)
             return
         self._observe_claim(claim)
         if claim.message is None:
@@ -398,31 +424,81 @@ class ProposalWorker:
                 if isinstance(value, str):
                     span.set_attribute(f"logos.{field}", value[:128])
             try:
-                self._process_delivery(claim)
+                if isinstance(self.queue, SpeechQueue):
+                    self._process_speech(claim)
+                else:
+                    self._process_delivery(claim)
             except Exception as error:
                 span.set_status(StatusCode.ERROR, type(error).__name__)
                 raise
             finally:
                 _delivery_duration.record((monotonic() - started) * 1000)
 
+    def _clear_prepared(self) -> None:
+        for future in self._ahead.values():
+            future.cancel()
+        self._ahead.clear()
+
+    def _prepare(self, claim: Claim) -> PreparedDelivery:
+        """Only a byte-for-byte match with the authoritative claim is usable."""
+        pool = self._preparation_pool
+        assert pool is not None and claim.message is not None
+        current = self._ahead.pop(claim.raw, None)
+        if current is None:
+            current = pool.submit(self.coordinator.prepare_message, claim.message)
+        # Keep at most two pending items. Neither bad input nor a failed
+        # speculative encode can reject an envelope before its actual claim.
+        try:
+            following = self.queue.peek(2)
+        except (RedisError, OSError):
+            # A failed hint must never prevent processing the actual claim.
+            following = []
+        keep = {candidate.raw for candidate in following}
+        for key in list(self._ahead):
+            if key not in keep:
+                self._ahead.pop(key).cancel()
+        for candidate in following:
+            if candidate.message is not None and candidate.raw not in self._ahead:
+                self._ahead[candidate.raw] = pool.submit(
+                    self.coordinator.prepare_message, candidate.message
+                )
+        return current.result()
+
+    def _reject_invalid(self, claim: Claim, error: InvalidDelivery) -> None:
+        self.coordinator.ensure_ready()
+        if not self._reject_claim(claim, str(error)):
+            raise RuntimeError(
+                "invalid delivery claim could not be rejected"
+            ) from error
+        logger.warning("Rejected invalid conversation delivery: %s", error)
+        trace.get_current_span().set_status(StatusCode.ERROR, "InvalidDelivery")
+
+    def _process_speech(self, claim: Claim) -> None:
+        assert claim.message is not None
+        claimed_at = datetime.now(UTC)
+        try:
+            outcome = self.coordinator.finish_speech(claim.message)
+        except InvalidDelivery as error:
+            self._reject_invalid(claim, error)
+            return
+        self._finish(claim, outcome, claimed_at)
+
     def _process_delivery(self, claim: Claim) -> None:
         assert claim.message is not None
         claimed_at = datetime.now(UTC)
         try:
-            if self._graph_queue is None:
+            if self._preparation_pool is not None:
+                prepared = self._prepare(claim)
+                self.coordinator.intake_busy(True)
+                outcome = self.coordinator.admit_prepared(prepared)
+            elif self._graph_queue is None:
                 outcome = self.coordinator.process_message(claim.message)
             else:
                 outcome = self.coordinator.process_message(
                     claim.message, defer_graph=True
                 )
         except InvalidDelivery as error:
-            self.coordinator.ensure_ready()
-            if not self._reject_claim(claim, str(error)):
-                raise RuntimeError(
-                    "invalid delivery claim could not be rejected"
-                ) from error
-            logger.warning("Rejected invalid conversation delivery: %s", error)
-            trace.get_current_span().set_status(StatusCode.ERROR, "InvalidDelivery")
+            self._reject_invalid(claim, error)
             return
 
         if self._graph_queue is not None and outcome.delivery.kind == "proposal":
@@ -434,13 +510,28 @@ class ProposalWorker:
             trace.get_current_span().set_attribute("delivery.graph_deferred", True)
             return
 
+        if self._preparation_pool is not None and outcome.speech_pending:
+            if (
+                outcome.language_decision is not None
+                or outcome.followup_communication is not None
+            ):
+                self._observe_processed(outcome)
+            self.coordinator.ensure_ready()
+            if not self.queue.handoff_speech(claim, outcome.delivery.conversation_id):
+                raise RuntimeError("admitted speech no longer owns its intake claim")
+            return
+        self._finish(claim, outcome, claimed_at)
+
+    def _finish(
+        self, claim: Claim, outcome: DeliveryOutcome, claimed_at: datetime
+    ) -> None:
         self._observe_processed(outcome)
         trace.get_current_span().set_attribute(
             "delivery.age_at_claim_ms",
             (claimed_at - outcome.delivery.created_at).total_seconds() * 1000,
         )
-        self.coordinator.ensure_ready()
         if outcome.context is not None or outcome.recollection is not None:
+            self.coordinator.ensure_ready()
             with tracer.start_as_current_span(
                 "sophia.delivery.publish_context",
                 record_exception=False,

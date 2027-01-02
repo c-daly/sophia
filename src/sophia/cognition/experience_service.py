@@ -19,6 +19,7 @@ from sophia.cognition.experience import (
     CODEC_VERSION,
     AdmissionReceipt,
     DecodedExperience,
+    EncodedExperience,
     Experience,
     ExperienceDecoder,
     ExperienceEncoder,
@@ -64,6 +65,19 @@ class ExperienceCoordinator:
     def ensure_ready(self) -> None:
         self._memory.ensure_ready()
 
+    def intake_busy(self, busy: bool) -> None:
+        self._memory.intake_busy(busy)
+
+    def admitted_receipt(self, experience: Experience) -> AdmissionReceipt:
+        """Verify an exact admitted envelope without appending a second time."""
+        receipt = self._memory.admitted_receipt(experience.event_id)
+        self.verify_admission(experience, receipt)
+        return receipt
+
+    def prepare(self, experience: Experience) -> EncodedExperience:
+        """Prepare immutable rows without touching the owner, clock or journal."""
+        return self._encoder.encode(experience)
+
     def run_owned_transaction(
         self, operation: Callable[[ManagedTransaction], _T]
     ) -> _T:
@@ -72,6 +86,10 @@ class ExperienceCoordinator:
     def admit(
         self, experience: Experience, cues: torch.Tensor | None = None
     ) -> AdmissionReceipt:
+        return self.admit_prepared(self._encoder.encode(experience, cues))
+
+    def admit_prepared(self, encoded: EncodedExperience) -> AdmissionReceipt:
+        experience = encoded.experience
         with tracer.start_as_current_span(
             "sophia.memory.admit",
             record_exception=False,
@@ -80,7 +98,7 @@ class ExperienceCoordinator:
             span.set_attribute("logos.event_id", experience.event_id)
             span.set_attribute("logos.request_id", experience.request_id[:128])
             try:
-                return self._memory.admit(self._encoder.encode(experience, cues))
+                return self._memory.admit(encoded)
             except Exception as error:
                 span.set_status(StatusCode.ERROR, type(error).__name__)
                 raise

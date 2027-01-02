@@ -111,6 +111,7 @@ class ContinuingMemory:
         self._life_id = life_id
         self._writer_id = str(uuid4())
         self._checkpoint_interval = checkpoint_interval
+        self._intake_busy = False
         self._inspection = inspection
         self._lock = RLock()
         self._heartbeat_stop = Event()
@@ -443,6 +444,28 @@ class ContinuingMemory:
         with self._lock:
             self._ensure_ready()
 
+    def intake_busy(self, busy: bool) -> None:
+        """Coalesce periodic checkpoints through a burst, with a hard replay bound."""
+        with self._lock:
+            self._intake_busy = busy
+            if (
+                not busy
+                and self._sequence - self._checkpoint_sequence
+                >= self._checkpoint_interval
+            ):
+                self._ensure_ready()
+                self._checkpoint()
+
+    def admitted_receipt(self, event_id: str) -> AdmissionReceipt:
+        """Resolve a deferred job against this owner's completed journal prefix."""
+        with self._lock:
+            if not self.available:
+                raise OwnershipError("active memory unavailable for deferred work")
+            receipt = self._by_event.get(event_id)
+            if receipt is None:
+                raise JournalConflictError("deferred event has no admission receipt")
+            return receipt
+
     def run_owned_transaction(
         self, operation: Callable[[ManagedTransaction], _T]
     ) -> _T:
@@ -555,7 +578,11 @@ class ContinuingMemory:
             self._by_event[receipt.event_id] = receipt
             self._sequence = entry.sequence
             self._dirty = False
-            if self._sequence - self._checkpoint_sequence >= self._checkpoint_interval:
+            # Redis intake reports idle after its first empty blocking claim.
+            # Sustained traffic must still checkpoint. Never relax the store's
+            # requirement that a checkpoint covers the exact completed tip.
+            interval = self._checkpoint_interval * (2 if self._intake_busy else 1)
+            if self._sequence - self._checkpoint_sequence >= interval:
                 self._checkpoint()
             return receipt
 
@@ -641,16 +668,21 @@ class ContinuingMemory:
         strengths = scores.index_select(1, positions).mean(dim=0)
         order = positions[strengths.argsort(descending=True, stable=True)].tolist()
 
+        # Hash the detached prefix before taking the final ownership fence.
+        # No live state is touched during this potentially lengthy scan.
+        matches = [
+            (index, content_digest(view.whole_at(2 * index + 1))) for index in order
+        ]
         with self._lock:
             self._ensure_ready()
+            if self._receipts.get(receipt.whole_digest) != receipt:
+                raise ValueError("association cutoff changed during scoring")
             earlier = []
-            for index in order:
-                previous = view.whole_at(2 * index + 1)
-                prior = self._receipts[content_digest(previous)]
+            for index, digest in matches:
+                prior = self._receipts[digest]
                 if prior.sequence != index + 1:
                     raise ValueError("association disagrees with the retained sequence")
                 earlier.append(prior)
-            self._renew_lease()
             return tuple(earlier)
 
     def recall(

@@ -31,6 +31,7 @@ from pydantic_core import PydanticSerializationError
 from sophia.api.models import HermesProposalRequest
 from sophia.cognition.experience import (
     AdmissionReceipt,
+    EncodedExperience,
     Experience,
     ExperienceKind,
     canonical_json,
@@ -365,6 +366,14 @@ def _proposal_material(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 @dataclass(frozen=True)
+class PreparedDelivery:
+    """Ephemeral CPU work. No sequence or clock tick exists yet."""
+
+    delivery: ConversationDelivery
+    encoded: EncodedExperience
+
+
+@dataclass(frozen=True)
 class DeliveryOutcome:
     delivery: ConversationDelivery
     receipt: AdmissionReceipt
@@ -375,6 +384,7 @@ class DeliveryOutcome:
     # Keep the original candidates for inspection even when nothing is quotable.
     associations: tuple[AdmissionReceipt, ...] = ()
     recollection: dict[str, Any] | None = None
+    speech_pending: bool = False
 
 
 class ConversationDeliveryCoordinator:
@@ -407,8 +417,15 @@ class ConversationDeliveryCoordinator:
     def ensure_ready(self) -> None:
         self._experiences.ensure_ready()
 
-    def _admit(self, experience: Experience) -> AdmissionReceipt:
+    def intake_busy(self, busy: bool) -> None:
+        self._experiences.intake_busy(busy)
+
+    def _admit(
+        self, experience: Experience, prepared: EncodedExperience | None = None
+    ) -> AdmissionReceipt:
         try:
+            if prepared is not None:
+                return self._experiences.admit_prepared(prepared)
             return self._experiences.admit(experience)
         except JournalConflictError as error:
             raise ConflictingDelivery(
@@ -512,51 +529,108 @@ class ConversationDeliveryCoordinator:
     def process_proposal(self, proposal: HermesProposalRequest) -> DeliveryOutcome:
         return self._process(ConversationDelivery.from_proposal(proposal))
 
+    def _experience(
+        self, delivery: ConversationDelivery, material: dict[str, JsonValue]
+    ) -> Experience:
+        return Experience(
+            life_id=self._experiences.life_id,
+            event_id=delivery.event_id,
+            conversation_id=delivery.conversation_id,
+            request_id=delivery.request_id,
+            kind=delivery.experience_kind,
+            source=delivery.source,
+            role=delivery.role,
+            occurred_at=delivery.occurred_at,
+            produced_at=delivery.produced_at,
+            related_event_ids=delivery.related_event_ids,
+            content_json=canonical_json(
+                {"payload": material, "generation": delivery.generation}
+            ),
+        )
+
+    @staticmethod
+    def _origin(delivery: ConversationDelivery) -> bool:
+        return (
+            delivery.source == "hermes"
+            and delivery.role == "user"
+            and delivery.experience_kind == ExperienceKind.OBSERVATION
+            and delivery.event_id
+            == user_observation_id(delivery.conversation_id, delivery.request_id)
+        )
+
+    def prepare_message(self, message: dict[str, Any]) -> PreparedDelivery:
+        delivery = ConversationDelivery.from_message(message)
+        material = (
+            _proposal_material(delivery.payload)
+            if delivery.kind == "proposal"
+            else delivery.payload
+        )
+        experience = self._experience(delivery, material)
+        return PreparedDelivery(delivery, self._experiences.prepare(experience))
+
+    def admit_prepared(self, prepared: PreparedDelivery) -> DeliveryOutcome:
+        """Only the FIFO intake worker may commit prepared work."""
+        return self._process(
+            prepared.delivery, defer_graph=True, prepared=prepared.encoded
+        )
+
+    def finish_speech(self, message: dict[str, Any]) -> DeliveryOutcome:
+        """Resume an admitted utterance at its original cutoff, even after a restart."""
+        delivery = ConversationDelivery.from_message(message)
+        experience = self._experience(delivery, delivery.payload)
+        if delivery.kind != "experience" or experience.utterance() is None:
+            raise InvalidDelivery("expected an admitted speech event")
+        receipt = self._experiences.admitted_receipt(experience)
+        associations = self._experiences.associate(
+            receipt, conversation_id=delivery.conversation_id
+        )
+        raw_origin = self._origin(delivery)
+        return DeliveryOutcome(
+            delivery,
+            receipt,
+            context=[] if not raw_origin and delivery.generation is not None else None,
+            associations=associations,
+            recollection=(
+                self._recollection(experience, receipt, associations)
+                if raw_origin
+                else None
+            ),
+        )
+
     def _process(
-        self, delivery: ConversationDelivery, *, defer_graph: bool = False
+        self,
+        delivery: ConversationDelivery,
+        *,
+        defer_graph: bool = False,
+        prepared: EncodedExperience | None = None,
     ) -> DeliveryOutcome:
+        material = (
+            _proposal_material(delivery.payload)
+            if delivery.kind == "proposal" and prepared is None
+            else delivery.payload
+        )
+        experience = (
+            prepared.experience
+            if prepared is not None
+            else self._experience(delivery, material)
+        )
         with self._lock:
-            material = (
-                _proposal_material(delivery.payload)
-                if delivery.kind == "proposal"
-                else delivery.payload
-            )
-            experience = Experience(
-                life_id=self._experiences.life_id,
-                event_id=delivery.event_id,
-                conversation_id=delivery.conversation_id,
-                request_id=delivery.request_id,
-                kind=delivery.experience_kind,
-                source=delivery.source,
-                role=delivery.role,
-                occurred_at=delivery.occurred_at,
-                produced_at=delivery.produced_at,
-                related_event_ids=delivery.related_event_ids,
-                content_json=canonical_json(
-                    {"payload": material, "generation": delivery.generation}
-                ),
-            )
-            receipt = self._admit(experience)
+            receipt = self._admit(experience, prepared)
             if delivery.kind == "experience":
                 is_speech = experience.utterance() is not None
+                # Only detached, prefix-bound recall can run later. Decisions
+                # and follow-ups remain serialized with the originating turn.
+                deferred = is_speech and prepared is not None
                 associations = (
                     self._experiences.associate(
                         receipt, conversation_id=delivery.conversation_id
                     )
-                    if is_speech
+                    if is_speech and not deferred
                     else ()
                 )
                 # A failed extraction has no new graph result; its known outcome
                 # supersedes the earlier generation without asserting absence of facts.
-                raw_origin = (
-                    delivery.source == "hermes"
-                    and delivery.role == "user"
-                    and delivery.experience_kind == ExperienceKind.OBSERVATION
-                    and delivery.event_id
-                    == user_observation_id(
-                        delivery.conversation_id, delivery.request_id
-                    )
-                )
+                raw_origin = self._origin(delivery)
                 publication = None
                 if raw_origin and self._language_selection is not None:
                     try:
@@ -592,7 +666,9 @@ class ConversationDeliveryCoordinator:
                     # never publish the older proposal's contextual generation.
                     context=(
                         []
-                        if not raw_origin and delivery.generation is not None
+                        if not deferred
+                        and not raw_origin
+                        and delivery.generation is not None
                         else None
                     ),
                     language_decision=publication,
@@ -600,9 +676,10 @@ class ConversationDeliveryCoordinator:
                     associations=associations,
                     recollection=(
                         self._recollection(experience, receipt, associations)
-                        if raw_origin and is_speech
+                        if raw_origin and is_speech and not deferred
                         else None
                     ),
+                    speech_pending=deferred,
                 )
             if defer_graph:
                 return DeliveryOutcome(delivery, receipt)

@@ -898,6 +898,11 @@ async def _service_lifespan(
             _proposal_worker = ProposalWorker(
                 queue=proposal_queue,
                 graph_queue=GraphProposalQueue(proposal_queue),
+                preparation_pool=resources.enter_context(
+                    ThreadPoolExecutor(
+                        max_workers=2, thread_name_prefix="sophia-prepare"
+                    )
+                ),
                 coordinator=app.state.delivery_coordinator,
                 inspection=operational_recorder,
             )
