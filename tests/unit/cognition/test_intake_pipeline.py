@@ -213,3 +213,44 @@ def test_checkpoint_on_first_idle_or_at_twice_the_interval(pipeline):
         worker._process_claim()
     worker._process_claim()
     assert journal.snapshot.sequence == memory.sequence == 9
+
+
+def test_only_fenced_transactions_replace_standalone_renewals(pipeline, monkeypatch):
+    worker, memory, journal = pipeline
+    renew = MagicMock(wraps=journal.renew)
+    monkeypatch.setattr(journal, "renew", renew)
+    prepared = worker.coordinator.prepare_message(speech(1, "Bronze ledger"))
+    receipt = worker.coordinator.admit_prepared(prepared).receipt
+    # The double checks ownership once in append and once in complete.
+    assert renew.call_count == 2
+    renew.reset_mock()
+    assert memory.run_owned_transaction(lambda tx: tx) is journal
+    assert renew.call_count == 1
+    renew.reset_mock()
+    assert worker.coordinator.admit_prepared(prepared).receipt == receipt
+    # A replay still renews explicitly before consulting the old admission.
+    assert renew.call_count == 2
+
+
+@pytest.mark.parametrize("write", ["append", "callback"])
+def test_loss_inside_a_fenced_transaction_blocks_effects_and_reads(
+    pipeline, monkeypatch, write
+):
+    worker, memory, journal = pipeline
+    callback = MagicMock()
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "renew", MagicMock(side_effect=OwnershipError))
+        with pytest.raises(OwnershipError):
+            if write == "append":
+                worker._process_delivery(envelope(speech(1, "Bronze ledger")))
+            else:
+                memory.run_owned_transaction(callback)
+        callback.assert_not_called()
+        worker.queue.handoff_speech.assert_not_called()
+        assert not journal.entries
+        with pytest.raises(OwnershipError):
+            _ = memory.sequence
+        with pytest.raises(OwnershipError):
+            memory.check_readable()
+    memory.ensure_ready()
+    assert memory.check_readable() == 0

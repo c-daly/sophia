@@ -764,6 +764,9 @@ def test_one_writer_and_database_clock_fencing(isolated_life):
             sleep(0.1)
     for operation in (
         lambda: short_lease.append(life, "old", "late", b"data"),
+        lambda: short_lease.run_owned(
+            life, "old", lambda tx: pytest.fail("stale transaction ran")
+        ),
         lambda: short_lease.load(life, "old"),
         lambda: short_lease.renew(life, "old"),
         lambda: short_lease.complete(life, "old", 1, b"receipt"),

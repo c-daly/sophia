@@ -115,7 +115,11 @@ class StoreState:
 
 
 class ExperienceStore(Protocol):
-    """One durable journal per life, with a unique writer identity per owner."""
+    """One durable journal per life, with a unique writer identity per owner.
+
+    Every write and run_owned callback must check the live writer and fence
+    under the store lock and renew the lease within the same transaction.
+    """
 
     lease_seconds: int
 

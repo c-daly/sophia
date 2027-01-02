@@ -470,8 +470,16 @@ class ContinuingMemory:
         self, operation: Callable[[ManagedTransaction], _T]
     ) -> _T:
         """Authorize a related Neo4j transaction with the continuing life's fence."""
-        self.ensure_ready()
-        return self._store.run_owned(self._life_id, self._writer_id, operation)
+        with self._lock:
+            # Recover first if necessary. The transaction itself fences its
+            # callback and renews the writer while holding the database lock.
+            if not self.available:
+                self._ensure_ready()
+        try:
+            return self._store.run_owned(self._life_id, self._writer_id, operation)
+        except OwnershipError:
+            self._lease_healthy = False
+            raise
 
     def admit_goal(self, wanted: Experience, need: torch.Tensor) -> AdmissionReceipt:
         """Form the goal on this life's clock, under the same fence as admission."""
@@ -502,12 +510,19 @@ class ContinuingMemory:
     @contextmanager
     def _admission(self, experience: Experience) -> Iterator[None]:
         with self._lock:
-            self._ensure_ready()
+            # A new event reaches the store's fenced append before changing
+            # live memory. Replays can return without a write. Keep their
+            # explicit check, and always recover unhealthy or dirty owners.
+            if not self.available or experience.event_id in self._by_event:
+                self._ensure_ready()
             # Recovery runs before this scope. Even if a failed write leaves
             # the owner dirty, it cannot leave a readable prefix behind.
             self._admitting = experience
             try:
                 yield
+            except OwnershipError:
+                self._lease_healthy = False
+                raise
             finally:
                 self._admitting = None
 
