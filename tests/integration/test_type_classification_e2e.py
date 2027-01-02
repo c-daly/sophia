@@ -104,23 +104,39 @@ def test_learned_type_is_searchable_and_missing_name_is_repaired(
     assert post.call_args.kwargs["json"] == {"text": "mathematics"}
     assert list(sync.get_embedding("Entity", key)["embedding"]) == vector(2)
 
-    # Changing the mention or its realm hint cannot move the existing type.
-    result = ProposalProcessor(hcg, sync).process(
-        {
-            "proposal_id": str(uuid4()),
-            "proposed_nodes": [
-                {
-                    "name": "maths",
-                    "type": "entity",
-                    "embedding": vector(2),
-                    "model": MODEL,
-                }
-            ],
-        }
-    )
-    created.extend(result["stored_node_ids"])
+    def mention(name):
+        result = ProposalProcessor(hcg, sync).process(
+            {
+                "proposal_id": str(uuid4()),
+                "proposed_nodes": [
+                    {
+                        "name": name,
+                        "type": "entity",
+                        "embedding": vector(2),
+                        "model": MODEL,
+                    }
+                ],
+            }
+        )
+        created.extend(result["stored_node_ids"])
+        return result
+
+    # Changing the realm hint cannot move the repaired type.
+    result = mention("mathematics")
     assert not result["stored_node_ids"]
     assert [item["node_uuid"] for item in result["relevant_context"]] == [key]
+    assert hcg.get_unique_is_a_edges(list(expected)) == edges
+
+    # Identical embedding, different name. Keep both identities and recover
+    # each one independently on subsequent mentions.
+    (alias,) = mention("maths")["stored_node_ids"]
+    assert alias != key
+    assert hcg.get_node(alias)["name"] == "maths"
+    assert list(sync.get_embedding("Entity", alias)["embedding"]) == vector(2)
+    for name, identity in (("maths", alias), ("mathematics", key)):
+        again = mention(name)
+        assert not again["stored_node_ids"]
+        assert [item["node_uuid"] for item in again["relevant_context"]] == [identity]
     assert hcg.get_unique_is_a_edges(list(expected)) == edges
 
     # An older graph can already contain a separate content node with
