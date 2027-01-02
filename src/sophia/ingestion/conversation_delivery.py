@@ -58,6 +58,7 @@ if TYPE_CHECKING:
         FollowupSelectionResult,
     )
     from sophia.cognition.language_decisions import LanguageDecisionPublication
+    from sophia.ingestion.association_store import StoredAssociationPlan
     from sophia.ingestion.language_selection import LanguageSelection
 
 logger = logging.getLogger(__name__)
@@ -612,16 +613,6 @@ class ConversationDeliveryCoordinator:
             self._record_graph_failure(delivery, error)
             raise
 
-        with self._lock:
-            return self._commit_graph(delivery, receipt, material, result)
-
-    def _commit_graph(
-        self,
-        delivery: ConversationDelivery,
-        receipt: AdmissionReceipt,
-        material: dict[str, JsonValue],
-        result: dict[str, Any],
-    ) -> DeliveryOutcome:
         timestamp = _source_time(result["processing_completed_at"])
         annotation_id = graph_annotation_event_id(delivery.event_id)
         annotation = Experience(
@@ -643,11 +634,26 @@ class ConversationDeliveryCoordinator:
                 }
             ),
         )
+        # The graph lock serializes plans. Preparation already limits eligible
+        # evidence to the proposal's original receipt sequence, so later speech
+        # can enter while bindings and the durable plan are being resolved.
         plan = (
             self._associations.prepare(receipt, annotation, material, result)
             if self._associations is not None
             else None
         )
+        # Keep annotation, bound material and language decisions together.
+        with self._lock:
+            return self._commit_graph(delivery, receipt, annotation, plan, result)
+
+    def _commit_graph(
+        self,
+        delivery: ConversationDelivery,
+        receipt: AdmissionReceipt,
+        annotation: Experience,
+        plan: StoredAssociationPlan | None,
+        result: dict[str, Any],
+    ) -> DeliveryOutcome:
         annotation_receipt = self._admit(annotation)
         context = list(result.get("relevant_context", []))
         additional_context: list[dict[str, Any]] = []
@@ -672,7 +678,7 @@ class ConversationDeliveryCoordinator:
                 # The graph and associative processing have already committed.
                 # Retain the failure as an actual occurrence and complete the
                 # existing delivery instead of indefinitely retrying an invalid act.
-                self._record_language_failure(delivery, error, annotation_id)
+                self._record_language_failure(delivery, error, annotation.event_id)
         followup = None
         if publication is not None and self._followup_selector is not None:
             # The decision is already committed, even if its Redis projection
