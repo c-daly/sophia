@@ -88,34 +88,34 @@ colorama = {version = "*", markers = "platform_system == \"Windows\""}
 
 [[package]]
 name = "cliste-codecs"
-version = "0.3.1"
+version = "0.3.2"
 description = ""
 optional = false
 python-versions = ">=3.12,<3.13"
 groups = ["main"]
 files = [
-    {file = "cliste_codecs-0.3.1-py3-none-any.whl", hash = "sha256:e6b689a44134844ca4f78fde5da80611153ba7b23ee6927c915342fac1fc9fb7"},
+    {file = "cliste_codecs-0.3.2-py3-none-any.whl", hash = "sha256:b34155c61d9e40b5d72c85020321b10dd270692a4beb2f2226dbbe48cf0ea1d0"},
 ]
 
 [package.dependencies]
-cliste-core = "0.3.1"
+cliste-core = "0.3.2"
 
 [package.extras]
 video = ["av (>=15.1,<16)"]
 
 [package.source]
 type = "url"
-url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_codecs-0.3.1-py3-none-any.whl"
+url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.02/cliste_codecs-0.3.2-py3-none-any.whl"
 
 [[package]]
 name = "cliste-core"
-version = "0.3.1"
+version = "0.3.2"
 description = ""
 optional = false
 python-versions = ">=3.12,<3.13"
 groups = ["main"]
 files = [
-    {file = "cliste_core-0.3.1-py3-none-any.whl", hash = "sha256:fe3446124523d0dc878fe75f468f23193536e93c06bc9da4063570e0d0073de6"},
+    {file = "cliste_core-0.3.2-py3-none-any.whl", hash = "sha256:31506a246bcb771efc8d24e9ce85256474b8ef6b10b3306520776478332b0412"},
 ]
 
 [package.dependencies]
@@ -124,7 +124,7 @@ torch = ">=2.7.1,<2.9"
 
 [package.source]
 type = "url"
-url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_core-0.3.1-py3-none-any.whl"
+url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.02/cliste_core-0.3.2-py3-none-any.whl"
 
 [[package]]
 name = "colorama"
@@ -595,7 +595,7 @@ i18n = ["Babel (>=2.7)"]
 
 [[package]]
 name = "logos-foundry"
-version = "0.7.7"
+version = "0.7.8"
 description = "LOGOS Foundry - Canonical source of truth for Project LOGOS specifications, ontology, and infrastructure"
 optional = false
 python-versions = "^3.12"
@@ -619,8 +619,8 @@ uvicorn = {version = "^0.32.0", extras = ["standard"]}
 [package.source]
 type = "git"
 url = "https://github.com/c-daly/logos.git"
-reference = "v0.7.7"
-resolved_reference = "da8e181ed113efe8f1e2bb893eee9608dd278a69"
+reference = "v0.7.08"
+resolved_reference = "85812f6d609f8517dfd050a41c9a317d413a01d2"
 
 [[package]]
 name = "markupsafe"
@@ -2000,11 +2000,11 @@ files = []
 develop = false
 
 [package.dependencies]
-cliste_codecs = {url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_codecs-0.3.1-py3-none-any.whl"}
-cliste_core = {url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_core-0.3.1-py3-none-any.whl"}
+cliste_codecs = {url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.02/cliste_codecs-0.3.2-py3-none-any.whl"}
+cliste_core = {url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.02/cliste_core-0.3.2-py3-none-any.whl"}
 fastapi = ">=0.100.0"
 httpx = ">=0.24.0"
-logos-foundry = {git = "https://github.com/c-daly/logos.git", rev = "v0.7.7"}
+logos-foundry = {git = "https://github.com/c-daly/logos.git", rev = "v0.7.08"}
 neo4j = ">=5.0.0"
 networkx = ">=3.0"
 numpy = ">=1.26.4,<3"

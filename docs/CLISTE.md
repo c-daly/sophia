@@ -95,12 +95,12 @@ the connectors are deliberately preserved.
 ## Action critic
 
 The planner imports `cliste.core.credit` from the released core wheel. The
-GitHub tag is `v0.3.01`. Python normalizes this version to `0.3.1`, which
+GitHub tag is `v0.3.02`. Python normalizes this version to `0.3.2`, which
 appears in both filenames and package metadata. The codec wheel requires
 exactly that core version. Check both packages from the locked installation.
 
 ```bash
-poetry run python -c 'from importlib.metadata import version; from cliste.core.credit import Critic; assert version("cliste-core") == version("cliste-codecs") == "0.3.1"'
+poetry run python -c 'from importlib.metadata import version; from cliste.core.credit import Critic; assert version("cliste-core") == version("cliste-codecs") == "0.3.2"'
 ```
 
 ## Manual contextual reliability report
@@ -186,10 +186,10 @@ separate Poetry environment from `deployment/ml`. Pull request builds qualify
 the ordinary container. The ML container qualification is available through
 manual workflow dispatch.
 
-The normal installation downloads the public [Cliste core and codecs 0.3.1 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.3.01)
-and resolves [Foundry v0.7.7](https://github.com/c-daly/logos/releases/tag/v0.7.7)
+The normal installation downloads the public [Cliste core and codecs 0.3.2 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.3.02)
+and resolves [Foundry v0.7.08](https://github.com/c-daly/logos/releases/tag/v0.7.08)
 from its Git release tag. Poetry's lock records both wheel checksums and the
-resolved Foundry source commit (`da8e181ed`). The Docker base pins the
+resolved Foundry source commit (`85812f6d6`). The Docker base pins the
 corresponding image digest. The shared CI and publishing workflows have their
 own Foundry pin at `5ec785a47` (v0.7.5).
 An optional historical checkpoint can be supplied through
@@ -265,7 +265,7 @@ Each row still needs its own end symbol and valid UTF-8, and the reconstructed
 event must match the source digest. The stored representation is unchanged.
 
 Older receipts and other devices use the public row decoder. Both paths use
-the byte alphabet, seed and position keys of the locked Cliste codecs 0.3.1
+the byte alphabet, seed and position keys of the locked Cliste codecs 0.3.2
 representation. Review those parameters and the row capacity when changing
 the wheel. Journal recovery and validation of imported or replaced
 records retain the strict reader. Restoring after a failed write can still
