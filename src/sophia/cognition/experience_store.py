@@ -411,11 +411,17 @@ def _chunk_stream(
         for start in range(0, max(count, 1), _CHUNK_BATCH):
             yield from run(lambda tx: page(tx, start))
 
+    yield from _verify_chunk_rows(rows(), kind, size, digest, count)
+
+
+def _verify_chunk_rows(
+    rows: Iterator[Mapping[str, Any]], kind: str, size: int, digest: str, count: int
+) -> Iterator[bytes | bytearray]:
     # Hash once per successful page, outside any retryable page transaction.
     checksum = hashlib.sha256()
     length = 0
     observed = 0
-    for chunk in rows():
+    for chunk in rows:
         data = chunk["data"]
         if (
             type(chunk["position"]) is not int
@@ -913,6 +919,64 @@ class Neo4jExperienceStore:
         with self._driver.session(database=self._database) as session:
             return session.execute_read(read)
 
+    def _conversation_records(
+        self,
+        tx: ManagedTransaction,
+        life_id: str,
+        records: list[dict[str, Any]],
+        admitted: int,
+        completed: int,
+    ) -> Iterator[JournalReadRecord]:
+        """Batch common single-chunk receipts while keeping each manifest authoritative."""
+        # Reserve one extra row to detect duplicate or unexpected chunks. The
+        # result stays within the same binary bound as a normal chunk read.
+        width = _CHUNK_BATCH - 1
+        for offset in range(0, len(records), width):
+            batch = records[offset : offset + width]
+            keys = []
+            for record in batch:
+                sequence, _ = self._validate_record(record, admitted)
+                if sequence > completed:
+                    raise CorruptExperienceStore(
+                        "conversation exceeds completed history"
+                    )
+                if record.get("receipt_parts") == 1 and "conversation_id" in record:
+                    keys.append(_journal_key(sequence))
+            chunks: dict[str, Mapping[str, Any]] = {}
+            if keys:
+                for row in tx.run(
+                    "UNWIND $keys AS key "
+                    "MATCH (c:SophiaMemoryChunk {life_id:$life,record_key:key,kind:'receipt'}) "
+                    "RETURN key, c.position AS position, c.data AS data LIMIT $limit",
+                    life=life_id,
+                    keys=keys,
+                    limit=len(keys) + 1,
+                ):
+                    if row["key"] in chunks:
+                        raise CorruptExperienceStore("duplicate receipt chunk")
+                    chunks[row["key"]] = row
+                if chunks.keys() != set(keys):
+                    raise CorruptExperienceStore("missing receipt chunk")
+            for record in batch:
+                key = _journal_key(record["sequence"])
+                if key not in chunks:
+                    # Legacy records require payload readback. Multipart and
+                    # empty receipts keep the existing bounded streaming path.
+                    yield self._inspection_record(
+                        tx, life_id, record, admitted, completed, include_payload=False
+                    )
+                    continue
+                receipt = b"".join(
+                    _verify_chunk_rows(
+                        iter((chunks[key],)),
+                        "receipt",
+                        *_checked_manifest(record, "receipt"),
+                    )
+                )
+                yield JournalReadRecord(
+                    record["sequence"], record["event_id"], record, receipt
+                )
+
     def inspect_conversation_messages(
         self,
         life_id: str,
@@ -958,10 +1022,9 @@ class Neo4jExperienceStore:
             ]
             return JournalReadPage(
                 tuple(
-                    self._inspection_record(
-                        tx, life_id, record, admitted, completed, include_payload=False
+                    self._conversation_records(
+                        tx, life_id, records[:limit], admitted, completed
                     )
-                    for record in records[:limit]
                 ),
                 completed,
                 records[limit - 1]["sequence"] if len(records) > limit else None,

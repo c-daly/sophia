@@ -203,6 +203,49 @@ def test_conversation_and_pending_action_pages_use_completion_watermark(isolated
     store.release(life, "owner")
 
 
+def test_conversation_batches_mixed_receipts_and_rejects_extra_chunks(isolated_life):
+    driver, life = isolated_life
+    store = Neo4jExperienceStore(driver)
+    store.claim(life, "owner")
+    meta = JournalMetadata(
+        "chat",
+        "request",
+        "observation",
+        "hermes",
+        "user",
+        datetime.now(timezone.utc).isoformat(),
+        None,
+        (),
+    )
+    receipts = [
+        b"first",
+        b"x" * (experience_store._CHUNK_BYTES + 3),
+        b"legacy",
+        b"",
+        b"last",
+    ]
+    try:
+        for i, receipt in enumerate(receipts):
+            record = store.append(
+                life, "owner", str(i), b"payload", None if i == 2 else meta
+            )
+            store.complete(life, "owner", record.sequence, receipt)
+        page = store.inspect_conversation_messages(life, "chat")
+        assert [r.receipt for r in page.records] == receipts
+        assert [r.payload for r in page.records] == [None, None, b"payload", None, None]
+        with driver.session(database="neo4j") as session:
+            session.run(
+                "CREATE (:SophiaMemoryChunk {life_id:$life,record_key:'journal:5',"
+                "kind:'receipt',position:1,data:$data})",
+                life=life,
+                data=bytearray(b"extra"),
+            ).consume()
+        with pytest.raises(CorruptExperienceStore):
+            store.inspect_conversation_messages(life, "chat")
+    finally:
+        store.release(life, "owner")
+
+
 def test_journal_checkpoint_suffix_and_retry(isolated_life):
     driver, life = isolated_life
     store = Neo4jExperienceStore(driver)
