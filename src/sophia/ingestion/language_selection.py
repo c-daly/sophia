@@ -34,6 +34,7 @@ from sophia.cognition.language_decisions import (
 from sophia.cognition.shared_mention_selection import select_shared_mention
 from sophia.ingestion.association_delivery import (
     GraphProcessingResult,
+    ResolvedMention,
     association_query_event_id,
     graph_annotation_event_id,
 )
@@ -47,6 +48,29 @@ if TYPE_CHECKING:
     from sophia.ingestion.conversation_delivery import ConversationDelivery
 
 logger = logging.getLogger(__name__)
+
+
+def _matches_span(
+    mention: ResolvedMention, nodes: object, text: str, requested: str
+) -> bool:
+    """Match the original literal to the exact node Hermes normalized."""
+    if not isinstance(nodes, list) or mention.index >= len(nodes):
+        return False
+    node = nodes[mention.index]
+    if not isinstance(node, dict) or node.get("name") != mention.name:
+        return False
+    props = node.get("properties")
+    if not isinstance(props, dict):
+        return False
+    start, end = props.get("start"), props.get("end")
+    return (
+        type(start) is int
+        and type(end) is int
+        and 0 <= start < end <= len(text)
+        and text[start:end].casefold() == requested.casefold()
+        and not (start and re.match(r"\w", text[start - 1]))
+        and not (end < len(text) and re.match(r"\w", text[end]))
+    )
 
 
 @dataclass(frozen=True)
@@ -375,6 +399,15 @@ class LanguageSelection:
                 mention.node_uuid
                 for mention in graph.resolved_mentions
                 if mention.name.casefold() == name.casefold()
+                or (
+                    generated is not None
+                    and _matches_span(
+                        mention,
+                        delivery.payload.get("proposed_nodes"),
+                        source_text,
+                        name,
+                    )
+                )
             }
             if len(matches) != 1:
                 act = (

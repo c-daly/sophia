@@ -7,6 +7,7 @@ import logging
 from sophia.hcg_client.client import HCGClient
 from sophia.hcg_client.relationships import Evidence, HierarchyCycle, StaleRelationship
 from sophia.hcg_client.report_store import Report, ReportStore
+from sophia.ingestion.proposal_processing_store import OwnedTransaction
 from sophia.maintenance import changes, placement
 from sophia.maintenance.realms import GRAFTABLE_REALMS, is_domain_name
 
@@ -16,10 +17,13 @@ logger = logging.getLogger(__name__)
 class RelationshipDiscovery:
     """Process the original proposal once, even when a broker event is lost."""
 
-    def __init__(self, hcg: HCGClient, life_id: str) -> None:
+    def __init__(
+        self, hcg: HCGClient, life_id: str, *, owned_transaction: OwnedTransaction
+    ) -> None:
         self._hcg = hcg
         self._life = life_id
         self._reports = ReportStore(hcg)
+        self._owned_transaction = owned_transaction
 
     def run(self, nodes: list[str] | None = None) -> int:
         batch = self._reports.pending(self._life, nodes)
@@ -44,12 +48,18 @@ class RelationshipDiscovery:
             evidence = changes.consult(report.claim, reason)
             try:
                 affected += self._reports.finish(
-                    report, lambda: self._apply(report, evidence)
+                    report,
+                    lambda: self._apply(report, evidence),
+                    owned_transaction=self._owned_transaction,
                 )
             except HierarchyCycle:
                 # The failed transaction left no edit. Retain the actual
                 # directed report as unresolved evidence.
-                self._reports.finish(report, lambda: ("cycle", None))
+                self._reports.finish(
+                    report,
+                    lambda: ("cycle", None),
+                    owned_transaction=self._owned_transaction,
+                )
             except StaleRelationship:
                 logger.info(
                     "Relationship changed during discovery. Recheck on next pass."

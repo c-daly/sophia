@@ -229,12 +229,19 @@ def _build_maintenance_handlers(
         if review
         else get_env_value("SOPHIA_MEMORY_LIFE_ID", default="sophia")
     )
-    discovery = RelationshipDiscovery(hcg, life or "sophia")
+    # Leave deferred proposal receipts pending until this life has an owner.
+    discovery = (
+        RelationshipDiscovery(
+            hcg, review.life_id, owned_transaction=review.owned_transaction
+        )
+        if review is not None
+        else None
+    )
 
     def handle_relationship_discovery(
         node_uuids: list[str] | None = None, **kwargs: object
     ) -> None:
-        if discovery.run(node_uuids):
+        if discovery is not None and discovery.run(node_uuids):
             from sophia.maintenance.type_snapshot import (
                 publish_type_snapshot,
                 publish_relation_snapshot,

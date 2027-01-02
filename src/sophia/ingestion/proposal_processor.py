@@ -714,9 +714,11 @@ class ProposalProcessor:
             if reason == "ambiguous":
                 # A learned type and an instance can share a name vector.
                 # Only live, compatible candidates count, after grounded recall.
-                scores = sorted(n["score"] for n in group if n["name"].strip() == name)
+                compatible_scores = sorted(
+                    n["score"] for n in group if n["name"].strip() == name
+                )
                 inspection["tied_candidates"] = math.isclose(
-                    scores[0], scores[1], abs_tol=1e-7
+                    compatible_scores[0], compatible_scores[1], abs_tol=1e-7
                 )
             context = None
             if selected is not None:
@@ -1000,9 +1002,10 @@ class ProposalProcessor:
                 if claim.relation == "IS_A":
                     key = parents.get(claim.source, {}).get(claim.target)
                 pending.setdefault(claim, {}).setdefault(supports, (edge, key, step))
-                if not key:
-                    continue
-            votes.setdefault(key, set()).add(supports)
+            if key:
+                votes.setdefault(key, set()).add(supports)
+            # Resolved identities already exist even if discovery must
+            # establish the relationship. Only the edge vote is deferred.
             for endpoint in (claim.source, claim.target):
                 votes.setdefault(endpoint, set()).add(True)
 

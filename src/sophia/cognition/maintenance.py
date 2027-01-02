@@ -25,6 +25,7 @@ from sophia.cognition.experience_store import Neo4jExperienceStore
 from sophia.cognition.graph_bindings import resolved_cue
 from sophia.hcg_client.relationships import Change, Evidence, Relationship
 from sophia.ingestion.association_delivery import graph_annotation_event_id
+from sophia.ingestion.proposal_processing_store import OwnedTransaction
 from sophia.ingestion.relationship_reports import (
     report_origin,
     reported_claim,
@@ -107,6 +108,10 @@ class RelationshipReview:
     @property
     def life_id(self) -> str:
         return self._experiences.life_id
+
+    @property
+    def owned_transaction(self) -> OwnedTransaction:
+        return self._experiences.run_owned_transaction
 
     def _original(self, recalled: Experience, annotation: GraphAnnotation) -> bool:
         """An annotation must refer to an actual user occurrence in this life."""

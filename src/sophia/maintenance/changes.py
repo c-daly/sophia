@@ -11,6 +11,7 @@ import logging
 from typing import Any, Protocol
 
 from sophia.hcg_client.relationships import Evidence, Relationship
+from sophia.ingestion.proposal_processing_store import OwnedTransaction
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +19,9 @@ logger = logging.getLogger(__name__)
 class Review(Protocol):
     @property
     def life_id(self) -> str: ...
+
+    @property
+    def owned_transaction(self) -> OwnedTransaction: ...
 
     def consult(self, claim: Relationship, evidence: Evidence) -> Evidence: ...
 

@@ -8,8 +8,11 @@ import json
 from typing import Any
 from uuid import uuid4
 
+from neo4j import ManagedTransaction
+
 from sophia.hcg_client.client import HCGClient
 from sophia.hcg_client.relationships import Relationship
+from sophia.ingestion.proposal_processing_store import OwnedTransaction
 
 
 @dataclass(frozen=True)
@@ -102,7 +105,11 @@ class ReportStore:
         ]
 
     def finish(
-        self, report: Report, operation: Callable[[], tuple[str, str | None]]
+        self,
+        report: Report,
+        operation: Callable[[], tuple[str, str | None]],
+        *,
+        owned_transaction: OwnedTransaction,
     ) -> bool:
         """Commit a disposition, optional edit and any first vote together."""
         params = {"life": report.life_id, "key": report.key}
@@ -128,4 +135,8 @@ class ReportStore:
             )
             return edge is not None
 
-        return self.hcg.write_transaction(write)
+        def commit(tx: ManagedTransaction) -> bool:
+            with self.hcg.in_transaction(tx):
+                return write()
+
+        return owned_transaction(commit)

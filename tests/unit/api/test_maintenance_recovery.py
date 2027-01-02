@@ -21,8 +21,9 @@ def test_default_rollup_runs_without_vector_store_or_hermes():
     )
     handlers["type_rollup"]()
     connect.assert_not_called()
-    graph._execute_read.assert_called_once()
-    assert "SophiaRelationshipReport" in graph._execute_read.call_args.args[0]
+    # No continuing owner exists. Keep deferred proposal reports pending.
+    handlers["relationship_discovery"]()
+    graph._execute_read.assert_not_called()
     graph.get_all_type_definitions.assert_not_called()
     graph.list_all_edges.assert_not_called()
     graph.add_edge.assert_not_called()

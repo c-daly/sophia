@@ -484,6 +484,29 @@ def test_trust_is_scoped_to_the_explicit_claim_and_cannot_support_itself(
     hcg.repair_confidence()
     assert hcg.get_node(fact)["properties"]["confidence"] == pytest.approx(1.8 / 2.8)
 
+    from sophia.hcg_client.relationships import Evidence, Relationship
+
+    claim = Relationship(agent, "RELIABLE_FOR", topic)
+    hcg.relationships.apply(
+        claim,
+        "withdraw",
+        Evidence("correction", "withdrawn"),
+        expected=hcg.relationships.read(claim),
+        life_id=life,
+    )
+    assert hcg.repair_confidence() >= 1
+    assert hcg.get_node(fact)["properties"]["confidence"] == 0.5
+    # A new report must also be unattributed while the tagged edge is withdrawn.
+    fresh = create(conversation + " fresh")
+
+    def report(tx):
+        with hcg.in_transaction(tx):
+            return hcg.apply_reports({fresh: True}, conversation_id=conversation)
+
+    assert store.apply_graph_effect(conversation, "after", report) == {
+        fresh: pytest.approx(1.5 / 2.5)
+    }
+
 
 def test_repair_crosses_page_boundary_without_fabricating_legacy_reports(
     delivery_graph,
@@ -548,7 +571,7 @@ def test_ingestion_credits_only_the_exact_existing_membership_before_discovery(
     delivery_graph,
 ):
     hcg, life, conversation, create = delivery_graph
-    a, b, other = [create(conversation + name) for name in (" A", " B", " other")]
+    a, b, other = (create(conversation + name) for name in (" A", " B", " other"))
     membership = hcg.add_edge(a, b, "IS_A", properties={"placed_by": "name_reuse"})
     milvus = ControlledMilvus()
     milvus.rows["Entity"].update({a: [0.0, 0.0], b: [2.0, 2.0], other: [4.0, 4.0]})
@@ -575,9 +598,12 @@ def test_ingestion_credits_only_the_exact_existing_membership_before_discovery(
         return hcg.get_edge(membership)["properties"]["confidence"]
 
     assert submit("other parent", "affirmed", 4.0) == 0.6
+    assert submit("other parent", "affirmed", 4.0) == 0.6
+    assert hcg.get_node(a)["properties"]["confidence"] == pytest.approx(0.6)
+    assert hcg.get_node(b)["properties"]["confidence"] == 0.5
     assert submit("confirmed", "affirmed") == pytest.approx(1.7 / 2.5)
     assert submit("contested", "denied") == pytest.approx(0.575)
-    assert hcg.get_node(other)["properties"]["confidence"] == 0.5
+    assert hcg.get_node(other)["properties"]["confidence"] == pytest.approx(0.6)
 
 
 def test_concurrent_claims_are_counted_once_even_on_retry(delivery_graph):
@@ -1075,7 +1101,7 @@ def test_taught_claim_answers_after_maintenance_and_recall_adds_no_votes(
             ),
         )
         selector = DirectedRelationSelector(h.driver, h.database, am, journal)
-        discovery = RelationshipDiscovery(h, life)
+        discovery = RelationshipDiscovery(h, life, owned_transaction=owned)
         review = RelationshipReview(h, am)
         claim = Relationship(item, "IS_A", car)
         links = h.relationships
@@ -1195,10 +1221,26 @@ def test_taught_claim_answers_after_maintenance_and_recall_adds_no_votes(
         memory.close()
 
 
-def test_pending_objection_and_late_proposal_cannot_create_or_revive_a_claim(
-    delivery_graph,
+@pytest.fixture
+def owned_discovery(delivery_graph):
+    from sophia.maintenance.relationship_discovery import RelationshipDiscovery
+
+    h, life, _, _ = delivery_graph
+    journal = Neo4jExperienceStore(h.driver)
+    journal.claim(life, "first")
+    try:
+        yield RelationshipDiscovery(
+            h, life, owned_transaction=lambda op: journal.run_owned(life, "first", op)
+        )
+    finally:
+        journal.release(life, "first")
+
+
+def test_discovery_takeover_leaves_vote_and_report_for_new_owner(
+    delivery_graph, owned_discovery
 ):
-    from sophia.hcg_client.relationships import Evidence, Relationship
+    from sophia.hcg_client.relationships import Relationship
+    from sophia.hcg_client.report_store import ReportStore
     from sophia.maintenance.relationship_discovery import RelationshipDiscovery
 
     h, life, conversation, create = delivery_graph
@@ -1208,7 +1250,53 @@ def test_pending_objection_and_late_proposal_cannot_create_or_revive_a_claim(
     processor = ProposalProcessor(
         h, milvus, processing_store=Neo4jProposalProcessingStore(h.driver, life)
     )
-    discovery = RelationshipDiscovery(h, life)
+    proposal = report_for(conversation, "new", names=("sedan", "automobile"))
+    for edge in proposal["proposed_edges"]:
+        edge["relation"] = "IS_A"
+    processor.process(proposal, processing_id=proposal["proposal_id"])
+    claim = Relationship(child, "IS_A", parent)
+    reports = ReportStore(h)
+    pending = reports.pending(life)
+    assert len(pending) == 1
+    h._execute_query(
+        "MATCH (l:SophiaMemoryLife {life_id:$life}) SET l.lease_until=0", {"life": life}
+    )
+    replacement = Neo4jExperienceStore(h.driver)
+    replacement.claim(life, "replacement")
+    try:
+        with pytest.raises(OwnershipError):
+            owned_discovery.run()
+        assert reports.pending(life) == pending
+        assert h.relationships.read(claim) is None
+        new = RelationshipDiscovery(
+            h,
+            life,
+            owned_transaction=lambda op: replacement.run_owned(life, "replacement", op),
+        )
+        assert new.run() == 1
+        assert not reports.pending(life) and not new.run()
+        assert h.relationships.read(claim)["properties"]["confidence"] == pytest.approx(
+            0.6
+        )
+        for key in (child, parent):
+            assert h.get_node(key)["properties"]["confidence"] == pytest.approx(0.6)
+    finally:
+        replacement.release(life, "replacement")
+
+
+def test_pending_objection_and_late_proposal_cannot_create_or_revive_a_claim(
+    delivery_graph, owned_discovery
+):
+    from sophia.hcg_client.relationships import Evidence, Relationship
+
+    h, life, conversation, create = delivery_graph
+    child, parent = create("sedan"), create("automobile")
+    milvus = ControlledMilvus()
+    milvus.rows["Entity"].update({child: [0.0, 0.0], parent: [2.0, 2.0]})
+    processor = ProposalProcessor(
+        h, milvus, processing_store=Neo4jProposalProcessingStore(h.driver, life)
+    )
+    discovery = owned_discovery
     claim = Relationship(child, "IS_A", parent)
     links = h.relationships
 
@@ -1263,10 +1351,9 @@ def test_pending_objection_and_late_proposal_cannot_create_or_revive_a_claim(
 
 
 def test_new_report_restores_the_exact_withdrawn_relationship_with_its_own_provenance(
-    delivery_graph,
+    delivery_graph, owned_discovery
 ):
     from sophia.hcg_client.relationships import Evidence, Relationship
-    from sophia.maintenance.relationship_discovery import RelationshipDiscovery
 
     h, life, conversation, create = delivery_graph
     subject, target = create("pilot"), create("aircraft")
@@ -1275,7 +1362,7 @@ def test_new_report_restores_the_exact_withdrawn_relationship_with_its_own_prove
     processor = ProposalProcessor(
         h, milvus, processing_store=Neo4jProposalProcessingStore(h.driver, life)
     )
-    discovery = RelationshipDiscovery(h, life)
+    discovery = owned_discovery
     claim = Relationship(subject, "RELATED_TO", target)
 
     def submit(request, assertion):

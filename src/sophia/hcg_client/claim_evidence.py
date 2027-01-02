@@ -49,6 +49,7 @@ def _source(tx: ManagedTransaction, conversation: str | None) -> tuple[str, floa
                 """
             MATCH (s:Node {confidence_source_for: $conversation})
             WHERE $tag IN s.tags AND s.proposal_processing_id IS NULL
+              AND NOT s:WithdrawnRelationship
             RETURN s.uuid AS uuid, s.confidence AS rating LIMIT 2
             """,
                 tag=SOURCE_TAG,
@@ -72,6 +73,7 @@ def _ratings(tx: ManagedTransaction, sources: set[str]) -> dict[str, float]:
         UNWIND $sources AS uuid
         MATCH (s:Node {uuid: uuid})
         WHERE $tag IN s.tags AND s.proposal_processing_id IS NULL
+          AND NOT s:WithdrawnRelationship
         RETURN s.uuid AS uuid, s.confidence AS rating
         """,
         sources=sorted(sources),

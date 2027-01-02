@@ -165,6 +165,44 @@ def generated_pair(setup):
     )
 
 
+@pytest.mark.parametrize(
+    "literal, normalized", [("the Eiffel Tower", "eiffel tower"), ("robots", "robot")]
+)
+@pytest.mark.parametrize("defect", [None, "offset", "identity", "index"])
+def test_generated_query_binds_normalized_node_by_exact_span(
+    setup, literal, normalized, defect
+):
+    service, publisher, relations, proposal, annotation = generated_pair(setup)
+    observed, entry = publisher.read_occurrence.return_value
+    content = observed.content
+    text = f"Whom does {literal} follow?"
+    content["payload"]["text"] = proposal.payload["raw_text"] = text
+    publisher.read_occurrence.return_value = (
+        observed.model_copy(update={"content_json": canonical_json(content)}),
+        entry,
+    )
+    proposal.payload["query"]["anchor_name"] = literal
+    proposal.payload["proposed_nodes"] = [
+        {
+            "name": normalized if defect != "identity" else "unrelated",
+            "properties": {
+                "start": 11 if defect == "offset" else 10,
+                "end": 10 + len(literal),
+            },
+        }
+    ]
+    resolved = graph(
+        ResolvedMention(
+            index=int(defect == "index"), name=normalized, node_uuid="bound"
+        )
+    )
+    service.process(proposal, resolved, annotation, None, False)
+    if defect is None:
+        assert relations.select.call_args.kwargs["anchor_uuid"] == "bound"
+    else:
+        relations.select.assert_not_called()
+
+
 def test_proposal_alone_requests_grounded_lookup_and_retry_uses_prior_decision(setup):
     service, publisher, relations, proposal, annotation = generated_pair(setup)
     resolved = graph(ResolvedMention(index=0, name="meret", node_uuid="bound-id"))
