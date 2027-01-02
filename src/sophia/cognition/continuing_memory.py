@@ -37,6 +37,7 @@ from sophia.cognition.experience_store import (
     Checkpoint,
     CorruptExperienceStore,
     ExperienceStore,
+    FileCheckpointStore,
     JournalConflictError,
     JournalEntry,
     JournalMetadata,
@@ -768,11 +769,15 @@ class ContinuingMemory:
             with TemporaryDirectory(prefix="sophia-memory-") as directory:
                 path = Path(directory) / "memory.pt"
                 self._memory.save(path)
-                checkpoint = Checkpoint(
-                    sequence=self._sequence, payload=path.read_bytes()
-                )
-            size_bytes = len(checkpoint.payload)
-            self._store.checkpoint(self._life_id, self._writer_id, checkpoint)
+                if isinstance(self._store, FileCheckpointStore):
+                    size_bytes = path.stat().st_size
+                    self._store.checkpoint_file(
+                        self._life_id, self._writer_id, self._sequence, path
+                    )
+                else:
+                    checkpoint = Checkpoint(self._sequence, path.read_bytes())
+                    size_bytes = len(checkpoint.payload)
+                    self._store.checkpoint(self._life_id, self._writer_id, checkpoint)
         except Exception as error:
             self._observe_checkpoint(
                 "write",

@@ -3,12 +3,15 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
 from threading import Event, current_thread
 
 import pytest
 import torch
 from cliste.codecs.text import read_utf8, utf8_vectors
 
+from sophia.cognition import experience_store
 from sophia.cognition.body_experience import BodyEffectLoop, action_cue
 from sophia.cognition.continuing_memory import ContinuingMemory
 from sophia.cognition.experience import (
@@ -419,6 +422,53 @@ def test_body_command_is_not_dispatched_when_intent_admission_fails():
         assert body.commands == []
     finally:
         memory.close()
+
+
+def test_checkpoint_file_is_private_and_consumed_before_cleanup(monkeypatch):
+    class FileStore(JournalDouble):
+        def checkpoint_file(self, life_id, writer_id, sequence, path):
+            self.path = path
+            with path.open("rb") as stream:
+                self.checkpoint(life_id, writer_id, Checkpoint(sequence, stream.read()))
+
+    def reject_copy(path):
+        pytest.fail(f"unexpected full checkpoint copy from {path}")
+
+    store = FileStore()
+    memory = ContinuingMemory(store, "test-life", checkpoint_interval=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", reject_copy)
+        receipt = coordinator(memory).admit(experience("1"), utf8_vectors("owl"))
+    assert store.snapshot.sequence == 1
+    assert not store.path.exists()
+    memory.close()
+    restored = ContinuingMemory(store, "test-life")
+    assert restored.readback(receipt).receipt == receipt
+    restored.close()
+
+
+def test_file_batches_are_bounded_and_retried_without_advancing(monkeypatch):
+    monkeypatch.setattr(experience_store, "_CHUNK_BYTES", 3)
+    monkeypatch.setattr(experience_store, "_CHUNK_BATCH", 2)
+    writes = []
+
+    class LimitedStream(BytesIO):
+        def read(self, size=-1):
+            assert size == 6
+            return super().read(size)
+
+    def write(tx, life, key, kind, payload, *, first_position):
+        writes.append((first_position, payload))
+
+    def retry(operation):
+        operation(None)
+        operation(None)
+
+    monkeypatch.setattr(experience_store, "write_chunks", write)
+    experience_store._write_batches(
+        retry, "life", "key", "payload", LimitedStream(b"abcdefghijklmn")
+    )
+    assert writes == [(0, b"abcdef")] * 2 + [(2, b"ghijkl")] * 2 + [(4, b"mn")] * 2
 
 
 def test_exact_readback_retry_and_distinct_occurrences_after_checkpoint():
