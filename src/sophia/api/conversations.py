@@ -73,7 +73,7 @@ class TranscriptReads:
             raise OwnershipError("conversation owner unavailable")
         # A handoff can predate this request by several seconds. Use a fixed
         # lower bound so that continuing writes cannot keep a poll open.
-        through = self._transcript.check_readable()
+        through = self._transcript.check_readable(conversation_id)
         deadline = asyncio.get_running_loop().time() + _POLL_BUDGET
         page = await self._read(key, deadline)
         if page is None or page.has_more or page.through_sequence >= through:
@@ -115,7 +115,7 @@ class TranscriptReads:
             return None
         if self._closing is not None:
             raise OwnershipError("conversation owner unavailable")
-        self._transcript.check_readable()
+        self._transcript.check_readable(conversation_id)
         self._forget(key, task)
         return task.result()
 

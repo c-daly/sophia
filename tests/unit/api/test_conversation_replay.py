@@ -24,7 +24,7 @@ class Reader:
         self.calls = []
         self.failure = None
 
-    def check_readable(self):
+    def check_readable(self, conversation_id):
         if not self.available:
             raise OwnershipError("fixture")
         return 0

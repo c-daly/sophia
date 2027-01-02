@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, RLock, Thread
@@ -118,6 +119,7 @@ class ContinuingMemory:
         self._last_renewed = 0.0
         self._closed = False
         self._dirty = True
+        self._admitting: Experience | None = None
         self._sequence = 0
         self._checkpoint_sequence = 0
         self._memory: Memory
@@ -157,11 +159,28 @@ class ContinuingMemory:
             and monotonic() - self._last_renewed < self._store.lease_seconds
         )
 
-    def check_readable(self) -> int:
+    def check_readable(self, *, transcript: str | None = None) -> int:
         """Return the completed sequence without waiting or renewing the lease."""
         if self.available:
             return self._sequence
         if self._has_live_lease():
+            # Only a live append can overlap replay of the completed prefix.
+            # A pending utterance in this chat must not look like end of history.
+            active = self._admitting
+            if (
+                transcript is not None
+                and active is not None
+                and not (
+                    active.conversation_id == transcript
+                    and active.source == "hermes"
+                    and (active.kind, active.role)
+                    in {
+                        (ExperienceKind.OBSERVATION, "user"),
+                        (ExperienceKind.OUTPUT, "assistant"),
+                    }
+                )
+            ):
+                return self._sequence
             # Admission holds this lock from before marking memory dirty
             # through publication of the receipt. A failed write can leave
             # it dirty after releasing the lock and needs actual recovery.
@@ -457,6 +476,18 @@ class ContinuingMemory:
             cues = torch.stack((self._memory.future(2), need))
             return self.admit(ExperienceEncoder().encode(wanted, cues))
 
+    @contextmanager
+    def _admission(self, experience: Experience) -> Iterator[None]:
+        with self._lock:
+            self._ensure_ready()
+            # Recovery runs before this scope. Even if a failed write leaves
+            # the owner dirty, it cannot leave a readable prefix behind.
+            self._admitting = experience
+            try:
+                yield
+            finally:
+                self._admitting = None
+
     def admit(self, encoded: EncodedExperience) -> AdmissionReceipt:
         """Commit an event exactly once, resolving ambiguous failures on the next call."""
         if encoded.experience.life_id != self._life_id:
@@ -464,8 +495,7 @@ class ContinuingMemory:
         if encoded.codec_version != CODEC_VERSION:
             raise ValueError("legacy experiences are only valid for replay")
         encoded.validate()
-        with self._lock:
-            self._ensure_ready()
+        with self._admission(encoded.experience):
             prior = self._by_event.get(encoded.experience.event_id)
             if prior is not None and prior.codec_version != CODEC_VERSION:
                 retained = ExperienceDecoder().decode(self.readback(prior))

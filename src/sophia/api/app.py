@@ -747,6 +747,7 @@ async def _service_lifespan(
         from sophia.api.conversations import TranscriptReads
         from sophia.cognition.conversation_transcript import ConversationTranscript
         from sophia.cognition.graph_bindings import Neo4jGraphBindingRegistry
+        from sophia.cognition.transcript_cache import TranscriptCache
         from sophia.ingestion.association_delivery import AssociationDelivery
         from sophia.ingestion.association_store import Neo4jAssociationPlanStore
         from sophia.ingestion.conversation_delivery import (
@@ -770,9 +771,22 @@ async def _service_lifespan(
             max_connection_pool_size=4,
         )
         resources.callback(replay_driver.close)
+        from redis import Redis
+        from redis.backoff import NoBackoff
+        from redis.retry import Retry
+
+        transcript_redis = Redis.from_url(
+            feedback_config.redis.url,
+            socket_connect_timeout=0.05,
+            socket_timeout=0.05,
+            retry=Retry(NoBackoff(), 0),
+        )
+        resources.callback(transcript_redis.close)
         app.state.conversation_transcript = TranscriptReads(
             ConversationTranscript(
-                experiences, Neo4jExperienceStore(replay_driver, _hcg_client.database)
+                experiences,
+                Neo4jExperienceStore(replay_driver, _hcg_client.database),
+                TranscriptCache(transcript_redis),
             )
         )
         resources.push_async_callback(app.state.conversation_transcript.close)
@@ -793,8 +807,6 @@ async def _service_lifespan(
             get_env_value("SOPHIA_LANGUAGE_DECISIONS_ENABLED", default="false")
             or "false"
         ).strip().lower() in {"1", "true", "yes", "on"}:
-            from redis import Redis
-
             from sophia.cognition.directed_relation_selection import (
                 DirectedRelationSelector,
             )

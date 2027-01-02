@@ -18,6 +18,7 @@ from sophia.cognition.experience_store import (
 )
 from sophia.cognition.followup_communication import FollowupCommunicationSelector
 from sophia.cognition.followup_realization import verify_followup_output
+from sophia.cognition.transcript_cache import TranscriptCache
 
 
 class ConversationJournal(Protocol):
@@ -39,17 +40,21 @@ class ConversationTranscript:
     """Read verified messages of one active life with a completion cursor."""
 
     def __init__(
-        self, experiences: ExperienceCoordinator, journal: ConversationJournal
+        self,
+        experiences: ExperienceCoordinator,
+        journal: ConversationJournal,
+        cache: TranscriptCache | None = None,
     ) -> None:
         self._experiences = experiences
         self._journal = journal
+        self._cache = cache
 
     @property
     def life_id(self) -> str:
         return self._experiences.life_id
 
-    def check_readable(self) -> int:
-        return self._experiences.check_readable()
+    def check_readable(self, conversation_id: str | None = None) -> int:
+        return self._experiences.check_readable(transcript=conversation_id)
 
     def _read_occurrence(self, event_id: str) -> tuple[Experience, AdmissionReceipt]:
         entry = self._journal.inspect_entry(self.life_id, event_id)
@@ -177,16 +182,29 @@ class ConversationTranscript:
     ) -> ConversationMessagePage:
         """Finish at least one candidate, then yield a verified prefix if due."""
         deadline = monotonic() + time_budget if time_budget is not None else None
-        self.check_readable()
+        self.check_readable(conversation_id)
         page = self._journal.inspect_conversation_messages(
             self.life_id, conversation_id, after_sequence=after_sequence, limit=limit
         )
         if page is None:
             raise CorruptExperienceStore("active life absent from conversation journal")
+        if page.high_watermark > self.check_readable(conversation_id):
+            # Journal completion can precede publication of its in-memory receipt.
+            raise AdmissionInProgress("transcript completion in progress")
+        cached = (
+            self._cache.lookup(self.life_id, conversation_id, page.records)
+            if self._cache is not None
+            else {}
+        )
+        verified = []
         messages = []
         next_sequence = page.next_sequence
         for index, record in enumerate(page.records):
-            message = self._message(record, conversation_id)
+            message = cached.get(record.sequence)
+            if message is None:
+                message = self._message(record, conversation_id)
+                if message is not None:
+                    verified.append((record, message))
             if message is not None:
                 messages.append(message)
             # Even a legacy record filtered out by _message has been examined.
@@ -198,8 +216,10 @@ class ConversationTranscript:
             ):
                 next_sequence = record.sequence
                 break
+        if self._cache is not None:
+            self._cache.remember(verified)
         try:
-            self.check_readable()
+            self.check_readable(conversation_id)
         except AdmissionInProgress:
             # A new admission cannot change the verified prefix. Keep it for
             # the poller, which checks readability again before handing it out.
