@@ -187,9 +187,9 @@ the ordinary container. The ML container qualification is available through
 manual workflow dispatch.
 
 The normal installation downloads the public [Cliste core and codecs 0.3.2 wheels](https://github.com/c-daly/cliste-poibli/releases/tag/v0.3.02)
-and resolves [Foundry v0.7.7](https://github.com/c-daly/logos/releases/tag/v0.7.7)
+and resolves [Foundry v0.7.08](https://github.com/c-daly/logos/releases/tag/v0.7.08)
 from its Git release tag. Poetry's lock records both wheel checksums and the
-resolved Foundry source commit (`da8e181ed`). The Docker base pins the
+resolved Foundry source commit (`85812f6d6`). The Docker base pins the
 corresponding image digest. The shared CI and publishing workflows have their
 own Foundry pin at `5ec785a47` (v0.7.5).
 An optional historical checkpoint can be supplied through
