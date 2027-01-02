@@ -1,6 +1,6 @@
 [project]
 name = "sophia"
-version = "0.1.0"
+version = "0.1.00"
 description = "Non-linguistic cognitive core for Project LOGOS"
 authors = [{ name = "Project LOGOS Team" }]
 requires-python = ">=3.12,<3.13"
@@ -14,8 +14,8 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-  "cliste-core @ https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_core-0.3.1-py3-none-any.whl",
-  "cliste-codecs @ https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_codecs-0.3.1-py3-none-any.whl",
+  "cliste-core @ https://github.com/c-daly/cliste-poibli/releases/download/v0.3.02/cliste_core-0.3.2-py3-none-any.whl",
+  "cliste-codecs @ https://github.com/c-daly/cliste-poibli/releases/download/v0.3.02/cliste_codecs-0.3.2-py3-none-any.whl",
   "torch>=2.8.0,<2.9",
   "numpy>=1.26.4,<3",
   "pydantic>=2.0.0",
@@ -63,8 +63,8 @@ packages = [
 ]
 
 [tool.poetry.dependencies]
-cliste-core = { url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_core-0.3.1-py3-none-any.whl" }
-cliste-codecs = { url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_codecs-0.3.1-py3-none-any.whl" }
+cliste-core = { url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.02/cliste_core-0.3.2-py3-none-any.whl" }
+cliste-codecs = { url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.02/cliste_codecs-0.3.2-py3-none-any.whl" }
 logos-foundry = { git = "https://github.com/c-daly/logos.git", tag = "v0.7.7" }
 torch = [
   { version = "2.8.0+cpu", markers = "platform_system != 'Darwin'", source = "pytorch-cpu" },

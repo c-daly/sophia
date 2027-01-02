@@ -278,34 +278,34 @@ colorama = {version = "*", markers = "platform_system == \"Windows\""}
 
 [[package]]
 name = "cliste-codecs"
-version = "0.3.1"
+version = "0.3.2"
 description = ""
 optional = false
 python-versions = ">=3.12,<3.13"
 groups = ["main"]
 files = [
-    {file = "cliste_codecs-0.3.1-py3-none-any.whl", hash = "sha256:e6b689a44134844ca4f78fde5da80611153ba7b23ee6927c915342fac1fc9fb7"},
+    {file = "cliste_codecs-0.3.2-py3-none-any.whl", hash = "sha256:b34155c61d9e40b5d72c85020321b10dd270692a4beb2f2226dbbe48cf0ea1d0"},
 ]
 
 [package.dependencies]
-cliste-core = "0.3.1"
+cliste-core = "0.3.2"
 
 [package.extras]
 video = ["av (>=15.1,<16)"]
 
 [package.source]
 type = "url"
-url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_codecs-0.3.1-py3-none-any.whl"
+url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.02/cliste_codecs-0.3.2-py3-none-any.whl"
 
 [[package]]
 name = "cliste-core"
-version = "0.3.1"
+version = "0.3.2"
 description = ""
 optional = false
 python-versions = ">=3.12,<3.13"
 groups = ["main"]
 files = [
-    {file = "cliste_core-0.3.1-py3-none-any.whl", hash = "sha256:fe3446124523d0dc878fe75f468f23193536e93c06bc9da4063570e0d0073de6"},
+    {file = "cliste_core-0.3.2-py3-none-any.whl", hash = "sha256:31506a246bcb771efc8d24e9ce85256474b8ef6b10b3306520776478332b0412"},
 ]
 
 [package.dependencies]
@@ -314,7 +314,7 @@ torch = ">=2.7.1,<2.9"
 
 [package.source]
 type = "url"
-url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.01/cliste_core-0.3.1-py3-none-any.whl"
+url = "https://github.com/c-daly/cliste-poibli/releases/download/v0.3.02/cliste_core-0.3.2-py3-none-any.whl"
 
 [[package]]
 name = "colorama"
@@ -3352,4 +3352,4 @@ otel = ["opentelemetry-exporter-otlp", "opentelemetry-sdk"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "7619afe5033fb71c880bac144be79dcc6f5b6103fb65e5e3f7aefb199c3ea57e"
+content-hash = "cd46c0d2b01afbe67ac731910667d5921fa38d17e62ae60203fc388c21263397"
