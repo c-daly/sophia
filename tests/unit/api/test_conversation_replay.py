@@ -9,7 +9,11 @@ from fastapi import FastAPI
 from logos_events.language import ConversationMessagePage
 
 from sophia.api import conversations
-from sophia.cognition.experience_store import CorruptExperienceStore, OwnershipError
+from sophia.cognition.experience_store import (
+    AdmissionInProgress,
+    CorruptExperienceStore,
+    OwnershipError,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -169,6 +173,72 @@ async def test_late_error_reaches_the_next_poll_once(reader):
     assert (await reads.poll("one", 8, 1)).next_sequence == 11
     assert len(owner.calls) == 2
     assert not reads._expirations
+
+
+@pytest.mark.parametrize("busy_at", ["entry", "verification", "handoff"])
+async def test_brief_admission_finishes_in_one_poll(reader, monkeypatch, busy_at):
+    owner, reads = reader
+    owner.release.set()
+    monkeypatch.setattr(conversations, "_POLL_BUDGET", 1)
+    check, page = owner.check_readable, owner.page
+    conflicts = []
+
+    def busy_once(stage):
+        if busy_at == stage and not conflicts:
+            conflicts.append(stage)
+            raise AdmissionInProgress("brief append")
+
+    def check_readable(chat):
+        busy_once("handoff" if owner.calls else "entry")
+        return check(chat)
+
+    def verify(*args, **kwargs):
+        result = page(*args, **kwargs)
+        busy_once("verification")
+        return result
+
+    monkeypatch.setattr(owner, "check_readable", check_readable)
+    monkeypatch.setattr(owner, "page", verify)
+    result = await reads.poll("one", 1, 100)
+    assert result.next_sequence == 4
+    assert conflicts == [busy_at]
+    assert len(owner.calls) == (2 if busy_at == "verification" else 1)
+    assert not reads._reads and not reads._expirations
+
+
+async def test_admission_retry_keeps_one_deadline_and_stops_on_lease_loss(
+    reader, monkeypatch
+):
+    owner, reads = reader
+    deadlines = []
+
+    async def check(key, deadline):
+        deadlines.append(deadline)
+        if len(deadlines) == 1:
+            raise AdmissionInProgress("busy")
+        raise OwnershipError("lost")
+
+    monkeypatch.setattr(conversations, "_POLL_BUDGET", 1)
+    monkeypatch.setattr(reads, "_poll_once", check)
+    with pytest.raises(OwnershipError, match="lost"):
+        await reads.poll("one", 0, 1)
+    assert len(deadlines) == 2 and deadlines[0] == deadlines[1]
+    assert not owner.calls
+
+
+async def test_busy_writer_cannot_extend_poll_or_serve_unverified_data(
+    reader, monkeypatch
+):
+    owner, reads = reader
+    monkeypatch.setattr(conversations, "_ADMISSION_GRACE", 5.0)
+
+    def busy(chat):
+        raise AdmissionInProgress("still writing")
+
+    monkeypatch.setattr(owner, "check_readable", busy)
+    with pytest.raises(AdmissionInProgress):
+        await asyncio.wait_for(reads.poll("one", 0, 1), timeout=0.5)
+    assert not owner.calls and not reads._reads
 
 
 async def test_close_joins_the_last_read_before_driver_teardown(reader):

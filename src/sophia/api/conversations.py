@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 # Leave time for the proxy to deliver a reply within its two-second poll.
 _PAGE_BUDGET = 0.6
 _POLL_BUDGET = 1.5
+# A typical append finishes well before the HTTP retry interval of one second.
+_ADMISSION_GRACE = 0.15
+_ADMISSION_RECHECK = 0.01
 _HANDOFF_SECONDS = 8.0
 _MAX_READS = 8
 _Cursor = tuple[str, int, int]
@@ -66,15 +69,37 @@ class TranscriptReads:
     async def poll(
         self, conversation_id: str, after_sequence: int, limit: int
     ) -> ConversationMessagePage | None:
-        from sophia.cognition.experience_store import OwnershipError
+        from sophia.cognition.experience_store import AdmissionInProgress
 
         key = (conversation_id, after_sequence, limit)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _POLL_BUDGET
+        retry_until = None
+        while True:
+            try:
+                return await self._poll_once(key, deadline)
+            except AdmissionInProgress:
+                # Only a live write can clear on its own. Retry within the
+                # original poll budget, even if several appends overlap it.
+                if retry_until is None:
+                    retry_until = min(deadline, loop.time() + _ADMISSION_GRACE)
+                if loop.time() + _ADMISSION_RECHECK > retry_until:
+                    raise
+                await asyncio.sleep(_ADMISSION_RECHECK)
+                if loop.time() >= retry_until:
+                    raise
+
+    async def _poll_once(
+        self, key: _Cursor, deadline: float
+    ) -> ConversationMessagePage | None:
+        from sophia.cognition.experience_store import OwnershipError
+
+        conversation_id, after_sequence, _ = key
         if self._closing is not None:
             raise OwnershipError("conversation owner unavailable")
         # A handoff can predate this request by several seconds. Use a fixed
         # lower bound so that continuing writes cannot keep a poll open.
         through = self._transcript.check_readable(conversation_id)
-        deadline = asyncio.get_running_loop().time() + _POLL_BUDGET
         page = await self._read(key, deadline)
         if page is None or page.has_more or page.through_sequence >= through:
             return page
@@ -115,6 +140,11 @@ class TranscriptReads:
             return None
         if self._closing is not None:
             raise OwnershipError("conversation owner unavailable")
+        # Keep verified pages for handoff if another append just started.
+        # A failed task must be consumed exactly once, even during a write.
+        if task.cancelled() or task.exception() is not None:
+            self._forget(key, task)
+            return task.result()
         self._transcript.check_readable(conversation_id)
         self._forget(key, task)
         return task.result()
